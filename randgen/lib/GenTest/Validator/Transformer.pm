@@ -80,7 +80,7 @@ sub configure {
 	say("Transformer Validator will use the following Transformers: ".join(', ', @transformer_names));
 
 	foreach my $transformer_name (@transformer_names) {
-		eval ("require GenTest::Transform::'".$transformer_name) or croak $@;
+		eval ("require GenTest::Transform::".$transformer_name) or croak $@;
 		my $transformer = ('GenTest::Transform::'.$transformer_name)->new();
 		push @transformers, $transformer;
 	}

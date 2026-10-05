@@ -308,6 +308,24 @@ use constant	ER_OPTION_PREVENTS_STATEMENT	=> 1290;
 
 use constant	CR_COMMANDS_OUT_OF_SYNC	=> 2014;	# Caused by old DBD::mysql
 
+# Percona Server's VECTOR/HNSW feature (and its adjacent generic-but-shared
+# resource/DDL errors). None of these existed when this table was written,
+# so every one of them fell through "$err2type{$err} || STATUS_OK" to
+# STATUS_OK -- meaning any validator or reporter that trusts
+# GenTest::Result::status() saw a query that raised one of these as having
+# *succeeded*, even though the server returned a real error. Found via the
+# conf/vector_index_hnsw/ grammar: the Transformer validator's own "only
+# transform a query whose original result was STATUS_OK" guard
+# (lib/GenTest/Validator/Transformer.pm) silently let through a SELECT that
+# had actually failed with ER_TO_VECTOR_CONVERSION, because status() lied.
+use constant	ER_NON_SCALAR_USED_AS_KEY		=> 6134;
+use constant	ER_DATA_INCOMPATIBLE_WITH_VECTOR	=> 6136;
+use constant	ER_EXCEEDS_VECTOR_MAX_DIMENSIONS	=> 6137;
+use constant	ER_TO_VECTOR_CONVERSION			=> 6138;
+use constant	ER_WRONG_ARGUMENTS			=> 1210;	# generic, but this grammar's own dimension-mismatch DISTANCE() refusals reach it
+use constant	ER_DATA_OUT_OF_RANGE			=> 1690;	# generic, but this grammar's own DISTANCE() overflow refusal reaches it
+use constant	ER_CAPACITY_EXCEEDED			=> 3170;	# generic ("bound reached, refused cleanly"), but innodb_hnsw_max_memory is this grammar's main trigger for it
+
 my %err2type = (
 
 	ER_GET_ERRNO()		=> STATUS_DATABASE_CORRUPTION,
@@ -388,6 +406,27 @@ my %err2type = (
 	ER_TOO_MANY_ROWS()		=> STATUS_SEMANTIC_ERROR,
 	ER_KEY_DOES_NOT_EXITS()		=> STATUS_SEMANTIC_ERROR,
 	ER_INVALID_GROUP_FUNC_USE()	=> STATUS_SEMANTIC_ERROR,
+
+	# VECTOR/HNSW: clean, well-formed rejections of invalid schema or data,
+	# same category as the ER_BAD_FIELD_ERROR/ER_WRONG_VALUE/ER_TOO_BIG_SELECT
+	# group above.
+	ER_NON_SCALAR_USED_AS_KEY()		=> STATUS_SEMANTIC_ERROR,
+	ER_DATA_INCOMPATIBLE_WITH_VECTOR()	=> STATUS_SEMANTIC_ERROR,
+	ER_EXCEEDS_VECTOR_MAX_DIMENSIONS()	=> STATUS_SEMANTIC_ERROR,
+	ER_TO_VECTOR_CONVERSION()		=> STATUS_SEMANTIC_ERROR,
+	ER_WRONG_ARGUMENTS()			=> STATUS_SEMANTIC_ERROR,
+	ER_DATA_OUT_OF_RANGE()			=> STATUS_SEMANTIC_ERROR,
+	# NOT the same bucket as ER_OUT_OF_RESOURCES/ER_DISK_FULL below despite
+	# the name: innodb_hnsw_max_memory is a configurable, application-level
+	# soft cap, not real environment exhaustion, and this grammar trips it
+	# deliberately (mem_ceiling_stress, ddl_add_index_tight_memory_check) as
+	# a pass condition -- STATUS_ENVIRONMENT_FAILURE (110, "a failure in the
+	# environment or the grammar file", above STATUS_CRITICAL_FAILURE) was
+	# tried first and was wrong: it made every run touching those rules
+	# exit as a failure for a deliberately-provoked, correctly-handled
+	# refusal. STATUS_SEMANTIC_ERROR (22, "errors caused by the randomness
+	# of the test") is the right bucket, matching its siblings above.
+	ER_CAPACITY_EXCEEDED()			=> STATUS_SEMANTIC_ERROR,
 
 	ER_PARTITION_MGMT_ON_NONPARTITIONED()	=> STATUS_SEMANTIC_ERROR,
 	ER_DROP_LAST_PARTITION()		=> STATUS_SEMANTIC_ERROR,

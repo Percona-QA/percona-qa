@@ -75,7 +75,14 @@ sub report {
 	my $orig_datadir = $datadir.'_orig';
 	my $pid = $reporter->serverInfo('pid');
 
+	# 'storage_engine' was removed/renamed to 'default_storage_engine' as of
+	# MySQL 5.7+ (confirmed empty on this 9.7 server) -- without this
+	# fallback, the ALTER TABLE ... ENGINE = <empty> a few lines below is a
+	# plain SQL syntax error, misreported as STATUS_DATABASE_CORRUPTION on
+	# the very first table checked (any table, not specific to this test's
+	# own data) before the real per-table consistency check ever runs.
 	my $engine = $reporter->serverVariable('storage_engine');
+	$engine = $reporter->serverVariable('default_storage_engine') if not $engine;
 
 	my $dbh_prev = DBI->connect($reporter->dsn());
 

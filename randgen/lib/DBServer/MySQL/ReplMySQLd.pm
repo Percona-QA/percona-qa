@@ -224,23 +224,67 @@ sub waitForReplicaSync {
     my ($file, $pos) = $source_dbh->selectrow_array($terms->{binlog_status});
     say("source status $file/$pos");
 
-    my $replica_dbh = $self->replica->dbh;
-    if (not defined $replica_dbh) {
-        say("waitForReplicaSync: replica connection is gone (server already stopped?), cannot compare.");
-        return DBSTATUS_FAILURE;
+    # pos_wait_func blocks for as long as it takes (no timeout is passed --
+    # that is deliberate, we want to wait as long as the replica needs),
+    # and a long enough block can trip a client-side "Lost connection to
+    # MySQL server during query" that has nothing to do with the replica's
+    # own health. Confirmed live: this raced ahead of a replica that was
+    # still correctly catching up (confirmed separately by restarting it
+    # standalone afterward -- fully caught up, no data loss), causing the
+    # post-run source/replica comparison to run against data that simply
+    # hadn't finished replicating yet, and reporting a false divergence.
+    # Retry a bounded number of times, via a fresh handle each time
+    # (MySQLd::dbh's own ping-and-reconnect, re-invoked by calling it
+    # again rather than reusing the handle the failed call was made on),
+    # before concluding the replica has actually stopped.
+    my $max_attempts = 5;
+    for (my $attempt = 1; $attempt <= $max_attempts; $attempt++) {
+        my $replica_dbh = $self->replica->dbh;
+        if (not defined $replica_dbh) {
+            say("waitForReplicaSync: replica connection is gone (server already stopped?), cannot compare.");
+            return DBSTATUS_FAILURE;
+        }
+
+        my $wait_result = $replica_dbh->selectrow_array("SELECT ".$terms->{pos_wait_func}."('$file',$pos)");
+        return DBSTATUS_OK if defined $wait_result;
+
+        # The handle the wait just failed on may itself now be broken;
+        # ask for a fresh one (dbh() pings and reconnects if so) before
+        # checking why.
+        my $status_dbh = $self->replica->dbh;
+        if (not defined $status_dbh) {
+            say("waitForReplicaSync: replica connection is gone after a failed wait (attempt $attempt/$max_attempts), cannot compare.");
+            return DBSTATUS_FAILURE;
+        }
+
+        my $replica_status = $status_dbh->selectrow_hashref($terms->{replica_status});
+        if (not defined $replica_status) {
+            # Couldn't reach it even right after a successful reconnect
+            # (dbh()'s ping already confirmed the connection is up) --
+            # a genuinely dead replica would have failed that ping too,
+            # so treat this as transient and retry.
+            say("waitForReplicaSync: status check failed on attempt $attempt/$max_attempts (connection up but query failed); retrying.");
+            Time::HiRes::sleep(1);
+            next;
+        }
+
+        my $err = $replica_status->{Last_SQL_Error} || $replica_status->{Last_Error} || '';
+        my $sql_running = $replica_status->{Replica_SQL_Running};
+        $sql_running = $replica_status->{Slave_SQL_Running} if not defined $sql_running;
+        $sql_running = '' if not defined $sql_running;
+        if ($err ne '' || lc($sql_running) eq 'no') {
+            say("Replica SQL thread has stopped with error: ".$err);
+            return DBSTATUS_FAILURE;
+        }
+
+        # Connected, SQL thread still running, no error logged -- the wait
+        # query's own connection drop was transient. Retry the wait itself.
+        say("waitForReplicaSync: wait attempt $attempt/$max_attempts lost its connection but the replica SQL thread is still running cleanly; retrying.");
+        Time::HiRes::sleep(1);
     }
 
-    my $wait_result = $replica_dbh->selectrow_array("SELECT ".$terms->{pos_wait_func}."('$file',$pos)");
-    if (not defined $wait_result) {
-        my $replica_status = $replica_dbh->selectrow_hashref($terms->{replica_status});
-        my $err = (defined $replica_status)
-            ? ($replica_status->{Last_SQL_Error} || $replica_status->{Last_Error} || '')
-            : '';
-        say("Replica SQL thread has stopped with error: ".$err);
-		return DBSTATUS_FAILURE;
-    } else {
-        return DBSTATUS_OK;
-    }
+    say("waitForReplicaSync: replica never confirmed caught up after $max_attempts attempts.");
+    return DBSTATUS_FAILURE;
 }
 
 sub stopServer {
