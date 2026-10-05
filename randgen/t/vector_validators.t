@@ -1,0 +1,154 @@
+# Copyright (C) 2026 Percona LLC and/or its affiliates.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+
+# Server-less unit tests for the pure logic behind VectorHintHonoured and
+# VectorAnnEquivalence: ANN query parsing, hint-scope semantics, the
+# known-bug (XFAIL/XPASS) verdicts and the result-set checker.
+# Run: perl t/vector_validators.t   (from the randgen root)
+
+use strict;
+use lib 'lib';
+use lib '../lib';
+
+use Test::More;
+
+use GenTest::VectorQuery;
+use GenTest::Validator::VectorHintHonoured;
+use GenTest::Validator::VectorAnnEquivalence;
+
+my $V = "ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 3";
+sub hq { "SELECT id, label FROM vidx_small @_ $V" }
+
+# --- parse_ann: accepted shapes -------------------------------------------
+{
+	my $a = GenTest::VectorQuery::parse_ann("SELECT id FROM vidx_small $V /* ExpectVectorAnn */;");
+	ok($a, 'plain ANN query parses');
+	is($a->{table}, 'vidx_small', 'table');
+	is($a->{column}, 'v', 'column');
+	is($a->{limit}, 3, 'limit');
+	is($a->{metric}, 'EUCLIDEAN', 'metric');
+	is(scalar @{$a->{hints}}, 0, 'no hints');
+
+	$a = GenTest::VectorQuery::parse_ann(hq("IGNORE INDEX FOR ORDER BY (vk_small)"));
+	is_deeply($a->{hints}, [{ kind => 'IGNORE', scope => 'ORDER BY', names => ['vk_small'] }], 'scoped IGNORE hint');
+
+	$a = GenTest::VectorQuery::parse_ann(hq("USE INDEX (PRIMARY, `k1`) IGNORE INDEX FOR JOIN (vk_small)"));
+	is_deeply([map { "$_->{kind}/$_->{scope}/@{$_->{names}}" } @{$a->{hints}}],
+		['USE/ALL/PRIMARY k1', 'IGNORE/JOIN/vk_small'], 'two hint clauses, backticks stripped');
+
+	$a = GenTest::VectorQuery::parse_ann("SELECT id FROM `test`.`t1` WHERE label <> 'a(b' $V");
+	is($a->{schema}, 'test', 'schema qualifier');
+	is($a->{where}, "label <> 'a(b'", 'WHERE kept verbatim, paren inside string tolerated');
+}
+
+# --- parse_ann: rejected shapes (must not be validated) ---------------------
+for my $bad (
+	"SELECT id FROM a JOIN b ON a.id=b.id $V",
+	"SELECT id FROM a x $V",
+	"SELECT id FROM vidx_small GROUP BY id $V",
+	"SELECT id FROM vidx_small ORDER BY id LIMIT 3",
+	"SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') DESC LIMIT 3",
+	"SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN')",
+	"SELECT id FROM vidx_small WHERE id IN (SELECT id FROM x) $V",
+	"UPDATE vidx_small SET label='x' $V",
+) {
+	is(GenTest::VectorQuery::parse_ann($bad), undef, "rejected: $bad");
+}
+
+# --- expected_vector_use: hint x scope matrix ------------------------------
+sub expect {
+	my ($hint_sql, $vk) = @_;
+	my $a = GenTest::VectorQuery::parse_ann(hq($hint_sql));
+	return GenTest::VectorQuery::expected_vector_use($a->{hints}, $vk // 'vk_small');
+}
+my @matrix = (
+	# hint clause                                  expected   (JOIN keeps, ORDER BY keeps)
+	['',                                                 1, 1, 1],
+	['IGNORE INDEX (vk_small)',                          0, 0, 0],
+	['IGNORE INDEX FOR JOIN (vk_small)',                 0, 0, 1],
+	['IGNORE INDEX FOR ORDER BY (vk_small)',             0, 1, 0],
+	['IGNORE INDEX FOR GROUP BY (vk_small)',             1, 1, 1],
+	['IGNORE INDEX (PRIMARY)',                           1, 1, 1],
+	['USE INDEX (vk_small)',                             1, 1, 1],
+	['USE INDEX (PRIMARY)',                              0, 0, 0],
+	['USE INDEX FOR ORDER BY (PRIMARY)',                 0, 1, 0],
+	['USE INDEX FOR JOIN (PRIMARY)',                     0, 0, 1],
+	['USE INDEX FOR GROUP BY (PRIMARY)',                 1, 1, 1],
+	['FORCE INDEX (vk_small)',                           1, 1, 1],
+	['FORCE INDEX (PRIMARY)',                            0, 0, 0],
+	['USE INDEX (PRIMARY) USE INDEX (vk_small)',         1, 1, 1],   # lists are unioned
+	['USE INDEX (vk_small) IGNORE INDEX (vk_small)',     0, 0, 0],   # IGNORE wins
+	['IGNORE INDEX FOR ORDER BY (vk_small) USE INDEX FOR ORDER BY (vk_small)', 0, 1, 0],
+);
+foreach my $m (@matrix) {
+	my ($hint, $exp, $join, $ob) = @$m;
+	my ($got, $d) = expect($hint);
+	is($got, $exp, "expected use for [$hint]");
+	is("$d->{join}$d->{order_by}", "$join$ob", "  scope detail for [$hint]");
+}
+my ($undef_exp) = expect('FORCE INDEX FOR ORDER BY (vk_small)');
+is($undef_exp, undef, 'FORCE INDEX FOR ORDER BY is not asserted');
+
+# --- VectorHintHonoured::evaluate: verdicts incl. known-bug region ----------
+sub verdict { return (GenTest::Validator::VectorHintHonoured::evaluate(@_))[0] }
+is(verdict(hq('IGNORE INDEX (vk_small)'), 'vk_small', 0), 'PASS',  'honoured IGNORE passes');
+is(verdict(hq('IGNORE INDEX (vk_small)'), 'vk_small', 1), 'FAIL',  'ignored IGNORE INDEX (unscoped) is a hard FAIL (not a known bug)');
+is(verdict(hq('IGNORE INDEX FOR JOIN (vk_small)'), 'vk_small', 1), 'FAIL', 'FOR JOIN not honoured is a hard FAIL');
+is(verdict(hq('USE INDEX (PRIMARY)'), 'vk_small', 1), 'FAIL', 'USE INDEX (PRIMARY) not honoured is a hard FAIL');
+is(verdict(hq('FORCE INDEX (vk_small)'), 'vk_small', 0), 'FAIL', 'FORCE INDEX (vk) but vector search not used is a FAIL');
+is(verdict(hq('FORCE INDEX (vk_small)'), 'vk_small', 1), 'PASS', 'FORCE INDEX (vk) used passes');
+is(verdict(hq('IGNORE INDEX FOR GROUP BY (vk_small)'), 'vk_small', 0), 'FAIL', 'GROUP BY scope has no effect: not using vector search is a FAIL');
+my @r = GenTest::Validator::VectorHintHonoured::evaluate(hq('IGNORE INDEX FOR ORDER BY (vk_small)'), 'vk_small', 1);
+is($r[0], 'XFAIL', 'FOR ORDER BY not honoured is the known bug');
+is($r[2], 'PS-11626', '  with its bug id');
+@r = GenTest::Validator::VectorHintHonoured::evaluate(hq('USE INDEX FOR ORDER BY (PRIMARY)'), 'vk_small', 1);
+is($r[0], 'XFAIL', 'USE INDEX FOR ORDER BY (PRIMARY) not honoured is the known bug');
+is(verdict(hq('IGNORE INDEX FOR ORDER BY (vk_small)'), 'vk_small', 0), 'XPASS', 'FOR ORDER BY honoured => XPASS (fixed)');
+is(verdict(hq('FORCE INDEX FOR ORDER BY (vk_small)'), 'vk_small', 1), 'WONT_HANDLE', 'FORCE ... FOR ORDER BY not asserted');
+is(verdict("SELECT id FROM vidx_small $V", 'vk_small', 1), 'WONT_HANDLE', 'no hint: left to VectorAnnExplain');
+is(verdict('SELECT 1', 'vk_small', 1), 'WONT_HANDLE', 'non-ANN query');
+
+# --- known_bug_outcome: strict switches ------------------------------------
+{
+	local $ENV{VECTOR_KNOWN_BUGS_STRICT};
+	local $ENV{VECTOR_XPASS_FAIL};
+	is(GenTest::VectorQuery::known_bug_outcome('T-1', 0, 'x'), 1, 'XFAIL does not fail by default');
+	is(GenTest::VectorQuery::known_bug_outcome('T-1', 1, 'x'), 1, 'XPASS does not fail by default');
+	$ENV{VECTOR_KNOWN_BUGS_STRICT} = 1;
+	is(GenTest::VectorQuery::known_bug_outcome('T-1', 0, 'x'), 0, 'XFAIL fails under VECTOR_KNOWN_BUGS_STRICT');
+	is(GenTest::VectorQuery::known_bug_outcome('T-1', 1, 'x'), 1, '  but XPASS still does not');
+	delete $ENV{VECTOR_KNOWN_BUGS_STRICT};
+	$ENV{VECTOR_XPASS_FAIL} = 1;
+	is(GenTest::VectorQuery::known_bug_outcome('T-1', 1, 'x'), 0, 'XPASS fails under VECTOR_XPASS_FAIL');
+}
+
+# --- VectorAnnEquivalence::check_resultsets --------------------------------
+# rows are [id, distance]; $ann = rows from the index query, $exact = ALL rows
+# of the scan query ordered by distance.
+my @exact = map { [$_, $_ * 1.0] } 1 .. 10;      # id i is at distance i
+sub chk { return GenTest::Validator::VectorAnnEquivalence::check_resultsets(@_) }
+
+is_deeply([chk([[1,1],[2,2],[3,3]], \@exact, 3)], [], 'exact answer: no violations');
+is_deeply([chk([[1,1],[2,2],[4,4]], \@exact, 3)], [], 'approximate answer (misses 3, still valid rows): tolerated');
+is_deeply([chk([], \@exact, 3)], [], 'empty answer (WHERE/graph filtered everything): tolerated');
+is_deeply([chk([[1,1],[2,2],[3,3],[4,4]], \@exact, 3)], ['more rows than LIMIT (4 > 3)'], 'too many rows');
+like((chk([[1,1],[1,1],[3,3]], \@exact, 3))[0], qr/duplicate id 1/, 'duplicate id');
+like((chk([[1,1],[99,2],[3,3]], \@exact, 3))[0], qr/id 99 .*not in the exact result/, 'row that does not exist in the scan result');
+like((chk([[2,2],[1,1],[3,3]], \@exact, 3))[0], qr/not non-decreasing/, 'distances out of order');
+like((chk([[1,1],[2,2.5],[3,3]], \@exact, 3))[0], qr/distance of id 2 is 2\.5 but the exact distance is 2 /s, 'distance disagrees with the exact distance for that id');
+is_deeply([chk([[1,1.00001],[2,2],[3,3]], \@exact, 3)], [], 'tiny relative distance error tolerated');
+is_deeply([chk([[1,0],[2,0]], [[1,0],[2,0],[3,0]], 3)], [], 'ties at distance 0 are fine');
+
+# --- recall --------------------------------------------------------------
+is(GenTest::Validator::VectorAnnEquivalence::recall([[1,1],[2,2],[4,4]], \@exact, 3), 2/3, 'recall 2/3');
+is(GenTest::Validator::VectorAnnEquivalence::recall([], [], 3), undef, 'recall undefined with nothing to find');
+
+done_testing();
