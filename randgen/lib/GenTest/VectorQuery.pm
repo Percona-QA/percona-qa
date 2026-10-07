@@ -82,7 +82,7 @@ sub unquote {
 
 # Parses a single-table "ANN query":
 #   SELECT <cols> FROM [schema.]table [hints] [WHERE ...]
-#     ORDER BY DISTANCE(col, <const expr>[, 'METRIC']) LIMIT n
+#     ORDER BY DISTANCE(col, <const expr>[, 'METRIC']) LIMIT n [OFFSET m | LIMIT m, n]
 # Returns a hashref, or undef for anything else (joins, aliases, GROUP BY,
 # DESC, UNION, subqueries...). Hint clauses are returned as
 #   { kind => IGNORE|USE|FORCE, scope => ALL|JOIN|ORDER BY|GROUP BY, names => [..] }
@@ -116,8 +116,11 @@ sub parse_ann {
 	my ($inner, $after) = balanced($rest, $paren_at);
 	return undef unless defined $inner;
 	my $tail = substr($rest, $after);
-	return undef unless $tail =~ /^\s*(?:ASC\s+)?LIMIT\s+(\d+)\s*$/i;
-	my $limit = $1;
+	my ($limit, $offset);
+	if    ($tail =~ /^\s*(?:ASC\s+)?LIMIT\s+(\d+)\s+OFFSET\s+(\d+)\s*$/i) { ($limit, $offset) = ($1, $2); }
+	elsif ($tail =~ /^\s*(?:ASC\s+)?LIMIT\s+(\d+)\s*,\s*(\d+)\s*$/i)      { ($offset, $limit) = ($1, $2); }
+	elsif ($tail =~ /^\s*(?:ASC\s+)?LIMIT\s+(\d+)\s*$/i)                    { ($limit, $offset) = ($1, 0); }
+	else { return undef; }
 	return undef if $limit < 1;
 
 	my @args = split_args($inner);
@@ -127,7 +130,7 @@ sub parse_ann {
 	return {
 		select => $sel, schema => $schema, table => $table, hints => \@hints,
 		where => $where, order_expr => $fn_name . '(' . $inner . ')',
-		column => unquote($args[0]), metric => $metric, limit => $limit,
+		column => unquote($args[0]), metric => $metric, limit => $limit, offset => $offset,
 		qualified_table => (defined $schema ? "`$schema`.`$table`" : "`$table`"),
 		sql => $q,
 	};
@@ -191,6 +194,19 @@ sub vector_index_names {
 	return map { $_->[0] } grep { lc($_->[1]) eq lc($column) } @$rows;
 }
 
+# Non-vector columns of [schema.]table as [{ name, virtual }]; virtual is 1 for
+# a VIRTUAL GENERATED column (not stored in the clustered record, computed on read).
+sub comparable_columns {
+	my ($dbh, $schema, $table) = @_;
+	my $rows = $dbh->selectall_arrayref(
+		"SELECT COLUMN_NAME, DATA_TYPE, EXTRA FROM information_schema.columns " .
+		"WHERE table_schema = IFNULL(?, DATABASE()) AND table_name = ? ORDER BY ordinal_position",
+		undef, $schema, $table);
+	return () unless $rows;
+	return map { { name => $_->[0], virtual => (($_->[2] // '') =~ /VIRTUAL GENERATED/i ? 1 : 0) } }
+		grep { lc($_->[1]) ne 'vector' } @$rows;
+}
+
 # Single-column primary key name, or undef.
 sub primary_key {
 	my ($dbh, $schema, $table) = @_;
@@ -199,6 +215,44 @@ sub primary_key {
 		"WHERE table_schema = IFNULL(?, DATABASE()) AND table_name = ? AND index_name = 'PRIMARY' ORDER BY seq_in_index",
 		undef, $schema, $table);
 	return (defined $rows && @$rows == 1) ? $rows->[0][0] : undef;
+}
+
+# The exact twin of a parsed ANN query: the same statement with every vector
+# index of the table ignored, so it is answered by a scan + sort.
+sub twin_sql {
+	my ($ann, $vk) = @_;
+	my $where = $ann->{where} ne '' ? " WHERE $ann->{where}" : '';
+	my $limit = "LIMIT $ann->{limit}" . ($ann->{offset} ? " OFFSET $ann->{offset}" : '');
+	return "SELECT $ann->{select} FROM $ann->{qualified_table} IGNORE INDEX (`$vk`)$where ORDER BY $ann->{order_expr} $limit";
+}
+
+# Error numbers that may legitimately differ between an ANN query and its scan twin
+# (timing, session or data dependent), so a difference proves nothing:
+#   transient / environment: lock wait, deadlock, killed, connection lost, resource limits,
+#                            statement timeouts
+#   DDL-churn dependent:     table/column/index gone or just re-created
+#   data dependent:          a DOUBLE overflow (1690) or out-of-range value raised by
+#                            DISTANCE() for a row the scan visits but the ANN search never does
+my %PARITY_SKIP = map { $_ => 1 } (
+	1205, 1213, 1317, 2006, 2013, 2003, 1053, 1040, 1041, 1114, 1021, 3024, 1969, 3169, 3170,
+	1146, 1054, 1051, 1176, 1091, 1060, 1061, 1072, 3037, 1049,
+	1690, 1264, 1292, 1366,
+);
+sub parity_skip_codes { return \%PARITY_SKIP; }
+
+# Pure classifier (unit-tested without a server).
+#   $orig, $twin: error numbers (0/undef = success) of the ANN query and its scan twin.
+# Returns one of: BOTH_OK, MATCH (same error), SKIP (a transient or data-dependent error on
+# either side), MISMATCH (one succeeds where the other fails, or different errors).
+sub classify_parity {
+	my ($orig, $twin, $extra_skip) = @_;
+	$orig ||= 0; $twin ||= 0;
+	foreach my $c ($orig, $twin) {
+		return 'SKIP' if $c && ($PARITY_SKIP{$c} || ($extra_skip && $extra_skip->{$c}));
+	}
+	return 'BOTH_OK' if !$orig && !$twin;
+	return 'MATCH'   if $orig == $twin;
+	return 'MISMATCH';
 }
 
 # ---------------------------------------------------------------------------
@@ -212,24 +266,37 @@ sub primary_key {
 # rotting. Two switches keep the marker honest:
 #   VECTOR_KNOWN_BUGS_STRICT=1  an expected failure FAILS the run (proves the
 #                               check still detects the bug)
-#   VECTOR_XPASS_FAIL=1         an unexpected pass FAILS the run (CI: stale
-#                               markers must be removed)
+#   VECTOR_XPASS_FAIL=1         a STREAK of unexpected passes (VECTOR_XPASS_STREAK,
+#                               default 25) FAILS the run (CI: stale markers must
+#                               be removed)
 # ---------------------------------------------------------------------------
-my (%xfail, %xpass);
+my (%xfail, %xpass, %streak);
 
 # $correct: did the server behave correctly for this query?
 # Returns 1 if the run may continue (not a failure), 0 if it must fail.
+#
+# An expected failure is simply counted. An unexpected pass is NOT evidence that
+# the bug is fixed on its own: a single correct result can be a coincidence (0 == 0
+# for a zero row, a plan that did not reach the bug, a filter that selected the same
+# rows by chance). "Appears fixed" is therefore only reported after a STREAK of
+# VECTOR_XPASS_STREAK (default 25) consecutive correct results for the bug with no
+# expected failure in between; the streak resets on every expected failure.
+# VECTOR_XPASS_FAIL=1 fails the run only once that streak is reached.
 sub known_bug_outcome {
 	my ($bug, $correct, $context) = @_;
 	if (!$correct) {
 		my $n = ++$xfail{$bug};
+		$streak{$bug} = 0;
 		say("VectorKnownBug: XFAIL $bug (expected failure #$n): $context")
 			if $n == 1 || $n % 100 == 0;
 		return $ENV{VECTOR_KNOWN_BUGS_STRICT} ? 0 : 1;
 	}
-	my $n = ++$xpass{$bug};
-	say("VectorKnownBug: XPASS $bug -- the query behaved CORRECTLY; the bug appears fixed, remove its marker: $context")
-		if $n == 1 || $n % 100 == 0;
+	$xpass{$bug}++;
+	my $run = ++$streak{$bug};
+	my $need = $ENV{VECTOR_XPASS_STREAK} || 25;
+	return 1 if $run < $need;
+	say("VectorKnownBug: XPASS $bug -- $run consecutive correct results with no expected failure in between; the bug appears fixed, remove its marker. Last: $context")
+		if $run == $need || $run % 100 == 0;
 	return $ENV{VECTOR_XPASS_FAIL} ? 0 : 1;
 }
 

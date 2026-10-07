@@ -322,6 +322,7 @@ use constant	ER_NON_SCALAR_USED_AS_KEY		=> 6134;
 use constant	ER_DATA_INCOMPATIBLE_WITH_VECTOR	=> 6136;
 use constant	ER_EXCEEDS_VECTOR_MAX_DIMENSIONS	=> 6137;
 use constant	ER_TO_VECTOR_CONVERSION			=> 6138;
+use constant	ER_VECTOR_INDEX_WRONG_DIMENSIONS	=> 7040;	# a too-short/empty vector refused by the vector index (PS-11578, PS-11583)
 use constant	ER_WRONG_ARGUMENTS			=> 1210;	# generic, but this grammar's own dimension-mismatch DISTANCE() refusals reach it
 use constant	ER_DATA_OUT_OF_RANGE			=> 1690;	# generic, but this grammar's own DISTANCE() overflow refusal reaches it
 use constant	ER_CAPACITY_EXCEEDED			=> 3170;	# generic ("bound reached, refused cleanly"), but innodb_hnsw_max_memory is this grammar's main trigger for it
@@ -414,6 +415,7 @@ my %err2type = (
 	ER_DATA_INCOMPATIBLE_WITH_VECTOR()	=> STATUS_SEMANTIC_ERROR,
 	ER_EXCEEDS_VECTOR_MAX_DIMENSIONS()	=> STATUS_SEMANTIC_ERROR,
 	ER_TO_VECTOR_CONVERSION()		=> STATUS_SEMANTIC_ERROR,
+	ER_VECTOR_INDEX_WRONG_DIMENSIONS()	=> STATUS_SEMANTIC_ERROR,
 	ER_WRONG_ARGUMENTS()			=> STATUS_SEMANTIC_ERROR,
 	ER_DATA_OUT_OF_RANGE()			=> STATUS_SEMANTIC_ERROR,
 	# NOT the same bucket as ER_OUT_OF_RESOURCES/ER_DISK_FULL below despite
