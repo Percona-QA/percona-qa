@@ -133,6 +133,18 @@ query:
 	ddl_gcol_stored_inplace_refused_check |
 	dml_gcolp_dml | dml_gcolp_dml |
 	dml_gcolp_read_gen |
+	dml_gcold_dml | dml_gcold_dml | dml_gcold_dml |
+	ann_gcold_check | ann_gcold_check |
+	dml_opt_dml | dml_opt_dml | dml_opt_dml |
+	ann_opt_limit_vs_size | ann_opt_limit_vs_size | ann_opt_limit_vs_size |
+	ann_opt_window | ann_opt_lateral | ann_opt_join_shapes | ann_opt_join_shapes |
+	ann_opt_explain | ann_opt_toggles | ann_opt_oracle | ann_opt_oracle | ann_opt_view |
+	ann_opt_error_shapes | ann_opt_error_shapes | ann_opt_error_shapes |
+	dml_dup_dml | dml_dup_dml | dml_dup_dml | dml_dup_dml |
+	ann_dup_query | ann_dup_query | ann_dup_query | ann_dup_query | ann_dup_history | ann_dup_history | ann_dup_oracle | ann_dup_oracle | ann_complete_distinct |
+	dml_big_dml | dml_big_dml | dml_big_dml |
+	ann_big_query | ann_big_query | ann_big_query | ann_big_query |
+	ann_big_hint | ann_big_hint | ann_big_oracle | ann_big_oracle | ann_big_efsearch | ddl_churn_big |
 	ddl_ftvec_separate_cycle |
 	dml_ftvec_match_read | dml_ftvec_match_read |
 	dml_ftp_dml | dml_ftp_dml |
@@ -168,13 +180,19 @@ dml_insert_scale:
 # UPDATE of the vector column replaces a node -- exercises the label /
 # stale-node path (design doc section 15/16: the old node must stop being
 # returned once its label no longer matches the base row).
+# NOTE (found by a 2 h ASan run, 2026-10-07): the random-row UPDATE/DELETE rules on vidx_small
+# pick from `id > 5` so they can never modify or delete the five anchor rows (ids 1-5,
+# init_vectors_hnsw.sql). dml_insert_boundary_small's eq_lookup_hits and
+# ann_query_filtered_exact_count_check assert the anchors exist; after ~1 h of random DML an
+# unprotected pick removed anchor_1 and every later hit of those checks failed spuriously
+# (CheckFieldValue: result 0, condition = 1).  The REPLACE rules already draw ids >= 6.
 dml_update_small:
 	UPDATE vidx_small SET v = STRING_TO_VECTOR(_vec4)
-	 WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small ORDER BY RAND() LIMIT 1 ) t ) ;
+	 WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
 
 dml_delete_small:
 	DELETE FROM vidx_small
-	 WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small ORDER BY RAND() LIMIT 1 ) t ) ;
+	 WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
 
 # A committed insert: the row and its graph node must both be there
 # afterwards (F3/F6).
@@ -1083,10 +1101,10 @@ dml_insert_ignore_dim_long_BUG:
 # ---------------------------------------------------------------------------
 
 dml_update_dim_short_BUG:
-	UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small ORDER BY RAND() LIMIT 1 ) t ) ;
+	UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
 
 dml_update_dim_long_BUG:
-	SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION' ; UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3,4,5]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small ORDER BY RAND() LIMIT 1 ) t ) ;
+	SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION' ; UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3,4,5]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
 
 # ---------------------------------------------------------------------------
 # CONFIRMED BUG, a THIRD, mechanically distinct manifestation -- this one is
@@ -2676,8 +2694,10 @@ dml_colp_extra_use:
 # generated column OVER the vector column (a different, earlier code path); this
 # one adds a VIRTUAL and a STORED generated column over `n`, indexes both,
 # inserts/updates through them, runs an ANN query filtered on a generated
-# column, asserts every generated value matches its base column, and drops
-# everything again (innobase_get_computed_value, prepare_inplace_add_virtual,
+# column and checks that every generated value it RETURNS matches its base
+# column (@v9_gcol_ann_bad: the HNSW read path), then checks the same for the
+# whole table by a plain scan (@v9_gcol_bad: a different read path that never
+# touches the vector index), and drops everything again (innobase_get_computed_value, prepare_inplace_add_virtual,
 # innodb_base_col_setup_for_stored ...).  One cycle at a time (GET_LOCK);
 # plain DML on the table runs concurrently.  The VIRTUAL column is added with
 # ALGORITHM=INPLACE | COPY | DEFAULT; a STORED one cannot be added INPLACE
@@ -2686,9 +2706,9 @@ dml_colp_extra_use:
 # ---------------------------------------------------------------------------
 
 ddl_gcol_cycle_check:
-	CALL test.v9_gcol_cycle('INPLACE', _vec4) ; SELECT @v9_gcol_bad AS gcol_mismatches /* Validate 1 = 0 for row 1 */ |
-	CALL test.v9_gcol_cycle('COPY', _vec4) ; SELECT @v9_gcol_bad AS gcol_mismatches /* Validate 1 = 0 for row 1 */ |
-	CALL test.v9_gcol_cycle('DEFAULT', _vec4) ; SELECT @v9_gcol_bad AS gcol_mismatches /* Validate 1 = 0 for row 1 */ ;
+	CALL test.v9_gcol_cycle('INPLACE', _vec4) ; SELECT @v9_gcol_ann_bad AS gcol_ann_mismatches, @v9_gcol_ann_cnt AS rows_examined /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ ; SELECT @v9_gcol_filt_diff AS gcol_filtered_ann_diff, @v9_gcol_filt_truth AS truth_rows /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ ; SELECT @v9_gcol_ann_stored_bad AS gcol_ann_stored_mismatches /* Validate 1 = 0 for row 1 */ ; SELECT @v9_gcol_idx_diff AS gcol_index_vs_scan_diff /* Validate 1 = 0 for row 1 */ ; SELECT @v9_gcol_bad AS gcol_mismatches /* Validate 1 = 0 for row 1 */ |
+	CALL test.v9_gcol_cycle('COPY', _vec4) ; SELECT @v9_gcol_ann_bad AS gcol_ann_mismatches, @v9_gcol_ann_cnt AS rows_examined /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ ; SELECT @v9_gcol_filt_diff AS gcol_filtered_ann_diff, @v9_gcol_filt_truth AS truth_rows /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ ; SELECT @v9_gcol_ann_stored_bad AS gcol_ann_stored_mismatches /* Validate 1 = 0 for row 1 */ ; SELECT @v9_gcol_idx_diff AS gcol_index_vs_scan_diff /* Validate 1 = 0 for row 1 */ ; SELECT @v9_gcol_bad AS gcol_mismatches /* Validate 1 = 0 for row 1 */ |
+	CALL test.v9_gcol_cycle('DEFAULT', _vec4) ; SELECT @v9_gcol_ann_bad AS gcol_ann_mismatches, @v9_gcol_ann_cnt AS rows_examined /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ ; SELECT @v9_gcol_filt_diff AS gcol_filtered_ann_diff, @v9_gcol_filt_truth AS truth_rows /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ ; SELECT @v9_gcol_ann_stored_bad AS gcol_ann_stored_mismatches /* Validate 1 = 0 for row 1 */ ; SELECT @v9_gcol_idx_diff AS gcol_index_vs_scan_diff /* Validate 1 = 0 for row 1 */ ; SELECT @v9_gcol_bad AS gcol_mismatches /* Validate 1 = 0 for row 1 */ ;
 
 # Self-cleaning: if the INPLACE add were ever accepted the second statement
 # removes the column again; as refused it never runs.
@@ -2703,12 +2723,497 @@ dml_gcolp_dml:
 	SELECT id FROM vx_gen_probe ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _small_limit ;
 
 # Reads the generated columns directly: ER_BAD_FIELD_ERROR (1054) while the
-# cycle has them dropped -- expected.
+# cycle has them dropped -- expected.  The two COUNT(*) forms CHECK the values the
+# ANN search returns (outside the cycle's own window, with other threads' DML
+# running); an errored one is skipped by CheckFieldValue.
 dml_gcolp_read_gen:
 	SELECT COUNT(*) FROM vx_gen_probe WHERE gv >= 0 |
 	SELECT id, gv, gs FROM vx_gen_probe WHERE gs > 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _small_limit |
 	SELECT id FROM vx_gen_probe WHERE gs = 5 |
+	SELECT COALESCE(SUM(NOT (gv <=> n * 2)), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, gv FROM vx_gen_probe ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SELECT COALESCE(SUM(NOT (gs <=> n + 1)), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, gs FROM vx_gen_probe ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ |
 	SELECT id FROM vx_gen_probe WHERE gv = 10 ;
+
+# ---------------------------------------------------------------------------
+# Family 5b: tables whose generated columns exist from CREATE TABLE (see
+# init_vectors_hnsw.sql): vx_gcd_idx (gv VIRTUAL + index gi), vx_gcd_noidx (no
+# index), vx_gcd_late (vector key added after the generated columns), each with
+# gv = n * 2 (VIRTUAL), gl = UPPER(label) (VIRTUAL over a string), gs = n + 1
+# (STORED).  Concurrent DML (including n = n + 1 on every row) runs against
+# checked ANN reads:
+#   * every generated value the ANN search RETURNS must equal its base
+#     expression (NULL-safe);
+#   * the same filter written on the generated column and on the base
+#     expression (n + n / 1 + n, deliberately NOT n * 2 / n + 1: an indexed
+#     generated column makes the optimizer rewrite a predicate that matches its
+#     expression into the column itself) must select the same rows from the ANN search -- with PS-11751
+#     the VIRTUAL form returns an empty set while the base-expression form returns
+#     the right rows (a wrong RESULT SET, not just a wrong select-list value).
+# The VIRTUAL-column checks carry /* KnownBug=PS-11751 */: an expected failure
+# (logged, run continues) until the bug is fixed, then an unexpected pass that
+# says so (reported only when a witness field proves the check examined rows); VECTOR_KNOWN_BUGS_STRICT=1 makes them fail the run.  The STORED-column
+# checks are plain hard assertions.
+# ---------------------------------------------------------------------------
+
+dml_gcold_dml:
+	INSERT INTO vx_gcd_idx (label, n, v) VALUES ( 'row', _digit, STRING_TO_VECTOR(_vec4) ) |
+	INSERT INTO vx_gcd_idx (label, n, v) VALUES ( 'r_x', _digit, STRING_TO_VECTOR(_vec4) ), ( 'r_y', _digit, STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_gcd_idx SET n = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_idx ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_idx SET n = LEAST(n + 1, 16) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_idx ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_idx SET label = CONCAT('r', _digit) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_idx ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_idx SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_idx ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_gcd_idx WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_idx ORDER BY RAND() LIMIT 1 ) t ) |
+	INSERT INTO vx_gcd_noidx (label, n, v) VALUES ( 'row', _digit, STRING_TO_VECTOR(_vec4) ) |
+	INSERT INTO vx_gcd_noidx (label, n, v) VALUES ( 'r_x', _digit, STRING_TO_VECTOR(_vec4) ), ( 'r_y', _digit, STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_gcd_noidx SET n = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_noidx ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_noidx SET n = LEAST(n + 1, 16) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_noidx ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_noidx SET label = CONCAT('r', _digit) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_noidx ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_noidx SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_noidx ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_gcd_noidx WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_noidx ORDER BY RAND() LIMIT 1 ) t ) |
+	INSERT INTO vx_gcd_late (label, n, v) VALUES ( 'row', _digit, STRING_TO_VECTOR(_vec4) ) |
+	INSERT INTO vx_gcd_late (label, n, v) VALUES ( 'r_x', _digit, STRING_TO_VECTOR(_vec4) ), ( 'r_y', _digit, STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_gcd_late SET n = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_late ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_late SET n = LEAST(n + 1, 16) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_late ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_late SET label = CONCAT('r', _digit) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_late ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_gcd_late SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_late ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_gcd_late WHERE id = ( SELECT id FROM ( SELECT id FROM vx_gcd_late ORDER BY RAND() LIMIT 1 ) t ) ;
+
+ann_gcold_check:
+	SELECT COALESCE(SUM(NOT (gv <=> n * 2) OR NOT (gl <=> UPPER(label))), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, label, gv, gl FROM vx_gcd_idx ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SELECT COALESCE(SUM(NOT (gs <=> n + 1)), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, gs FROM vx_gcd_idx ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ |
+	SET @gcd_q = _vec4 ; SET @gcd_k = _gcd_kv ; WITH a AS (SELECT id FROM vx_gcd_idx WHERE gv > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30), b AS (SELECT id FROM vx_gcd_idx WHERE n + n > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS filt_set_diff, (SELECT COUNT(*) FROM b) AS truth_rows /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SET @gcd_q = _vec4 ; SET @gcd_k = _gcd_ks ; WITH a AS (SELECT id FROM vx_gcd_idx WHERE gs > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30), b AS (SELECT id FROM vx_gcd_idx WHERE 1 + n > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS filt_set_diff, (SELECT COUNT(*) FROM b) AS truth_rows /* Validate 1 = 0 for row 1 */ |
+	SELECT COALESCE(SUM(NOT (gv <=> n * 2) OR NOT (gl <=> UPPER(label))), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, label, gv, gl FROM vx_gcd_noidx ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SELECT COALESCE(SUM(NOT (gs <=> n + 1)), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, gs FROM vx_gcd_noidx ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ |
+	SET @gcd_q = _vec4 ; SET @gcd_k = _gcd_kv ; WITH a AS (SELECT id FROM vx_gcd_noidx WHERE gv > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30), b AS (SELECT id FROM vx_gcd_noidx WHERE n + n > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS filt_set_diff, (SELECT COUNT(*) FROM b) AS truth_rows /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SET @gcd_q = _vec4 ; SET @gcd_k = _gcd_ks ; WITH a AS (SELECT id FROM vx_gcd_noidx WHERE gs > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30), b AS (SELECT id FROM vx_gcd_noidx WHERE 1 + n > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS filt_set_diff, (SELECT COUNT(*) FROM b) AS truth_rows /* Validate 1 = 0 for row 1 */ |
+	SELECT COALESCE(SUM(NOT (gv <=> n * 2) OR NOT (gl <=> UPPER(label))), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, label, gv, gl FROM vx_gcd_late ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SELECT COALESCE(SUM(NOT (gs <=> n + 1)), 0) AS mismatches, COUNT(*) AS rows_examined FROM (SELECT id, n, gs FROM vx_gcd_late ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 30) t /* Validate 1 = 0 for row 1 */ |
+	SET @gcd_q = _vec4 ; SET @gcd_k = _gcd_kv ; WITH a AS (SELECT id FROM vx_gcd_late WHERE gv > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30), b AS (SELECT id FROM vx_gcd_late WHERE n + n > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS filt_set_diff, (SELECT COUNT(*) FROM b) AS truth_rows /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11751 witness=2 */ |
+	SET @gcd_q = _vec4 ; SET @gcd_k = _gcd_ks ; WITH a AS (SELECT id FROM vx_gcd_late WHERE gs > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30), b AS (SELECT id FROM vx_gcd_late WHERE 1 + n > @gcd_k ORDER BY DISTANCE(v, STRING_TO_VECTOR(@gcd_q), 'EUCLIDEAN') LIMIT 30) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS filt_set_diff, (SELECT COUNT(*) FROM b) AS truth_rows /* Validate 1 = 0 for row 1 */ ;
+
+# Thresholds for the filtered-ANN checks.  n starts in 0..16 and the DML below
+# pulls it toward 0..9, so gv = n * 2 spans 0..32 and gs = n + 1 spans 1..17;
+# the ranges are chosen to stay selective (a filter that selects nothing is a
+# vacuous check, one that selects everything saturates LIMIT 30).
+_gcd_kv:
+	2 | 6 | 10 | 14 ;
+
+_gcd_ks:
+	2 | 4 | 6 | 8 ;
+
+# ---------------------------------------------------------------------------
+# Family 9: optimizer shapes (PS-11212 optimizer; vx_opt_a / vx_opt_b).
+# Shapes the earlier families never generated: LIMIT .. OFFSET (both spellings)
+# and LIMIT values around the table size (the optimizer's "LIMIT < table_records"
+# heuristic), window functions, LATERAL, views, STRAIGHT_JOIN, SQL_CALC_FOUND_ROWS,
+# EXPLAIN in TREE / JSON / ANALYZE / traditional form (including EXPLAIN of
+# UPDATE/DELETE ... ORDER BY DISTANCE), and optimizer_switch flags that touch the
+# paths the new code sits on (index_condition_pushdown, prefer_ordering_index,
+# index_merge, derived_merge, ...).  Each switch is turned off, the query run and
+# the switch turned back on in ONE physical line (see hypergraph_explain_check).
+#
+# Oracles:
+#   * VectorAnnErrorParity (validator): every single-table ANN query above is
+#     compared with its IGNORE INDEX twin for the same OUTCOME (success / same error).
+#   * VectorAnnEquivalence / VectorHintHonoured (validators): rows and plan for the
+#     single-table shapes.
+#   * ann_opt_oracle and the second ann_opt_view alternative: ONE statement that runs
+#     the index answer and the scan answer and requires the two id sets to differ by
+#     at most 4 of 5 (approximate search: a tolerance, not equality -- an EMPTY or
+#     badly wrong set is what it catches).  Shapes the validators cannot parse
+#     (joins, LATERAL, derived tables, views) get their correctness check here.
+# EXPLAIN ANALYZE executes the statement.  A view name is per thread
+# (v_opt_<pid>) and created with CREATE OR REPLACE.
+# ---------------------------------------------------------------------------
+
+dml_opt_dml:
+	INSERT INTO vx_opt_a (k, c, label, v) VALUES ( _digit, _digit, 'o', STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_opt_a SET k = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_a ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_opt_a SET c = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_a ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_opt_a SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_a ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_opt_a WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_a ORDER BY RAND() LIMIT 1 ) t ) |
+	INSERT INTO vx_opt_b (k, c, label, v) VALUES ( _digit, _digit, 'o', STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_opt_b SET k = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_b ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_opt_b SET c = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_b ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_opt_b SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_b ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_opt_b WHERE id = ( SELECT id FROM ( SELECT id FROM vx_opt_b ORDER BY RAND() LIMIT 1 ) t ) ;
+
+ann_opt_limit_vs_size:
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, label FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_offset, _opt_limit |
+	SELECT id FROM vx_opt_a WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a WHERE k BETWEEN _digit AND 9 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a WHERE id > _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a WHERE k = _digit AND c < _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a WHERE id IN ( _digit, _tinyint_unsigned, _tinyint_unsigned ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, label FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_offset, _opt_limit |
+	SELECT id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b WHERE k BETWEEN _digit AND 9 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b WHERE id > _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT id FROM vx_opt_b WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b WHERE k = _digit AND c < _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b WHERE id IN ( _digit, _tinyint_unsigned, _tinyint_unsigned ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ;
+
+ann_opt_window:
+	SELECT id, ROW_NUMBER() OVER ( ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') ) AS rn FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, RANK() OVER ( ORDER BY k ) AS rk FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, COUNT(*) OVER () AS cnt FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, SUM(k) OVER ( PARTITION BY c ORDER BY id ) AS s FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, LAG(id) OVER ( ORDER BY id ) AS prev FROM vx_opt_a WHERE k < _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, ROW_NUMBER() OVER ( ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') ) AS rn FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, RANK() OVER ( ORDER BY k ) AS rk FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, COUNT(*) OVER () AS cnt FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, SUM(k) OVER ( PARTITION BY c ORDER BY id ) AS s FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, LAG(id) OVER ( ORDER BY id ) AS prev FROM vx_opt_b WHERE k < _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ;
+
+ann_opt_lateral:
+	SELECT a.id, l.id FROM ( SELECT id FROM vx_opt_a ORDER BY id LIMIT 3 ) a, LATERAL ( SELECT id FROM vx_opt_b WHERE vx_opt_b.k = a.id ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 2 ) l |
+	SELECT a.id, l.id FROM vx_opt_a a, LATERAL ( SELECT id FROM vx_opt_b ORDER BY DISTANCE(vx_opt_b.v, a.v, 'EUCLIDEAN') LIMIT 2 ) l WHERE a.id <= _digit |
+	SELECT s.x, l.id FROM ( SELECT 1 AS x UNION ALL SELECT 2 ) s, LATERAL ( SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ) l |
+	SELECT a.id, l.id FROM vx_opt_a a LEFT JOIN LATERAL ( SELECT id FROM vx_opt_b WHERE vx_opt_b.k = a.k ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) l ON TRUE WHERE a.id <= _digit |
+	SELECT a.id, ( SELECT id FROM vx_opt_b WHERE vx_opt_b.c = a.c ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) AS nearest FROM vx_opt_a a WHERE a.id <= _digit ;
+
+ann_opt_join_shapes:
+	SELECT STRAIGHT_JOIN a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.k = a.k ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT STRAIGHT_JOIN b.id FROM vx_opt_b b JOIN vx_opt_a a ON a.id = b.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT a.id FROM vx_opt_a a STRAIGHT_JOIN vx_opt_b b ON b.id = a.id WHERE b.k < _digit ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT a.id FROM vx_opt_a a LEFT JOIN vx_opt_b b ON b.id = a.id + _tinyint_unsigned ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT SQL_CALC_FOUND_ROWS id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT SQL_CALC_FOUND_ROWS id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset ; SELECT FOUND_ROWS() ;
+
+ann_opt_explain:
+	EXPLAIN FORMAT=JSON SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN FORMAT=JSON SELECT id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	EXPLAIN FORMAT=JSON SELECT a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN FORMAT=JSON SELECT id FROM vx_opt_a WHERE id > _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN FORMAT=TREE SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN FORMAT=TREE SELECT id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	EXPLAIN FORMAT=TREE SELECT a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN FORMAT=TREE SELECT id FROM vx_opt_a WHERE id > _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN ANALYZE SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN ANALYZE SELECT id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	EXPLAIN ANALYZE SELECT a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN ANALYZE SELECT id FROM vx_opt_a WHERE id > _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN SELECT id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	EXPLAIN SELECT a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN SELECT id FROM vx_opt_a WHERE id > _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN FORMAT=JSON UPDATE vx_opt_a SET k = 1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
+	EXPLAIN DELETE FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ;
+
+ann_opt_toggles:
+	SET SESSION optimizer_switch='index_condition_pushdown=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='index_condition_pushdown=on' |
+	SET SESSION optimizer_switch='index_condition_pushdown=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='index_condition_pushdown=on' |
+	SET SESSION optimizer_switch='prefer_ordering_index=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='prefer_ordering_index=on' |
+	SET SESSION optimizer_switch='prefer_ordering_index=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='prefer_ordering_index=on' |
+	SET SESSION optimizer_switch='index_merge=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='index_merge=on' |
+	SET SESSION optimizer_switch='index_merge=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='index_merge=on' |
+	SET SESSION optimizer_switch='derived_merge=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='derived_merge=on' |
+	SET SESSION optimizer_switch='derived_merge=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='derived_merge=on' |
+	SET SESSION optimizer_switch='condition_fanout_filter=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='condition_fanout_filter=on' |
+	SET SESSION optimizer_switch='condition_fanout_filter=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='condition_fanout_filter=on' |
+	SET SESSION optimizer_switch='mrr_cost_based=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='mrr_cost_based=on' |
+	SET SESSION optimizer_switch='mrr_cost_based=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='mrr_cost_based=on' |
+	SET SESSION optimizer_switch='use_index_extensions=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='use_index_extensions=on' |
+	SET SESSION optimizer_switch='use_index_extensions=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='use_index_extensions=on' |
+	SET SESSION optimizer_switch='subquery_materialization_cost_based=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='subquery_materialization_cost_based=on' |
+	SET SESSION optimizer_switch='subquery_materialization_cost_based=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='subquery_materialization_cost_based=on' |
+	SET SESSION optimizer_switch='derived_condition_pushdown=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='derived_condition_pushdown=on' |
+	SET SESSION optimizer_switch='derived_condition_pushdown=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='derived_condition_pushdown=on' |
+	SET SESSION optimizer_switch='semijoin=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='semijoin=on' |
+	SET SESSION optimizer_switch='semijoin=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='semijoin=on' |
+	SET SESSION optimizer_switch='materialization=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='materialization=on' |
+	SET SESSION optimizer_switch='materialization=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='materialization=on' |
+	SET SESSION optimizer_switch='skip_scan=off' ; SELECT id FROM vx_opt_a WHERE k = _digit OR c = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='skip_scan=on' |
+	SET SESSION optimizer_switch='skip_scan=off' ; SELECT id FROM vx_opt_a WHERE id IN ( SELECT id FROM vx_opt_b WHERE k < _digit ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ; SET SESSION optimizer_switch='skip_scan=on' ;
+
+ann_opt_oracle:
+	SET @opt_q = _vec4 ; WITH a AS ( SELECT STRAIGHT_JOIN a.id AS id FROM vx_opt_a a JOIN vx_opt_b b ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT STRAIGHT_JOIN a.id AS id FROM vx_opt_a a IGNORE INDEX (vk) JOIN vx_opt_b b IGNORE INDEX (vk) ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @opt_q = _vec4 ; WITH a AS ( SELECT b.id AS id FROM vx_opt_b b STRAIGHT_JOIN vx_opt_a a ON a.id = b.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT b.id AS id FROM vx_opt_b b IGNORE INDEX (vk) STRAIGHT_JOIN vx_opt_a a IGNORE INDEX (vk) ON a.id = b.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @opt_q = _vec4 ; WITH a AS ( SELECT a.id AS id FROM vx_opt_a a LEFT JOIN vx_opt_b b ON b.id = a.id + 1000 ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT a.id AS id FROM vx_opt_a a IGNORE INDEX (vk) LEFT JOIN vx_opt_b b ON b.id = a.id + 1000 ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @opt_q = _vec4 ; WITH a AS ( SELECT l.id AS id FROM ( SELECT 1 AS x ) s, LATERAL ( SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) l ), b AS ( SELECT l.id AS id FROM ( SELECT 1 AS x ) s, LATERAL ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) l ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @opt_q = _vec4 ; WITH a AS ( SELECT id FROM ( SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) q ), b AS ( SELECT id FROM ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) q ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @opt_q = _vec4 ; WITH a AS ( SELECT id FROM vx_opt_a WHERE k < 5 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) WHERE k < 5 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET SESSION optimizer_switch='index_condition_pushdown=off' ; SET @opt_q = _vec4 ; WITH a AS ( SELECT id FROM vx_opt_a WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ ; SET SESSION optimizer_switch='index_condition_pushdown=on' |
+	SET SESSION optimizer_switch='prefer_ordering_index=off' ; SET @opt_q = _vec4 ; WITH a AS ( SELECT id FROM vx_opt_a WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ ; SET SESSION optimizer_switch='prefer_ordering_index=on' |
+	SET SESSION optimizer_switch='index_merge=off' ; SET @opt_q = _vec4 ; WITH a AS ( SELECT id FROM vx_opt_a WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ ; SET SESSION optimizer_switch='index_merge=on' |
+	SET SESSION optimizer_switch='derived_merge=off' ; SET @opt_q = _vec4 ; WITH a AS ( SELECT id FROM vx_opt_a WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) WHERE k = 3 OR c = 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@opt_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ ; SET SESSION optimizer_switch='derived_merge=on' ;
+
+# Error shapes: wrong-dimension, empty, non-numeric, NULL and non-vector query
+# vectors, a bad metric, and writes of a too-short vector.  These are the queries
+# whose OUTCOME VectorAnnErrorParity compares between the vector index and the scan
+# twin (the ANN query must raise exactly the error the scan raises -- PS-11580 was
+# an empty result instead).  Expected errors: 1210 (ER_WRONG_ARGUMENTS),
+# 6138 (ER_TO_VECTOR_CONVERSION), 7040 (ER_VECTOR_INDEX_WRONG_DIMENSIONS for the
+# writes), 1690 (DOUBLE overflow for 1e39, data dependent).
+ann_opt_error_shapes:
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4,5]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(''), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[a,b,c,d]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, 'abc', 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e39,0,0,0]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'NO_SUCH_METRIC') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'cosine') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT id FROM vx_opt_a WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') AS d FROM vx_opt_a ORDER BY d LIMIT _opt_limit |
+	SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') LIMIT 0 |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4,5]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(''), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[a,b,c,d]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, 'abc', 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e39,0,0,0]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'NO_SUCH_METRIC') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'cosine') LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') LIMIT _opt_limit OFFSET _opt_offset |
+	SELECT id FROM vx_opt_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUCLIDEAN') LIMIT _opt_limit |
+	SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') AS d FROM vx_opt_b ORDER BY d LIMIT _opt_limit |
+	SELECT id FROM vx_opt_b ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'EUCLIDEAN') LIMIT 0 |
+	INSERT INTO vx_opt_a (k, c, label, v) VALUES ( _digit, _digit, 'bad', STRING_TO_VECTOR('[1,2]') ) |
+	UPDATE vx_opt_a SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = _tinyint_unsigned |
+	INSERT INTO vx_opt_a (id, k, c, label, v) VALUES ( _tinyint_unsigned, 0, 0, 'bad', STRING_TO_VECTOR('[1,2]') ) ON DUPLICATE KEY UPDATE v = VALUES(v) |
+	REPLACE INTO vx_opt_a (id, k, c, label, v) VALUES ( _tinyint_unsigned, 0, 0, 'bad', STRING_TO_VECTOR('[9]') ) |
+	INSERT INTO vx_opt_b (k, c, label, v) VALUES ( _digit, _digit, 'bad', STRING_TO_VECTOR('[1,2]') ) |
+	UPDATE vx_opt_b SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = _tinyint_unsigned |
+	INSERT INTO vx_opt_b (id, k, c, label, v) VALUES ( _tinyint_unsigned, 0, 0, 'bad', STRING_TO_VECTOR('[1,2]') ) ON DUPLICATE KEY UPDATE v = VALUES(v) |
+	REPLACE INTO vx_opt_b (id, k, c, label, v) VALUES ( _tinyint_unsigned, 0, 0, 'bad', STRING_TO_VECTOR('[9]') ) ;
+
+_opt_limit:
+	1 | 5 | 5 | 20 | 35 | 39 | 40 | 41 | 60 | 100 ;
+
+_opt_offset:
+	0 | 1 | 3 | 10 | 30 | 39 | 100 ;
+
+ann_opt_view:
+	{ my $n = 'v_opt_' . abs($$); my $q = "'[" . join(',', map { sprintf('%.4f', rand() * 200 - 100) } (1..4)) . "]'"; my $body = ('SELECT id, label, v FROM vx_opt_a', 'SELECT id, k, v FROM vx_opt_a WHERE k < 5', 'SELECT a.id, a.v, b.k FROM vx_opt_a a JOIN vx_opt_b b ON b.id = a.id', 'SELECT id, v FROM vx_opt_b')[int(rand(4))]; my $inner = ($body =~ /FROM vx_opt_b$/) ? 'vx_opt_b' : 'vx_opt_a'; "CREATE OR REPLACE VIEW $n AS $body ; SELECT id FROM $n ORDER BY DISTANCE(v, STRING_TO_VECTOR($q), 'EUCLIDEAN') LIMIT 5 ; SELECT id FROM $n WHERE id > 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR($q), 'EUCLIDEAN') LIMIT 5 OFFSET 2 ; EXPLAIN FORMAT=TREE SELECT id FROM $n ORDER BY DISTANCE(v, STRING_TO_VECTOR($q), 'EUCLIDEAN') LIMIT 5" } |
+	{ my $n = 'v_opt_' . abs($$); my $q = "'[" . join(',', map { sprintf('%.4f', rand() * 200 - 100) } (1..4)) . "]'"; "CREATE OR REPLACE VIEW $n AS SELECT id, label, v FROM vx_opt_a ; SET \@vq = $q ; WITH a AS ( SELECT id FROM $n ORDER BY DISTANCE(v, STRING_TO_VECTOR(\@vq), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_opt_a IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(\@vq), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ ; DROP VIEW IF EXISTS $n" } ;
+
+# ---------------------------------------------------------------------------
+# Family 10: LARGER tables (vx_big_a / vx_big_b, 4000 rows) so LIMIT is far below the
+# table size and the vector index answers almost every ANN query; hints on those
+# tables (checked by VectorHintHonoured), the same in-statement index-vs-scan
+# oracle, ef_search varied per query (set -> query -> DEFAULT in one physical line;
+# NO oracle there, a low ef_search lowers recall by design), and vector-key CHURN
+# (test.v10_churn: DROP + re-ADD with M in {4,8,16,32} and ALGORITHM INPLACE|COPY|DEFAULT,
+# on the big AND the small Family 9 tables) running under concurrent DML and ANN
+# queries.  A query that lands in the window where the key is absent is a plain scan;
+# the validators skip it ("no unique vector index").  Churn builds are slow on a
+# 4000-row table under ASan, so ddl_churn_big is weighted low in query:.
+# ---------------------------------------------------------------------------
+
+dml_big_dml:
+	INSERT INTO vx_big_a (k, c, label, v) VALUES ( _digit, _tinyint_unsigned, 'g', STRING_TO_VECTOR(_vec4) ) |
+	INSERT INTO vx_big_a (k, c, label, v) VALUES ( _digit, _digit, 'g', STRING_TO_VECTOR(_vec4) ), ( _digit, _digit, 'g', STRING_TO_VECTOR(_vec4) ), ( _digit, _digit, 'g', STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_big_a SET k = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_big_a ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_big_a SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_big_a ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_big_a SET v = STRING_TO_VECTOR(_vec4) WHERE k = _digit LIMIT 5 |
+	DELETE FROM vx_big_a WHERE id = ( SELECT id FROM ( SELECT id FROM vx_big_a ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_big_a WHERE c = _tinyint_unsigned LIMIT 3 |
+	INSERT INTO vx_big_b (k, c, label, v) VALUES ( _digit, _tinyint_unsigned, 'g', STRING_TO_VECTOR(_vec4) ) |
+	INSERT INTO vx_big_b (k, c, label, v) VALUES ( _digit, _digit, 'g', STRING_TO_VECTOR(_vec4) ), ( _digit, _digit, 'g', STRING_TO_VECTOR(_vec4) ), ( _digit, _digit, 'g', STRING_TO_VECTOR(_vec4) ) |
+	UPDATE vx_big_b SET k = _digit WHERE id = ( SELECT id FROM ( SELECT id FROM vx_big_b ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_big_b SET v = STRING_TO_VECTOR(_vec4) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_big_b ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_big_b SET v = STRING_TO_VECTOR(_vec4) WHERE k = _digit LIMIT 5 |
+	DELETE FROM vx_big_b WHERE id = ( SELECT id FROM ( SELECT id FROM vx_big_b ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_big_b WHERE c = _tinyint_unsigned LIMIT 3 ;
+
+ann_big_query:
+	SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id, label FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit OFFSET _big_offset |
+	SELECT id FROM vx_big_a WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a WHERE k BETWEEN _digit AND 20 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a WHERE id > _smallint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit OFFSET _big_offset |
+	SELECT id FROM vx_big_a WHERE k = _digit OR c = _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a WHERE c < _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a WHERE id IN ( _smallint_unsigned, _smallint_unsigned, _smallint_unsigned ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id, DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') AS d FROM vx_big_a ORDER BY d LIMIT _big_limit |
+	SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN_SQUARED') LIMIT _big_limit |
+	SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'COSINE') LIMIT _big_limit |
+	SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id, label FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit OFFSET _big_offset |
+	SELECT id FROM vx_big_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_b WHERE k BETWEEN _digit AND 20 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_b WHERE id > _smallint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit OFFSET _big_offset |
+	SELECT id FROM vx_big_b WHERE k = _digit OR c = _tinyint_unsigned ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_b WHERE c < _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_b WHERE id IN ( _smallint_unsigned, _smallint_unsigned, _smallint_unsigned ) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id, DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') AS d FROM vx_big_b ORDER BY d LIMIT _big_limit |
+	SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN_SQUARED') LIMIT _big_limit |
+	SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'COSINE') LIMIT _big_limit ;
+
+ann_big_hint:
+	SELECT id FROM vx_big_a FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a FORCE INDEX (vk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX (vk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX (vk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX (PRIMARY) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX (PRIMARY) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX (PRIMARY) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX (PRIMARY) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a FORCE INDEX (kk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a FORCE INDEX (kk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX (kk, vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX (kk, vk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX FOR JOIN (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX FOR JOIN (vk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX FOR ORDER BY (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX FOR ORDER BY (vk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX FOR ORDER BY (kk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX FOR ORDER BY (kk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX FOR GROUP BY (kk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a USE INDEX FOR GROUP BY (kk) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX (kk, cc) ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit |
+	SELECT id FROM vx_big_a IGNORE INDEX (kk, cc) WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit ;
+
+ann_big_oracle:
+	SET @big_q = _vec4 ; WITH a AS ( SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_big_a IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @big_q = _vec4 ; WITH a AS ( SELECT id FROM vx_big_b WHERE k < 8 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_big_b IGNORE INDEX (vk) WHERE k < 8 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @big_q = _vec4 ; WITH a AS ( SELECT STRAIGHT_JOIN a.id AS id FROM vx_big_a a JOIN vx_big_b b ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT STRAIGHT_JOIN a.id AS id FROM vx_big_a a IGNORE INDEX (vk) JOIN vx_big_b b IGNORE INDEX (vk) ON b.id = a.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @big_q = _vec4 ; WITH a AS ( SELECT b.id AS id FROM vx_big_b b STRAIGHT_JOIN vx_big_a a ON a.id = b.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT b.id AS id FROM vx_big_b b IGNORE INDEX (vk) STRAIGHT_JOIN vx_big_a a IGNORE INDEX (vk) ON a.id = b.id ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @big_q = _vec4 ; WITH a AS ( SELECT l.id AS id FROM ( SELECT 1 AS x ) s, LATERAL ( SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) l ), b AS ( SELECT l.id AS id FROM ( SELECT 1 AS x ) s, LATERAL ( SELECT id FROM vx_big_a IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) l ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @big_q = _vec4 ; WITH a AS ( SELECT id FROM ( SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) q ), b AS ( SELECT id FROM ( SELECT id FROM vx_big_b IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) q ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ |
+	SET @big_q = _vec4 ; WITH a AS ( SELECT id FROM vx_big_a WHERE id > 1000 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ), b AS ( SELECT id FROM vx_big_a IGNORE INDEX (vk) WHERE id > 1000 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@big_q), 'EUCLIDEAN') LIMIT 5 ) SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)) AS symdiff, (SELECT COUNT(*) FROM b) AS rows_examined /* Validate 1 <= 4 for row 1 */ ;
+
+ann_big_efsearch:
+	SET SESSION innodb_hnsw_ef_search = _ef_search_value ; SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit ; SET SESSION innodb_hnsw_ef_search = DEFAULT |
+	SET SESSION innodb_hnsw_ef_search = _ef_search_value ; SELECT id FROM vx_big_a WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit OFFSET _big_offset ; SET SESSION innodb_hnsw_ef_search = DEFAULT |
+	SET SESSION innodb_hnsw_ef_search = _ef_search_value ; SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit ; SET SESSION innodb_hnsw_ef_search = DEFAULT |
+	SET SESSION innodb_hnsw_ef_search = _ef_search_value ; SELECT id FROM vx_big_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _big_limit OFFSET _big_offset ; SET SESSION innodb_hnsw_ef_search = DEFAULT ;
+
+ddl_churn_big:
+	CALL test.v10_churn('vx_big_a', _churn_m, _churn_alg) |
+	CALL test.v10_churn('vx_big_b', _churn_m, _churn_alg) |
+	CALL test.v10_churn('vx_opt_a', _churn_m, _churn_alg) |
+	CALL test.v10_churn('vx_opt_b', _churn_m, _churn_alg) ;
+
+_big_limit:
+	1 | 3 | 5 | 5 | 10 | 20 | 50 | 100 | 500 ;
+
+_big_offset:
+	0 | 5 | 20 | 100 | 1000 ;
+
+_churn_m:
+	4 | 8 | 16 | 16 | 32 ;
+
+_churn_alg:
+	'INPLACE' | 'INPLACE' | 'COPY' | 'DEFAULT' ;
+
+# ---------------------------------------------------------------------------
+# Family 11: DATA-SHAPE fuzzing (vx_dup_a / vx_dup_b).  FUZZING FIRST: the point is to REACH
+# states the other families cannot -- clusters of exact duplicate vectors, all-identical and
+# zero vectors, near-duplicates (1e-6 apart), copies of existing vectors (INSERT ... SELECT v),
+# a mass UPDATE to one vector, DELETE all / TRUNCATE followed by re-inserts -- under concurrent
+# ANN queries, offsets and distance metrics.  Found by comparing with PS-11780 (identical
+# vectors disconnect the HNSW graph and the index answers with one cluster's worth of rows),
+# which the random-float families could never produce.  CORRECTNESS SECOND: the shapes are
+# checked by VectorAnnEquivalence's completeness check (a query without a WHERE must return
+# min(n, #rows) rows), by VectorAnnErrorParity, and by ann_dup_oracle / ann_complete_distinct
+# (the same completeness rule in ONE statement, so it also works with the validators off):
+# KnownBug=PS-11780 on duplicate tables, a hard assertion on distinct-vector tables.
+# ---------------------------------------------------------------------------
+
+# Low-cardinality / duplicate-prone vector generators.  _vec_dup draws every coordinate from
+# {0, 1, -1, 100}: 256 possible vectors, so a 40-row table holds exact duplicates almost
+# surely.  _vec_dup_zero / _vec_dup_one are fixed vectors for "everything identical".
+_vec_dup:
+	{ "'[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]'" } ;
+
+_vec_dup_zero:
+	'[0,0,0,0]' ;
+
+_vec_dup_one:
+	'[1,0,0,0]' | '[1,0,0,0]' | '[0,0,0,0]' | '[100,100,100,100]' ;
+
+dml_dup_dml:
+	INSERT INTO vx_dup_a (k, label, v) VALUES ( _digit, 'p', STRING_TO_VECTOR(_vec_dup) ) |
+	{ my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; "INSERT INTO vx_dup_a (k, label, v) VALUES " . join(', ', map { "( " . int(rand(5)) . ", 'c', $v )" } (1 .. (3 + int(rand(12))))) } |
+	INSERT INTO vx_dup_a (k, label, v) SELECT k, 'dup', v FROM vx_dup_a ORDER BY RAND() LIMIT 8 |
+	INSERT INTO vx_dup_a (k, label, v) SELECT k, 'dbl', v FROM vx_dup_a |
+	INSERT INTO vx_dup_a (k, label, v) SELECT k, 'cross', v FROM vx_dup_b LIMIT 10 |
+	INSERT INTO vx_dup_a (k, label, v) VALUES ( _digit, 'z', STRING_TO_VECTOR(_vec_dup_zero) ), ( _digit, 'z', STRING_TO_VECTOR(_vec_dup_zero) ), ( _digit, 'z', STRING_TO_VECTOR(_vec_dup_zero) ) |
+	UPDATE vx_dup_a SET v = ( SELECT v FROM ( SELECT v FROM vx_dup_a ORDER BY RAND() LIMIT 1 ) s ) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_dup_a ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_dup_a SET v = STRING_TO_VECTOR(_vec_dup_one) WHERE k = _digit |
+	UPDATE vx_dup_a SET v = STRING_TO_VECTOR(_vec_dup_one) |
+	UPDATE vx_dup_a SET v = STRING_TO_VECTOR(_vec_dup) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_dup_a ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_dup_a WHERE id = ( SELECT id FROM ( SELECT id FROM vx_dup_a ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_dup_a WHERE k < _digit |
+	DELETE FROM vx_dup_a |
+	TRUNCATE TABLE vx_dup_a |
+	INSERT INTO vx_dup_b (k, label, v) VALUES ( _digit, 'p', STRING_TO_VECTOR(_vec_dup) ) |
+	{ my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; "INSERT INTO vx_dup_b (k, label, v) VALUES " . join(', ', map { "( " . int(rand(5)) . ", 'c', $v )" } (1 .. (3 + int(rand(12))))) } |
+	INSERT INTO vx_dup_b (k, label, v) SELECT k, 'dup', v FROM vx_dup_b ORDER BY RAND() LIMIT 8 |
+	INSERT INTO vx_dup_b (k, label, v) SELECT k, 'dbl', v FROM vx_dup_b |
+	INSERT INTO vx_dup_b (k, label, v) SELECT k, 'cross', v FROM vx_dup_a LIMIT 10 |
+	INSERT INTO vx_dup_b (k, label, v) VALUES ( _digit, 'z', STRING_TO_VECTOR(_vec_dup_zero) ), ( _digit, 'z', STRING_TO_VECTOR(_vec_dup_zero) ), ( _digit, 'z', STRING_TO_VECTOR(_vec_dup_zero) ) |
+	UPDATE vx_dup_b SET v = ( SELECT v FROM ( SELECT v FROM vx_dup_b ORDER BY RAND() LIMIT 1 ) s ) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_dup_b ORDER BY RAND() LIMIT 1 ) t ) |
+	UPDATE vx_dup_b SET v = STRING_TO_VECTOR(_vec_dup_one) WHERE k = _digit |
+	UPDATE vx_dup_b SET v = STRING_TO_VECTOR(_vec_dup_one) |
+	UPDATE vx_dup_b SET v = STRING_TO_VECTOR(_vec_dup) WHERE id = ( SELECT id FROM ( SELECT id FROM vx_dup_b ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_dup_b WHERE id = ( SELECT id FROM ( SELECT id FROM vx_dup_b ORDER BY RAND() LIMIT 1 ) t ) |
+	DELETE FROM vx_dup_b WHERE k < _digit |
+	DELETE FROM vx_dup_b |
+	TRUNCATE TABLE vx_dup_b ;
+
+ann_dup_query:
+	SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id, label FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup_zero), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, ( SELECT v FROM ( SELECT v FROM vx_dup_a ORDER BY RAND() LIMIT 1 ) s ), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_a WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit OFFSET _opt_offset |
+	SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'COSINE') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN_SQUARED') LIMIT _dup_limit |
+	SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ) x |
+	SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id, label FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup_zero), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, ( SELECT v FROM ( SELECT v FROM vx_dup_b ORDER BY RAND() LIMIT 1 ) s ), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_b WHERE k = _digit ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit OFFSET _opt_offset |
+	SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'COSINE') LIMIT _dup_limit |
+	SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN_SQUARED') LIMIT _dup_limit |
+	SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ) x ;
+
+_dup_limit:
+	1 | 2 | 5 | 10 | 20 | 41 | 50 | 100 ;
+
+ann_dup_history:
+	INSERT INTO vx_dup_a (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; DELETE FROM vx_dup_a ; INSERT INTO vx_dup_a (k, label, v) VALUES { my @b=(0,1,-1,100); my @c=map { $b[int(rand(4))] } (1..4); join(', ', map { my $i=$_; "( " . int(rand(5)) . ", 'n', STRING_TO_VECTOR('[" . join(',', map { sprintf('%.6f', $_ + $i * 0.000001) } @c) . "]') )" } (1 .. (4 + int(rand(10))))) } ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	TRUNCATE TABLE vx_dup_a ; INSERT INTO vx_dup_a (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; INSERT INTO vx_dup_a (k, label, v) VALUES { my @b=(0,1,-1,100); my @c=map { $b[int(rand(4))] } (1..4); join(', ', map { my $i=$_; "( " . int(rand(5)) . ", 'n', STRING_TO_VECTOR('[" . join(',', map { sprintf('%.6f', $_ + $i * 0.000001) } @c) . "]') )" } (1 .. (4 + int(rand(10))))) } ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	INSERT INTO vx_dup_a (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; INSERT INTO vx_dup_a (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; UPDATE vx_dup_a SET v = STRING_TO_VECTOR(_vec_dup_one) ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; DELETE FROM vx_dup_a WHERE k < _digit ; SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	INSERT INTO vx_dup_b (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; DELETE FROM vx_dup_b ; INSERT INTO vx_dup_b (k, label, v) VALUES { my @b=(0,1,-1,100); my @c=map { $b[int(rand(4))] } (1..4); join(', ', map { my $i=$_; "( " . int(rand(5)) . ", 'n', STRING_TO_VECTOR('[" . join(',', map { sprintf('%.6f', $_ + $i * 0.000001) } @c) . "]') )" } (1 .. (4 + int(rand(10))))) } ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	TRUNCATE TABLE vx_dup_b ; INSERT INTO vx_dup_b (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; INSERT INTO vx_dup_b (k, label, v) VALUES { my @b=(0,1,-1,100); my @c=map { $b[int(rand(4))] } (1..4); join(', ', map { my $i=$_; "( " . int(rand(5)) . ", 'n', STRING_TO_VECTOR('[" . join(',', map { sprintf('%.6f', $_ + $i * 0.000001) } @c) . "]') )" } (1 .. (4 + int(rand(10))))) } ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit |
+	INSERT INTO vx_dup_b (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; INSERT INTO vx_dup_b (k, label, v) VALUES { my $v = "STRING_TO_VECTOR('[" . join(',', map { (0, 1, -1, 100)[int(rand(4))] } (1..4)) . "]')"; join(', ', map { "( " . int(rand(5)) . ", 'i', $v )" } (1 .. (5 + int(rand(15))))) } ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; UPDATE vx_dup_b SET v = STRING_TO_VECTOR(_vec_dup_one) ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ; DELETE FROM vx_dup_b WHERE k < _digit ; SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_dup), 'EUCLIDEAN') LIMIT _dup_limit ;
+
+ann_dup_oracle:
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(5, ( SELECT COUNT(*) FROM vx_dup_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 5 ) a ) AS shortfall, LEAST(5, ( SELECT COUNT(*) FROM vx_dup_a )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(10, ( SELECT COUNT(*) FROM vx_dup_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 10 ) a ) AS shortfall, LEAST(10, ( SELECT COUNT(*) FROM vx_dup_a )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(20, ( SELECT COUNT(*) FROM vx_dup_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 20 ) a ) AS shortfall, LEAST(20, ( SELECT COUNT(*) FROM vx_dup_a )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(41, ( SELECT COUNT(*) FROM vx_dup_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 41 ) a ) AS shortfall, LEAST(41, ( SELECT COUNT(*) FROM vx_dup_a )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(5, ( SELECT COUNT(*) FROM vx_dup_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 5 ) a ) AS shortfall, LEAST(5, ( SELECT COUNT(*) FROM vx_dup_b )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(10, ( SELECT COUNT(*) FROM vx_dup_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 10 ) a ) AS shortfall, LEAST(10, ( SELECT COUNT(*) FROM vx_dup_b )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(20, ( SELECT COUNT(*) FROM vx_dup_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 20 ) a ) AS shortfall, LEAST(20, ( SELECT COUNT(*) FROM vx_dup_b )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @dq = _vec_dup ; SELECT LEAST(41, ( SELECT COUNT(*) FROM vx_dup_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_dup_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@dq), 'EUCLIDEAN') LIMIT 41 ) a ) AS shortfall, LEAST(41, ( SELECT COUNT(*) FROM vx_dup_b )) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ ;
+
+# Same completeness oracle on tables of DISTINCT random vectors: here a shortfall is not PS-11780, so no KnownBug marker (hard).
+ann_complete_distinct:
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @bq = _vec4 ; SELECT LEAST(5, ( SELECT COUNT(*) FROM vx_big_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@bq), 'EUCLIDEAN') LIMIT 5 ) a ) AS shortfall /* Validate 1 = 0 for row 1 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @bq = _vec4 ; SELECT LEAST(20, ( SELECT COUNT(*) FROM vx_big_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@bq), 'EUCLIDEAN') LIMIT 20 ) a ) AS shortfall /* Validate 1 = 0 for row 1 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @bq = _vec4 ; SELECT LEAST(100, ( SELECT COUNT(*) FROM vx_big_a )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_big_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(@bq), 'EUCLIDEAN') LIMIT 100 ) a ) AS shortfall /* Validate 1 = 0 for row 1 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @bq = _vec4 ; SELECT LEAST(5, ( SELECT COUNT(*) FROM vx_big_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@bq), 'EUCLIDEAN') LIMIT 5 ) a ) AS shortfall /* Validate 1 = 0 for row 1 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @bq = _vec4 ; SELECT LEAST(20, ( SELECT COUNT(*) FROM vx_big_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@bq), 'EUCLIDEAN') LIMIT 20 ) a ) AS shortfall /* Validate 1 = 0 for row 1 */ |
+	SET SESSION innodb_hnsw_ef_search = DEFAULT ; SET @bq = _vec4 ; SELECT LEAST(100, ( SELECT COUNT(*) FROM vx_big_b )) - ( SELECT COUNT(*) FROM ( SELECT id FROM vx_big_b ORDER BY DISTANCE(v, STRING_TO_VECTOR(@bq), 'EUCLIDEAN') LIMIT 100 ) a ) AS shortfall /* Validate 1 = 0 for row 1 */ ;
 
 # ---------------------------------------------------------------------------
 # Family 6: FULLTEXT and VECTOR indexes on one table (vx_fts_probe: id, label,

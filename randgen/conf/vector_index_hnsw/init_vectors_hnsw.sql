@@ -553,8 +553,29 @@ END$$
 -- cannot be added INPLACE -- ER_ALTER_OPERATION_NOT_SUPPORTED 1845 -- so that
 -- one uses COPY or DEFAULT; the refusal itself has its own rule).
 -- One cycle at a time (GET_LOCK); other threads' plain DML on the table runs
--- concurrently with every step.  Leaves @v9_gcol_bad = number of rows whose
--- generated values disagree with their base column (must be 0).
+-- concurrently with every step.  Leaves two counters, both of which must be 0:
+--   @v9_gcol_bad      rows of the WHOLE TABLE (plain scan) whose generated
+--                     values disagree with their base column;
+--   @v9_gcol_ann_bad  rows RETURNED BY THE ANN QUERY (HNSW read path: vector
+--                     index -> clustered record -> generated value) whose
+--                     VIRTUAL generated value disagrees with its base column
+--                     (known bug PS-11751, so its Validate carries KnownBug=);
+--   @v9_gcol_ann_stored_bad  the same for the STORED column (a hard assertion);
+--   @v9_gcol_filt_diff  size of the symmetric difference of the id sets of
+--                     (ANN WHERE gv > 20) and (ANN WHERE n + n > 20): the same
+--                     predicate on the base column must select the same rows
+--                     (PS-11751 returns an EMPTY set for the gv form);
+--   @v9_gcol_filt_truth  rows the base-expression form returned (the witness: 0 means
+--                     the comparison was vacuous);
+--   @v9_gcol_idx_diff  COUNT(*) WHERE gv >= 0 (secondary index gi) minus COUNT(*)
+--                     (clustered scan); n >= 0 so every row qualifies.
+-- The two are different read paths: the scan never touches the vector index,
+-- so a generated value that is only wrong when the row is fetched through the
+-- HNSW index (PS-11751: VIRTUAL column returning a stale value) is invisible to
+-- @v9_gcol_bad.  @v9_gcol_ann_cnt = number of rows the ANN query returned
+-- (the check is vacuous when it is 0).  The comparisons are NULL-safe (<=>): a
+-- generated value that reads back as NULL must count as a mismatch, and a plain
+-- <> would silently treat it as "not different".
 CREATE PROCEDURE test.v9_gcol_cycle(IN p_alg VARCHAR(8), IN p_vec VARCHAR(100))
 BEGIN
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
@@ -563,6 +584,12 @@ BEGIN
         RESIGNAL;
     END;
     SET @v9_gcol_bad = 0;
+    SET @v9_gcol_ann_bad = 0;
+    SET @v9_gcol_ann_stored_bad = 0;
+    SET @v9_gcol_filt_diff = 0;
+    SET @v9_gcol_filt_truth = 0;
+    SET @v9_gcol_idx_diff = 0;
+    SET @v9_gcol_ann_cnt = 0;
     IF GET_LOCK('v9_gcol_cycle', 0) = 1 THEN
         CALL test.v9_gcol_reset();
         CALL test.v9_exec(CONCAT('ALTER TABLE test.vx_gen_probe ADD COLUMN gv INT GENERATED ALWAYS AS (n * 2) VIRTUAL, ALGORITHM=', p_alg));
@@ -572,14 +599,195 @@ BEGIN
         INSERT INTO test.vx_gen_probe (label, n, v) VALUES ('gcol_row', 7, STRING_TO_VECTOR(@v9_gcol_vec)), ('gcol_row', 11, STRING_TO_VECTOR(@v9_gcol_vec));
         UPDATE test.vx_gen_probe SET n = n + 3 WHERE label = 'gcol_row';
         UPDATE test.vx_gen_probe SET v = STRING_TO_VECTOR(@v9_gcol_vec) WHERE id = (SELECT id FROM (SELECT id FROM test.vx_gen_probe ORDER BY RAND() LIMIT 1) t);
-        SELECT COUNT(*) INTO @v9_gcol_cnt FROM (SELECT id, gv, gs FROM test.vx_gen_probe WHERE gs > 0 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@v9_gcol_vec), 'EUCLIDEAN') LIMIT 3) t;
-        SELECT COUNT(*) INTO @v9_gcol_cnt FROM test.vx_gen_probe WHERE gv >= 0;
-        SELECT COUNT(*) INTO @v9_gcol_bad FROM test.vx_gen_probe WHERE gv <> n * 2 OR gs <> n + 1;
+        -- Read the generated columns THROUGH the ANN path and compare each value
+        -- with its base column (NULL-safe: a stale NULL must count too).  The
+        -- LIMIT forces the derived table to materialise, so gv/gs are taken from
+        -- the rows the vector index returned.
+        SELECT COUNT(*), COALESCE(SUM(NOT (gv <=> n * 2)), 0), COALESCE(SUM(NOT (gs <=> n + 1)), 0)
+          INTO @v9_gcol_ann_cnt, @v9_gcol_ann_bad, @v9_gcol_ann_stored_bad
+          FROM (SELECT id, n, gv, gs FROM test.vx_gen_probe WHERE gs > 0 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@v9_gcol_vec), 'EUCLIDEAN') LIMIT 30) t;
+        -- The same predicate on the generated column and on its base expression
+        -- (written n + n, NOT n * 2: when gv is indexed the optimizer rewrites a
+        -- predicate matching the generated expression into gv itself, which would
+        -- make both sides read the same wrong value)
+        -- must select the same rows from the ANN search (one statement, so both
+        -- subqueries read one snapshot).
+        WITH a AS (SELECT id FROM test.vx_gen_probe WHERE gv > 20 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@v9_gcol_vec), 'EUCLIDEAN') LIMIT 30),
+             b AS (SELECT id FROM test.vx_gen_probe WHERE n + n > 20 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@v9_gcol_vec), 'EUCLIDEAN') LIMIT 30)
+        SELECT (SELECT COUNT(*) FROM a WHERE id NOT IN (SELECT id FROM b)) + (SELECT COUNT(*) FROM b WHERE id NOT IN (SELECT id FROM a)),
+               (SELECT COUNT(*) FROM b)
+          INTO @v9_gcol_filt_diff, @v9_gcol_filt_truth;
+        -- Secondary index on the virtual column vs the clustered scan.
+        SELECT (SELECT COUNT(*) FROM test.vx_gen_probe WHERE gv >= 0) - (SELECT COUNT(*) FROM test.vx_gen_probe) INTO @v9_gcol_idx_diff;
+        SELECT COUNT(*) INTO @v9_gcol_bad FROM test.vx_gen_probe WHERE NOT (gv <=> n * 2) OR NOT (gs <=> n + 1);
         CALL test.v9_gcol_reset();
         DO RELEASE_LOCK('v9_gcol_cycle');
     END IF;
 END$$
 DELIMITER ;
+
+-- ---------------------------------------------------------------------------
+-- Family 5b: generated columns that are part of the table from the start, in the
+-- three shapes the cycle above never builds (it always ADDs an indexed virtual
+-- column to a table that already has its vector index).  Probed on 2026-10-06:
+-- PS-11751 (a VIRTUAL generated column reads back wrong through the HNSW index)
+-- reproduces for every VIRTUAL variant, so a fix has to be checked in all of them.
+--   vx_gcd_idx    gv VIRTUAL indexed (gi), gl VIRTUAL over a string, gs STORED
+--   vx_gcd_noidx  the same, no index on gv
+--   vx_gcd_late   the same, vector key ADDed AFTER the generated columns exist
+-- Nothing here is dropped or re-added, so reads never hit "unknown column".
+-- ---------------------------------------------------------------------------
+DROP TABLE IF EXISTS test.vx_gcd_idx;
+CREATE TABLE test.vx_gcd_idx (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    label  VARCHAR(32),
+    n      INT NOT NULL DEFAULT 0,
+    v      VECTOR(4) NOT NULL,
+    gv     INT GENERATED ALWAYS AS (n * 2) VIRTUAL,
+    gl     VARCHAR(40) GENERATED ALWAYS AS (UPPER(label)) VIRTUAL,
+    gs     INT GENERATED ALWAYS AS (n + 1) STORED,
+    KEY gi (gv),
+    VECTOR KEY vk (v) TYPE hnsw (M = 8)
+);
+DROP TABLE IF EXISTS test.vx_gcd_noidx;
+CREATE TABLE test.vx_gcd_noidx (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    label  VARCHAR(32),
+    n      INT NOT NULL DEFAULT 0,
+    v      VECTOR(4) NOT NULL,
+    gv     INT GENERATED ALWAYS AS (n * 2) VIRTUAL,
+    gl     VARCHAR(40) GENERATED ALWAYS AS (UPPER(label)) VIRTUAL,
+    gs     INT GENERATED ALWAYS AS (n + 1) STORED,
+    VECTOR KEY vk (v) TYPE hnsw (M = 8)
+);
+DROP TABLE IF EXISTS test.vx_gcd_late;
+CREATE TABLE test.vx_gcd_late (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    label  VARCHAR(32),
+    n      INT NOT NULL DEFAULT 0,
+    v      VECTOR(4) NOT NULL,
+    gv     INT GENERATED ALWAYS AS (n * 2) VIRTUAL,
+    gl     VARCHAR(40) GENERATED ALWAYS AS (UPPER(label)) VIRTUAL,
+    gs     INT GENERATED ALWAYS AS (n + 1) STORED
+);
+CALL test.seed_vector_table('vx_gcd_idx', 100, 4);
+CALL test.seed_vector_table('vx_gcd_noidx', 100, 4);
+CALL test.seed_vector_table('vx_gcd_late', 100, 4);
+UPDATE test.vx_gcd_idx SET n = id MOD 17;
+UPDATE test.vx_gcd_noidx SET n = id MOD 17;
+UPDATE test.vx_gcd_late SET n = id MOD 17;
+ALTER TABLE test.vx_gcd_late ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+
+-- ---------------------------------------------------------------------------
+-- Family 9: optimizer shapes on the PS-11212 optimizer (vx_opt_a / vx_opt_b).
+-- ~40 rows each, so LIMIT values around 20..60 straddle the table size, which is
+-- where the optimizer's "LIMIT < table_records" heuristic flips between the
+-- vector index and a scan + sort; each has secondary indexes (kk, cc) so range,
+-- ref and index-merge candidates exist next to the vector key.
+-- ---------------------------------------------------------------------------
+DROP TABLE IF EXISTS test.vx_opt_a;
+CREATE TABLE test.vx_opt_a (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    k      INT NOT NULL DEFAULT 0,
+    c      INT NOT NULL DEFAULT 0,
+    label  VARCHAR(16),
+    v      VECTOR(4) NOT NULL,
+    KEY kk (k), KEY cc (c),
+    VECTOR KEY vk (v) TYPE hnsw (M = 8)
+);
+DROP TABLE IF EXISTS test.vx_opt_b;
+CREATE TABLE test.vx_opt_b LIKE test.vx_opt_a;
+CALL test.seed_vector_table('vx_opt_a', 40, 4);
+CALL test.seed_vector_table('vx_opt_b', 40, 4);
+UPDATE test.vx_opt_a SET k = id MOD 7, c = id MOD 11;
+UPDATE test.vx_opt_b SET k = id MOD 5, c = id MOD 13;
+ANALYZE TABLE test.vx_opt_a, test.vx_opt_b;
+
+-- ---------------------------------------------------------------------------
+-- Family 10: LARGER tables (vx_big_a / vx_big_b, 4000 rows each, 4 dims uniform in
+-- [-100,100], the same distribution the grammar's query vectors use), so LIMIT is
+-- well below the table size and the vector index -- not a scan -- answers almost
+-- every ANN query; plus test.v10_churn: DROP + re-ADD of the vector key with a
+-- varied M and algorithm, one churn per table at a time (GET_LOCK), self-healing
+-- (drops only if present, always re-adds, so a failed ADD is repaired by the next call).
+-- ---------------------------------------------------------------------------
+SET SESSION cte_max_recursion_depth = 5000;
+DROP TABLE IF EXISTS test.vx_big_a;
+CREATE TABLE test.vx_big_a (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    k      INT NOT NULL DEFAULT 0,
+    c      INT NOT NULL DEFAULT 0,
+    label  VARCHAR(16),
+    v      VECTOR(4) NOT NULL,
+    KEY kk (k), KEY cc (c),
+    VECTOR KEY vk (v) TYPE hnsw (M = 16)
+);
+DROP TABLE IF EXISTS test.vx_big_b;
+CREATE TABLE test.vx_big_b LIKE test.vx_big_a;
+INSERT INTO test.vx_big_a (k, c, label, v)
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4000)
+SELECT n MOD 23, n MOD 31, CONCAT('b', n),
+       STRING_TO_VECTOR(CONCAT('[', ROUND(RAND() * 200 - 100, 4), ',', ROUND(RAND() * 200 - 100, 4), ',',
+                                    ROUND(RAND() * 200 - 100, 4), ',', ROUND(RAND() * 200 - 100, 4), ']'))
+FROM seq;
+INSERT INTO test.vx_big_b (k, c, label, v)
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4000)
+SELECT n MOD 17, n MOD 29, CONCAT('b', n),
+       STRING_TO_VECTOR(CONCAT('[', ROUND(RAND() * 200 - 100, 4), ',', ROUND(RAND() * 200 - 100, 4), ',',
+                                    ROUND(RAND() * 200 - 100, 4), ',', ROUND(RAND() * 200 - 100, 4), ']'))
+FROM seq;
+ANALYZE TABLE test.vx_big_a, test.vx_big_b;
+
+DELIMITER $$
+CREATE PROCEDURE test.v10_churn(IN p_tbl VARCHAR(64), IN p_m INT, IN p_alg VARCHAR(8))
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        DO RELEASE_LOCK(CONCAT('v10_churn_', p_tbl));
+        RESIGNAL;
+    END;
+    IF GET_LOCK(CONCAT('v10_churn_', p_tbl), 0) = 1 THEN
+        IF EXISTS (SELECT 1 FROM information_schema.statistics
+                   WHERE table_schema = 'test' AND table_name = p_tbl AND index_name = 'vk') THEN
+            CALL test.v9_exec(CONCAT('ALTER TABLE test.', p_tbl, ' DROP KEY vk'));
+        END IF;
+        CALL test.v9_exec(CONCAT('ALTER TABLE test.', p_tbl, ' ADD VECTOR KEY vk (v) TYPE hnsw (M = ', p_m,
+                                 '), ALGORITHM=', p_alg));
+        DO RELEASE_LOCK(CONCAT('v10_churn_', p_tbl));
+    END IF;
+END$$
+DELIMITER ;
+
+-- ---------------------------------------------------------------------------
+-- Family 11: DATA-SHAPE fuzzing -- vx_dup_a / vx_dup_b start with 6 distinct vectors x 7 exact
+-- copies (42 rows), plus the grammar's duplicate / identical / zero / near-duplicate inserts,
+-- copies of existing vectors, mass UPDATE to one vector, DELETE all / TRUNCATE and re-insert.
+-- Every other table in this kit holds random floats (collision probability ~0), so a graph
+-- built from clusters of IDENTICAL vectors (PS-11780: the graph disconnects and the index
+-- returns one cluster's worth of rows) was never reachable by the fuzzer.
+-- ---------------------------------------------------------------------------
+DROP TABLE IF EXISTS test.vx_dup_a;
+CREATE TABLE test.vx_dup_a (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    k      INT NOT NULL DEFAULT 0,
+    label  VARCHAR(16),
+    v      VECTOR(4) NOT NULL,
+    KEY kk (k),
+    VECTOR KEY vk (v) TYPE hnsw (M = 8)
+);
+DROP TABLE IF EXISTS test.vx_dup_b;
+CREATE TABLE test.vx_dup_b LIKE test.vx_dup_a;
+INSERT INTO test.vx_dup_a (k, label, v)
+WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 41)
+SELECT n MOD 6, CONCAT('d', n MOD 6),
+       STRING_TO_VECTOR(ELT(1 + n MOD 6, '[1,0,0,0]', '[0,1,0,0]', '[0,0,1,0]', '[0,0,0,1]', '[1,1,0,0]', '[0,0,0,0]'))
+FROM seq;
+INSERT INTO test.vx_dup_b (k, label, v)
+WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 41)
+SELECT n MOD 4, CONCAT('e', n MOD 6),
+       STRING_TO_VECTOR(ELT(1 + n MOD 6, '[5,5,5,5]', '[5,5,5,5]', '[-5,0,0,0]', '[0,-5,0,0]', '[5,5,5,5]', '[100,0,0,0]'))
+FROM seq;
+ANALYZE TABLE test.vx_dup_a, test.vx_dup_b;
 
 -- ---------------------------------------------------------------------------
 -- Family 6: FULLTEXT + VECTOR on one table.  vx_fts_probe starts with NEITHER

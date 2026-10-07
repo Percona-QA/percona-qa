@@ -470,7 +470,7 @@ block in the grammar with the reasoning. Every rule except the `_BUG` ones is in
 | **2. `REPLACE INTO`** — `dml_replace_small_single`, `dml_replace_small_multi`, `dml_replace_small_select`, `dml_replace_probe_check` | yes | Single-row (existing and new id, `vidx_small` and `vidx_scale`), multi-row with a new id + an existing id + a within-statement duplicate, `REPLACE ... SELECT` (same table and cross table), each followed by an ANN read. `dml_replace_probe_check` is the oracle: on a per-thread table every REPLACEd row must be found at its new position, the count must be 4, and a `LIMIT 3` ANN query must return 3 distinct ids (a stale node for a replaced row would show as a duplicate or a short result). The check passes vacuously if its own setup rows are missing (a `3170` window — see "ceiling windows" below) |
 | **3. Regular index + lightweight index DDL on a vector table** — `ddl_ix_add`, `ddl_ix_drop`, `ddl_ix_rename`, `ddl_ix_visibility`, `ddl_vk_rename`, `ddl_vk_invisible_refused_check`, `dml_ixp_*`, `ann_ixp_query` | yes | `vx_idx_probe` (id, label, v + VECTOR KEY): `ADD INDEX ix_label ... ALGORITHM=INPLACE, LOCK=SHARED\|DEFAULT\|NONE`, `RENAME INDEX`, `ALTER INDEX ... INVISIBLE\|VISIBLE` on the regular index, `DROP INDEX`, and `RENAME INDEX vk TO vk_r` on the VECTOR index itself, all under concurrent DML and ANN reads. Findings from running it (all confirmed live, none a bug): `LOCK=NONE` is refused for every index ADD/DROP on a vector table (1846), `ALTER INDEX <vector index> INVISIBLE` is refused (1235), `RENAME INDEX` of the vector index works and ANN keeps working under the new name, `ALGORITHM=INSTANT` is refused for any ALTER on a vector table. A crash or a wrong ANN answer after the vector-index rename would be the signal |
 | **4. Column DDL** — `ddl_col_rename_label`, `ddl_col_rename_vec`, `ddl_col_add`, `ddl_col_drop`, `dml_colp_dml`, `dml_colp_label_use`, `dml_colp_extra_use` | yes | `vx_col_probe`: `RENAME COLUMN` of `label` and of the vector column (and back; the vector index follows the column), `ADD`/`DROP COLUMN`, each with `ALGORITHM=INPLACE\|COPY\|DEFAULT`. `ALGORITHM=COPY` rebuilds the vector index while other threads read — this is the shape the PS-11615 note warns about; it ran clean (no crash) in every run. `dml_colp_dml` looks the current vector column name up each call so DML survives the renames; the two `*_use` rules name columns literally and get 1054 while they are renamed/absent (expected) |
-| **5. Generated columns on non-vector columns** — `ddl_gcol_cycle_check`, `ddl_gcol_stored_inplace_refused_check`, `dml_gcolp_dml`, `dml_gcolp_read_gen` | yes | `vx_gen_probe`: one `v9_gcol_cycle` (single instance, `GET_LOCK`) adds a VIRTUAL (`ALGORITHM=INPLACE\|COPY\|DEFAULT`) and a STORED generated column over `n`, indexes both, inserts and updates through them, runs an ANN query filtered on a generated column, asserts every generated value equals its base expression (`Validate gcol_mismatches = 0`) and drops everything. A failure = a generated value disagreeing with its base column, i.e. `innobase_get_computed_value`/virtual-column rebuild next to a vector index went wrong. (A generated column OVER the vector column is a different, already-covered refusal.) A STORED column cannot be added INPLACE (1845) — that refusal has its own rule |
+| **5. Generated columns on non-vector columns** — `ddl_gcol_cycle_check`, `ddl_gcol_stored_inplace_refused_check`, `dml_gcolp_dml`, `dml_gcolp_read_gen` | yes | `vx_gen_probe`: one `v9_gcol_cycle` (single instance, `GET_LOCK`) adds a VIRTUAL (`ALGORITHM=INPLACE\|COPY\|DEFAULT`) and a STORED generated column over `n`, indexes both, inserts and updates through them, runs an ANN query filtered on a generated column and asserts that every generated value **the ANN query returns** equals its base expression (`Validate gcol_ann_mismatches = 0`, compared NULL-safe with `<=>`: the HNSW read path can return `NULL` for a VIRTUAL column, which a plain `<>` would miss), then asserts the same for the whole table by a plain scan (`Validate gcol_mismatches = 0`; a different read path that never touches the vector index), and drops everything. Before 2026-10-06 only the plain scan was asserted and the ANN query merely counted its rows, so a value wrong only on the HNSW read path (PS-11751) passed. The cycle now also checks the STORED column on the ANN path (hard), the same predicate on the generated column vs. its base expression as a set of ids (`gcol_filtered_ann_set_diff`), the secondary index on the virtual column vs. the clustered scan, and samples 30 rows instead of 3. **5b.** `dml_gcold_dml`, `ann_gcold_check`: tables `vx_gcd_idx`/`vx_gcd_noidx`/`vx_gcd_late` whose generated columns exist from `CREATE TABLE` (gv VIRTUAL indexed / not indexed, gl VIRTUAL over a string, gs STORED; `vx_gcd_late` gets its vector key last), with concurrent DML and checked ANN reads. The virtual-column checks carry `KnownBug=PS-11751`; the stored ones are hard assertions. A failure = a generated value disagreeing with its base column, i.e. `innobase_get_computed_value`/virtual-column rebuild next to a vector index went wrong. (A generated column OVER the vector column is a different, already-covered refusal.) A STORED column cannot be added INPLACE (1845) — that refusal has its own rule |
 | **6. FULLTEXT + VECTOR** — `ddl_ftvec_separate_cycle`, `dml_ftvec_match_read`, `dml_ftp_dml` (in `query:`); `ddl_ftvec_*_BUG` (standalone) | safe part yes, `_BUG` no | `vx_fts_probe` starts with neither index. Default mix: the two indexes are added/dropped in SEPARATE statements by a single-instance step procedure, with `WHERE MATCH(body) AGAINST(...)` reads (natural language, boolean mode, MATCH + `ORDER BY DISTANCE`) and DML running concurrently — the first rules to run the FULLTEXT scan itself (`ha_innobase::ft_read`); the pre-existing FTS rules only `MATCH` in a select list on one PK row. A failure = FULLTEXT and vector index interfering. See "The FULLTEXT + VECTOR crash family" below for the `_BUG` rules |
 | **7a. Index hints** — `ann_query_index_hint`, `ann_query_hint_nonann_check` | yes | `FORCE/USE/IGNORE INDEX (vk\|PRIMARY)` on ANN shapes with `ExpectVectorAnn`/`ExpectNoVectorAnn` markers set from plans observed live (FORCE/USE `vk` and IGNORE `PRIMARY` keep the vector search; IGNORE `vk`, USE `PRIMARY`, FORCE `PRIMARY` fall back to scan + sort), and on non-ANN shapes without a marker (FORCE `vk` on a shape it cannot serve degrades to a scan). Scoped (`FOR JOIN`/`ORDER BY`/`GROUP BY`) and multi-clause forms carry no marker but are checked by `VectorHintHonoured`: see "Hint scope" below |
 | **7b. Temp-table shapes** — `ann_query_tmptable_check`, `ann_query_join_analyzed_check` | yes | `DISTINCT` / `GROUP BY` / `SQL_BUFFER_RESULT` / `UNION` / derived tables / CTE materialising a table that carries the vector column, plus ANN joins after `ANALYZE TABLE`. No marker (routing depends on the shape). Failure = crash or wrong error |
@@ -526,13 +526,14 @@ It is now asserted by the framework instead of merely observed (next section).
 
 ## Validators for the vector index
 
-All three are opt-in via `--validators=` and are safe to combine.
+All four are opt-in via `--validators=` and are safe to combine.
 
 | Validator | What it asserts | Needs a marker? |
 |---|---|---|
 | `VectorAnnExplain` | A hand-written plan expectation: `/* ExpectVectorAnn */` or `/* ExpectNoVectorAnn */` | yes |
 | `VectorHintHonoured` | For **every** single-table ANN query that carries `USE/IGNORE/FORCE INDEX [FOR JOIN\|ORDER BY\|GROUP BY]`, the plan matches what the hint clauses *imply* for the vector index | no |
-| `VectorAnnEquivalence` | The vector-index answer is consistent with an exact scan of the same snapshot | no |
+| `VectorAnnEquivalence` | The vector-index answer is consistent with an exact scan of the same snapshot, **including every non-vector column** (generated columns too) | no |
+| `VectorAnnErrorParity` | The vector-index access path and its `IGNORE INDEX` scan twin give the same **outcome**: success on both, or the same error on both | no |
 
 ### `VectorHintHonoured` -- derive the expectation, don't hand-write it
 
@@ -561,12 +562,67 @@ fixed, remove its marker"). Currently registered: `PS-11626`
 
 | Environment variable | Effect |
 |---|---|
-| `VECTOR_KNOWN_BUGS_STRICT=1` | an XFAIL **fails** the run -- proves the check still detects the bug |
-| `VECTOR_XPASS_FAIL=1` | an XPASS **fails** the run -- CI: stale markers must be removed |
+| `VECTOR_KNOWN_BUGS_STRICT=1` | an XFAIL **fails** the run -- proves the check still detects the bug (red-test mode) |
+| `VECTOR_XPASS_FAIL=1` | a **streak** of unexpected passes **fails** the run -- CI: stale markers must be removed |
+| `VECTOR_XPASS_STREAK=N` | consecutive correct results (no expected failure in between) needed before "appears fixed" is reported or `VECTOR_XPASS_FAIL` fires; default 25 |
+
+A single correct result never counts as evidence that a bug is fixed: it can be a
+coincidence (`0 == 0` for a zero row, a plan that did not reach the bug, a filter
+that selected the same rows by chance). The streak resets on every expected
+failure for that bug id.
+
+`CheckFieldValue` supports the same convention: `/* Validate 1 = 0 for row 1 */
+/* KnownBug=PS-11751 witness=2 */` makes a violation an expected failure, and a pass
+counts toward the XPASS streak only when field 2 of the same row is > 0 (the
+*witness*: rows examined), so a vacuous pass -- nothing selected, cycle lock not
+taken -- is neither reported nor counted. `CheckFieldValue` also now skips a
+`Validate` query that errored (it used to die dereferencing the missing result
+set).
 
 Counts are per worker process and are logged periodically (first occurrence, then every 100th, as `expected failure #N`): RQG workers do not run `END` blocks, so there is no end-of-run summary. A mismatch **outside**
 any registered region (for instance an unscoped `IGNORE INDEX (vk)` not
 honoured) is a hard failure.
+
+### Oracle trap: an indexed generated column rewrites the "base" predicate
+
+When a generated column is **indexed**, the optimizer rewrites a predicate whose
+expression matches the column's definition into the column itself:
+`WHERE n * 2 > 14` is planned as `Filter: (gv > 14)`. A check that compares
+"`gv > K` vs `n * 2 > K`" therefore compares the column with itself and is
+vacuous on exactly the tables where the column is indexed (found 2026-10-06).
+The filtered-ANN checks write the base side as `n + n` / `1 + n`, which do not
+match the stored expression; confirm with `EXPLAIN FORMAT=TREE` if you change
+them. (The plain `gv <=> n * 2` comparison in a scan check is not rewritten.)
+Side effect worth knowing for PS-11751 itself: on a table with an indexed virtual
+column, an ANN query filtered on the BASE expression `n * 2 > 14` returns the same
+wrong (empty) set as one filtered on `gv`, because it is rewritten to `gv`.
+
+### `VectorAnnErrorParity` -- same outcome on both access paths
+
+The bug class: an error only one path notices. PS-11580 was exactly that: the HNSW
+path swallowed a dimension mismatch that `DISTANCE()` raised correctly everywhere
+else, so `ORDER BY DISTANCE(...) LIMIT n` returned an **empty set** where the scan
+raised `ER_WRONG_ARGUMENTS`. A result-comparing validator cannot see it (an empty
+set is a plausible approximate answer) and an error mapper never sees the query that
+did *not* error.
+
+For every single-table ANN query the validator runs the scan twin (same statement,
+vector index ignored) on the **worker's own connection**, so `sql_mode`,
+`optimizer_switch` and `ef_search` are the ones the original ran under, and compares
+outcomes: `BOTH_OK`, `MATCH` (same error), `SKIP`, `MISMATCH` (success vs. error, or
+different errors; `STATUS_CONTENT_MISMATCH`). The twin is a plain consistent read, so
+it takes no locks and cannot deadlock with or roll back the worker's transaction.
+A query that errored is always checked; a successful one every
+`VECTOR_PARITY_EVERY`-th time (default 5). `SKIP` covers errors that may legitimately
+differ: lock wait/deadlock/killed/connection loss, table/column/index gone mid-check
+(`ddl_churn`), and data-dependent `DOUBLE` overflow (1690) raised only for a row the
+scan visits. Extra numbers: `VECTOR_PARITY_SKIP=1234,5678`. Opt out with
+`/* NoVectorParity */`. Views, joins and derived tables are not parseable and are
+skipped (the in-statement oracle below covers them). Progress is logged per worker as
+`VectorAnnErrorParity progress ... outcomes{BOTH_OK=.., MATCH=..}`.
+Negative control (2026-10-07, real server): ANN claimed success while the twin raised
+1210 => `MISMATCH` (the PS-11580 pattern); different errors, and an error claimed for a
+valid query, are caught too; transient errors are skipped.
 
 ### `VectorAnnEquivalence` -- an oracle for approximate search
 
@@ -578,8 +634,15 @@ runs, on a private helper connection inside one `START TRANSACTION WITH
 CONSISTENT SNAPSHOT`, the query as written and an exact twin with all vector
 indexes ignored (no LIMIT), then requires of the index answer: at most `n`
 rows, no duplicate ids, every id present in the exact result, each reported
-distance equal to that id's exact distance (relative tolerance 1e-4), and
-distances non-decreasing. Recall (|index ∩ true top-k| / k) is logged
+distance equal to that id's exact distance (relative tolerance 1e-4),
+distances non-decreasing, and **every non-vector column equal to the value the
+exact scan reads for the same primary key** (read from `information_schema`, so
+it covers whatever the table has, not what the query selected; capped by
+`VECTOR_EQUIV_MAX_COLS`, default 24). That last check catches a column that is
+only wrong when the row is fetched through the vector index (PS-11751). A
+violation whose only mismatching columns are VIRTUAL generated columns is
+classified as the registered known bug `PS-11751` (XFAIL); any other column or
+property is a hard failure. Recall (|index ∩ true top-k| / k) is logged
 (`mean_recall`) but never fails the run. Progress is reported per worker as
 `VectorAnnEquivalence progress (pid N): checked=.. mean_recall=.. skipped{reason=count,..}`
 on the 1st check and every 50th (grep the run log for `progress`; a worker with
@@ -602,18 +665,18 @@ index name so a `ddl_churn` swap is not reported. Throttled by
 Recommended default:
 
 ```bash
---validators=CheckFieldValue,VectorAnnExplain,VectorHintHonoured,VectorAnnEquivalence
+--validators=CheckFieldValue,VectorAnnExplain,VectorHintHonoured,VectorAnnEquivalence,VectorAnnErrorParity
 ```
 
 Default-mix evidence (2026-10-05): the full default grammar, 4 threads, 300 s,
-on both `bld_mvp` and `bld_v8optimizer`, with only these two validators
+on both `bld_mvp` (since replaced by `bld_mvp_debug` / `bld_mvp_non_debug`) and `bld_v8optimizer`, with only these two validators
 enabled: ~50-60 equivalence checks and ~20 hint decisions per build, 0
 violations (DDL churn only produced skips). That is a no-false-positives
 check, not a soak -- raise `--duration` for volume. Not validated: hinted
 queries with aliases/joins (counted as `skip_not_single_table_ann`).
 
 Tests: `perl t/vector_validators.t` (82 server-less checks incl. negative
-cases). Live-verified against both `bld_mvp` and `bld_v8optimizer`: the whole
+cases). Live-verified against both `bld_mvp` (now `bld_mvp_debug` / `bld_mvp_non_debug`) and `bld_v8optimizer`: the whole
 hint matrix, 300+ equivalence checks under a concurrent insert / delete /
 update / rollback writer (no false positives, mean recall 0.999), and
 injected phantom-row / duplicate-id / wrong-distance answers are all caught.
@@ -651,6 +714,35 @@ perl runall-new.pl --basedir=<bld> \
 
 **Observed so far** (debug build `bld_v8optimizer`, source commit 4293927119e, `vx_fts_probe` with 100 rows): 8 runs - 3 x 150 s at 4 threads, 3 x 240 s at 8 threads, 2 x 240 s at 16 threads - about 1,200 successful top-level combined `ADD FULLTEXT` + `ADD VECTOR KEY` ALTERs (both orders) plus a few hundred through the guarded procedures, with `MATCH` / ANN / DML traffic and `MODIFY COLUMN` racing them: **0 crashes, 0 reproductions, every run `STATUS_OK`**. The crash is therefore still "confirmed real from the preserved pstress backtrace, not reproducible from SQL here"; what this family adds is a ready-made, cheap way to keep trying it on other builds (the ASan build cannot currently be driven by `runall-new.pl`: its tree has no `lib/plugin`, `mysql` client or `mysqldump`). What is NOT reproduced is the original run's 40-table setup and its concurrent dimension-WIDENING `MODIFY COLUMN` (widening is the known corrupting shape `ddl_alter_widen_dim_BUG`; it would poison the probe table for the other rules in the same run), so a same-dimension `MODIFY` is used instead.
 
+
+## Family 9: optimizer shapes (PS-11212 optimizer)
+
+Tables `vx_opt_a` / `vx_opt_b` (~40 rows, secondary indexes `kk`/`cc`, vector key `vk`) so
+`LIMIT` values around 20..60 straddle the table size, where the optimizer's
+"`LIMIT` < `table_records`" heuristic flips between the vector index and scan + sort.
+Rules (all in `query:`): `dml_opt_dml`; `ann_opt_limit_vs_size` (`LIMIT n`,
+`LIMIT n OFFSET m`, `LIMIT m, n`, ref/range/index-merge/IN predicates);
+`ann_opt_window` (ROW_NUMBER/RANK/COUNT/SUM/LAG over the ANN rows); `ann_opt_lateral`;
+`ann_opt_join_shapes` (STRAIGHT_JOIN with the vector table first and second, LEFT JOIN
+with an offset, `SQL_CALC_FOUND_ROWS`); `ann_opt_explain` (TREE, JSON, ANALYZE and
+traditional, including `EXPLAIN` of `UPDATE`/`DELETE ... ORDER BY DISTANCE`);
+`ann_opt_toggles` (12 `optimizer_switch` flags off -> query -> on, in one physical line);
+`ann_opt_view` (per-thread view `v_opt_<pid>`, `CREATE OR REPLACE`); `ann_opt_error_shapes`
+(wrong-dimension, empty, non-numeric, NULL and non-vector query vectors, bad metric, and
+writes of a too-short vector -- the queries `VectorAnnErrorParity` is for);
+`ann_opt_oracle` (see below).
+
+**In-statement oracle** for shapes no validator can parse (joins, LATERAL, derived tables,
+views): ONE statement runs the index answer and the `IGNORE INDEX` answer as two CTEs and
+returns the size of the symmetric difference of their id sets, validated
+`<= 4` of 5 (approximate search: a tolerance, not equality; an empty or badly wrong set
+gives 5). The same oracle runs under four toggled switches. Whether it fires on a real
+wrong-result bug was argued from construction, not demonstrated on a buggy build.
+
+Verified 2026-10-07 (4 threads, these rules + all four validators): `bld_mvp_non_debug`
+240 s and `bld_mvp_debug` (new assertions active) 420 s both `STATUS_OK`; ~8,500 parity
+checks on the debug run, 0 mismatches. About 1,500 of the single-table queries per worker
+did not use the vector index (`LIMIT` >= table size etc.), which is by design.
 
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
