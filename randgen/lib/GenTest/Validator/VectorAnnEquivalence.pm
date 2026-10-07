@@ -30,6 +30,10 @@
 #     filtered-out row can leak through the index),
 #   * the distance reported for an id equals its exact distance (relative
 #     tolerance), and distances are non-decreasing,
+#   * EVERY non-vector column of a returned row equals the value the exact scan
+#     reads for the same primary key (so a column that is only wrong when the row
+#     is fetched through the vector index -- a VIRTUAL generated column, PS-11751
+#     -- is caught on every ANN query, whatever columns the query selected),
 # plus a soft recall statistic (logged, never fails the run).
 # These are the properties a result-affecting HNSW bug (dangling graph nodes
 # after DML/rollback/online DDL, wrong visibility, stale candidates) violates
@@ -57,11 +61,20 @@ use GenTest::Validator;
 use GenTest::VectorQuery;
 
 my $index_used_text = 'Vector index search';
+
+# Known bug: a VIRTUAL generated column read through the vector index returns
+# NULL/0 instead of its computed value. A violation whose ONLY mismatching
+# columns are virtual generated columns is an expected failure (XFAIL); the
+# same table behaving correctly is an unexpected pass (XPASS).
+my $VIRTUAL_GCOL_BUG = 'PS-11751';
+
 my $REL_EPS = 1e-4;
 my $ABS_EPS = 1e-6;
 
 my ($seen, $checked, $recall_sum, $recall_n) = (0, 0, 0, 0);
 my %skipped;
+my $xfail_gcol = 0;
+sub tally_xfail { $xfail_gcol++ }
 
 sub close_enough {
 	my ($a, $b) = @_;
@@ -70,33 +83,59 @@ sub close_enough {
 }
 
 # Pure property check (unit-tested without a server).
-#   $ann    arrayref of [id, distance] as returned by the index query
-#   $exact  arrayref of [id, distance] for ALL rows of the exact query
+#   $ann    arrayref of [id, distance, col...] as returned by the index query
+#   $exact  arrayref of [id, distance, col...] for ALL rows of the exact query
 #   $limit  the query's LIMIT
-# Returns a list of human-readable violations (empty list = consistent).
-sub check_resultsets {
-	my ($ann, $exact, $limit) = @_;
+#   $cols   optional arrayref of the names of the col... positions
+# Returns a list of violations { text => ..., col => <column name or undef> };
+# an empty list means consistent. `col` is set for per-column value mismatches.
+sub check_resultsets_ex {
+	my ($ann, $exact, $limit, $cols) = @_;
+	$cols ||= [];
 	my @v;
 
-	push @v, "more rows than LIMIT (".scalar(@$ann)." > $limit)" if @$ann > $limit;
+	push @v, { text => "more rows than LIMIT (".scalar(@$ann)." > $limit)" } if @$ann > $limit;
 
-	my %exact_dist = map { $_->[0] => $_->[1] } @$exact;
+	my %exact_row = map { $_->[0] => $_ } @$exact;
 	my %seen_id;
 	my $prev;
+	my %col_reported;
 	foreach my $row (@$ann) {
 		my ($id, $d) = @$row;
-		push @v, "duplicate id $id in the result" if $seen_id{$id}++;
-		if (!exists $exact_dist{$id}) {
-			push @v, "id $id (distance $d) is not in the exact result of the same snapshot";
-		} elsif (!close_enough($d, $exact_dist{$id})) {
-			push @v, "distance of id $id is $d but the exact distance is $exact_dist{$id} (differs)";
+		push @v, { text => "duplicate id $id in the result" } if $seen_id{$id}++;
+		my $e = $exact_row{$id};
+		if (!$e) {
+			push @v, { text => "id $id (distance $d) is not in the exact result of the same snapshot" };
+		} else {
+			if (!close_enough($d, $e->[1])) {
+				push @v, { text => "distance of id $id is $d but the exact distance is $e->[1] (differs)" };
+			}
+			for (my $i = 0; $i < @$cols; $i++) {
+				my ($a, $b) = ($row->[2 + $i], $e->[2 + $i]);
+				next if !defined $a && !defined $b;
+				next if defined $a && defined $b && $a eq $b;
+				$col_reported{$cols->[$i]}++;
+				# list the first few per column; the count is in the summary below
+				push @v, { col => $cols->[$i], text => "column `$cols->[$i]` of id $id is "
+					.(defined $a ? "'$a'" : 'NULL')." via the vector index but "
+					.(defined $b ? "'$b'" : 'NULL')." in the exact scan" }
+					if $col_reported{$cols->[$i]} <= 3;
+			}
 		}
 		if (defined $prev && $d < $prev && !close_enough($d, $prev)) {
-			push @v, "distances are not non-decreasing ($prev followed by $d at id $id)";
+			push @v, { text => "distances are not non-decreasing ($prev followed by $d at id $id)" };
 		}
 		$prev = $d;
 	}
+	foreach my $c (sort keys %col_reported) {
+		push @v, { col => $c, text => "column `$c`: $col_reported{$c} of ".scalar(@$ann)." returned rows differ from the exact scan" };
+	}
 	return @v;
+}
+
+# Same, as plain strings (the original interface).
+sub check_resultsets {
+	return map { $_->{text} } check_resultsets_ex(@_);
 }
 
 # |index answer ∩ true top-k| / min(k, #rows); undef if there is nothing to find.
@@ -122,6 +161,7 @@ sub maybe_progress {
 sub progress {
 	$last_progress = time;
 	say("VectorAnnEquivalence progress (pid $$): checked=$checked"
+		.($xfail_gcol ? " xfail_$VIRTUAL_GCOL_BUG=$xfail_gcol" : '')
 		.($recall_n ? sprintf(" mean_recall=%.3f", $recall_sum / $recall_n) : '')
 		." skipped{".join(', ', map { "$_=$skipped{$_}" } sort keys %skipped)."}");
 }
@@ -145,6 +185,7 @@ sub validate {
 	my $ann = GenTest::VectorQuery::parse_ann($query);
 	return STATUS_WONT_HANDLE unless $ann;
 	return STATUS_WONT_HANDLE if @{$ann->{hints}};		# VectorHintHonoured's territory
+	return skip('offset') if $ann->{offset};		# an offset window of an approximate search is not comparable
 	return skip('nondeterministic') if $ann->{sql} =~ /\@|\b(RAND|NOW|UUID|SYSDATE|CONNECTION_ID|LAST_INSERT_ID)\b/i;
 
 	$seen++;
@@ -175,10 +216,18 @@ sub validate {
 	my $pk = GenTest::VectorQuery::primary_key($dbh, $schema, $ann->{table});
 	return skip('no single-column pk') unless defined $pk;
 
+	# Every non-vector, non-pk column is read by BOTH queries and compared per id.
+	my $max_cols = $ENV{VECTOR_EQUIV_MAX_COLS} || 24;
+	my @cols = grep { lc($_->{name}) ne lc($pk) } GenTest::VectorQuery::comparable_columns($dbh, $schema, $ann->{table});
+	@cols = @cols[0 .. $max_cols - 1] if @cols > $max_cols;
+	my @col_names = map { $_->{name} } @cols;
+	my %virtual = map { $_->{name} => 1 } grep { $_->{virtual} } @cols;
+	my $col_sql = join('', map { ", `$_`" } @col_names);
+
 	my $where = $ann->{where} ne '' ? "WHERE $ann->{where}" : '';
 	my $expr = $ann->{order_expr};
-	my $ann_sql   = "SELECT `$pk`, $expr FROM $tbl $where ORDER BY $expr LIMIT $ann->{limit}";
-	my $exact_sql = "SELECT `$pk`, $expr FROM $tbl IGNORE INDEX (`$vk[0]`) $where ORDER BY $expr";
+	my $ann_sql   = "SELECT `$pk`, $expr$col_sql FROM $tbl $where ORDER BY $expr LIMIT $ann->{limit}";
+	my $exact_sql = "SELECT `$pk`, $expr$col_sql FROM $tbl IGNORE INDEX (`$vk[0]`) $where ORDER BY $expr";
 
 	my ($ann_rows, $exact_rows);
 	{
@@ -200,20 +249,41 @@ sub validate {
 	return skip('helper query error') unless $ann_rows && $exact_rows;
 
 	$checked++;
-	my @violations = check_resultsets($ann_rows, $exact_rows, $ann->{limit});
+	my @violations = check_resultsets_ex($ann_rows, $exact_rows, $ann->{limit}, \@col_names);
 	if (@violations) {
 		# A concurrent ddl_churn could have swapped the index under the
 		# snapshot-protected statements; only a stable index counts.
 		my @again = GenTest::VectorQuery::vector_index_names($dbh, $schema, $ann->{table}, $ann->{column});
 		return skip('vector index changed during check') unless @again == 1 && $again[0] eq $vk[0];
 
+		# Mismatches confined to VIRTUAL generated columns are the known
+		# PS-11751 bug; anything else is a hard failure.
+		my @hard = grep { !(defined $_->{col} && $virtual{$_->{col}}) } @violations;
+		if (!@hard) {
+			my $ok = GenTest::VectorQuery::known_bug_outcome($VIRTUAL_GCOL_BUG, 0,
+				"virtual generated column(s) ".join(', ', sort keys %{{ map { $_->{col} => 1 } @violations }})
+				." read through the vector index differ from the exact scan. Query: $ann->{sql}; "
+				.$violations[0]->{text});
+			if ($ok) { tally_xfail(); return STATUS_OK; }
+		}
+
 		say("VectorAnnEquivalence: the vector-index answer contradicts the exact scan of the same snapshot:");
-		say("  - $_") foreach @violations;
+		say("  - $_->{text}") foreach @violations;
 		say("  ANN query:   $ann_sql");
 		say("  exact query: $exact_sql");
-		say("  index rows (id, distance): ".join(' ', map { "($_->[0],$_->[1])" } @$ann_rows));
-		say("  exact top ".$ann->{limit}.": ".join(' ', map { "($_->[0],$_->[1])" } @{$exact_rows}[0 .. ($ann->{limit} <= @$exact_rows ? $ann->{limit} : scalar(@$exact_rows)) - 1]));
+		say("  index rows (id, distance, columns...): ".join(' ', map { "(".join(',', map { $_ // 'NULL' } @$_).")" } @$ann_rows));
 		return STATUS_CONTENT_MISMATCH;
+	}
+
+	# A table with virtual generated columns that compared clean (>= 3 rows, so a
+	# coincidental 0 == 0 cannot pass for it) is an unexpected pass for PS-11751.
+	if (%virtual && @$ann_rows >= 3) {
+		my $ok = GenTest::VectorQuery::known_bug_outcome($VIRTUAL_GCOL_BUG, 1,
+			"virtual generated column(s) ".join(', ', sort keys %virtual)." matched the exact scan on ".scalar(@$ann_rows)." rows. Query: $ann->{sql}");
+		unless ($ok) {
+			say("VectorAnnEquivalence: known bug $VIRTUAL_GCOL_BUG no longer reproduces and VECTOR_XPASS_FAIL is set.");
+			return STATUS_ENVIRONMENT_FAILURE;
+		}
 	}
 
 	my $r = recall($ann_rows, $exact_rows, $ann->{limit});

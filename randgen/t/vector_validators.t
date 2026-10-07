@@ -116,18 +116,27 @@ is(verdict(hq('FORCE INDEX FOR ORDER BY (vk_small)'), 'vk_small', 1), 'WONT_HAND
 is(verdict("SELECT id FROM vidx_small $V", 'vk_small', 1), 'WONT_HANDLE', 'no hint: left to VectorAnnExplain');
 is(verdict('SELECT 1', 'vk_small', 1), 'WONT_HANDLE', 'non-ANN query');
 
-# --- known_bug_outcome: strict switches ------------------------------------
+# --- known_bug_outcome: strict switches and the XPASS streak ----------------
 {
 	local $ENV{VECTOR_KNOWN_BUGS_STRICT};
 	local $ENV{VECTOR_XPASS_FAIL};
+	local $ENV{VECTOR_XPASS_STREAK} = 3;
 	is(GenTest::VectorQuery::known_bug_outcome('T-1', 0, 'x'), 1, 'XFAIL does not fail by default');
 	is(GenTest::VectorQuery::known_bug_outcome('T-1', 1, 'x'), 1, 'XPASS does not fail by default');
 	$ENV{VECTOR_KNOWN_BUGS_STRICT} = 1;
 	is(GenTest::VectorQuery::known_bug_outcome('T-1', 0, 'x'), 0, 'XFAIL fails under VECTOR_KNOWN_BUGS_STRICT');
 	is(GenTest::VectorQuery::known_bug_outcome('T-1', 1, 'x'), 1, '  but XPASS still does not');
 	delete $ENV{VECTOR_KNOWN_BUGS_STRICT};
+
+	# streak: VECTOR_XPASS_FAIL fails only after VECTOR_XPASS_STREAK consecutive passes
 	$ENV{VECTOR_XPASS_FAIL} = 1;
-	is(GenTest::VectorQuery::known_bug_outcome('T-1', 1, 'x'), 0, 'XPASS fails under VECTOR_XPASS_FAIL');
+	GenTest::VectorQuery::known_bug_outcome('T-2', 0, 'x');	# an expected failure resets the streak
+	is(GenTest::VectorQuery::known_bug_outcome('T-2', 1, 'x'), 1, 'XPASS #1 of a streak of 3 does not fail even with VECTOR_XPASS_FAIL');
+	is(GenTest::VectorQuery::known_bug_outcome('T-2', 1, 'x'), 1, 'XPASS #2 does not fail');
+	is(GenTest::VectorQuery::known_bug_outcome('T-2', 1, 'x'), 0, 'XPASS #3 (streak reached) fails under VECTOR_XPASS_FAIL');
+	GenTest::VectorQuery::known_bug_outcome('T-2', 0, 'x');	# bug reproduces again: streak resets
+	is(GenTest::VectorQuery::known_bug_outcome('T-2', 1, 'x'), 1, 'an expected failure in between resets the streak');
+	is(GenTest::VectorQuery::known_bug_outcome('T-3', 1, 'x'), 1, 'streaks are per bug id: another id starts from zero');
 }
 
 # --- VectorAnnEquivalence::check_resultsets --------------------------------
@@ -150,5 +159,75 @@ is_deeply([chk([[1,0],[2,0]], [[1,0],[2,0],[3,0]], 3)], [], 'ties at distance 0 
 # --- recall --------------------------------------------------------------
 is(GenTest::Validator::VectorAnnEquivalence::recall([[1,1],[2,2],[4,4]], \@exact, 3), 2/3, 'recall 2/3');
 is(GenTest::Validator::VectorAnnEquivalence::recall([], [], 3), undef, 'recall undefined with nothing to find');
+
+# --- per-column comparison (PS-11751 class) ----------------------------------
+# rows are [id, distance, gv, label]; the exact scan reads the correct values
+my @exact_c = map { [$_, $_ * 1.0, $_ * 2, "L$_"] } 1 .. 10;
+sub chkx { return GenTest::Validator::VectorAnnEquivalence::check_resultsets_ex(@_) }
+my @names = ('gv', 'label');
+
+is_deeply([chkx([[1,1,2,'L1'],[2,2,4,'L2']], \@exact_c, 3, \@names)], [], 'identical columns: no violations');
+{
+	my @v = chkx([[1,1,undef,'L1'],[2,2,undef,'L2'],[3,3,undef,'L3']], \@exact_c, 3, \@names);
+	is(scalar(grep { defined $_->{col} && $_->{col} eq 'gv' } @v), 4, 'NULL gv via the index vs value in the scan: 3 examples + 1 summary, all attributed to gv');
+	is(scalar(grep { defined $_->{col} && $_->{col} eq 'label' } @v), 0, '  and none to the correct column');
+	like($v[0]{text}, qr/column `gv` of id 1 is NULL via the vector index but '2' in the exact scan/, '  NULL-vs-value wording');
+	like($v[-1]{text}, qr/column `gv`: 3 of 3 returned rows differ/, '  summary line counts all rows');
+}
+{
+	my @v = chkx([[1,1,0,'L1'],[2,2,0,'L2']], \@exact_c, 3, \@names);
+	is(scalar(grep { ($_->{col} // '') eq 'gv' } @v), 3, 'zero (uninitialised) instead of the computed value is caught too: 2 examples + summary, all on gv');
+}
+{
+	my @v = chkx([[1,1,2,'WRONG']], \@exact_c, 3, \@names);
+	is_deeply([map { $_->{col} } grep { defined $_->{col} } @v], ['label', 'label'], 'a non-generated column mismatch is attributed to that column');
+}
+is_deeply([chkx([[1,1,undef,'L1']], [[1,1,undef,'L1']], 3, \@names)], [], 'NULL on both sides is equal');
+{
+	my @v = chkx([[1,1,2,'L1'],[2,2,4,'L2'],[3,3,6,'L3'],[4,4,8,'L4'],[5,5,0,'L5'],[6,6,0,'L6']], \@exact_c, 9, \@names);
+	is(scalar(@v), 3, 'two differing rows give two examples plus the summary (no padding)');
+}
+{
+	my @many = map { [$_, $_ * 1.0, 0, "L$_"] } 1 .. 8;
+	my @v = chkx(\@many, \@exact_c, 9, \@names);
+	is(scalar(@v), 4, 'example output is capped at 3 per column, plus the summary');
+}
+is_deeply([GenTest::Validator::VectorAnnEquivalence::check_resultsets([[1,1,2,'L1']], \@exact_c, 3)], [], 'two-element interface still works when no column names are given');
+
+# --- LIMIT / OFFSET parsing and the scan twin --------------------------------
+{
+	my $pre = "SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN')";
+	my $a = GenTest::VectorQuery::parse_ann("$pre LIMIT 5");
+	is_deeply([$a->{limit}, $a->{offset}], [5, 0], 'LIMIT n: offset 0');
+	$a = GenTest::VectorQuery::parse_ann("$pre LIMIT 5 OFFSET 7");
+	is_deeply([$a->{limit}, $a->{offset}], [5, 7], 'LIMIT n OFFSET m');
+	$a = GenTest::VectorQuery::parse_ann("$pre LIMIT 7, 5");
+	is_deeply([$a->{limit}, $a->{offset}], [5, 7], 'LIMIT m, n means offset m, count n');
+	is(GenTest::VectorQuery::parse_ann("$pre LIMIT 5 OFFSET"), undef, 'dangling OFFSET rejected');
+	is(GenTest::VectorQuery::parse_ann("$pre LIMIT 0"), undef, 'LIMIT 0 rejected');
+
+	$a = GenTest::VectorQuery::parse_ann("SELECT id, label FROM vidx_small WHERE id > 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 5 OFFSET 2");
+	is(GenTest::VectorQuery::twin_sql($a, 'vk_small'),
+		"SELECT id, label FROM `vidx_small` IGNORE INDEX (`vk_small`) WHERE id > 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 5 OFFSET 2",
+		'scan twin keeps select list, WHERE, ORDER BY, LIMIT and OFFSET, and ignores the vector index');
+	my $plain = GenTest::VectorQuery::parse_ann($pre." LIMIT 3");
+	unlike(GenTest::VectorQuery::twin_sql($plain, 'vk_small'), qr/OFFSET/, 'no OFFSET clause when the offset is 0');
+}
+
+# --- error parity classifier -------------------------------------------------
+sub cp { return GenTest::VectorQuery::classify_parity(@_) }
+is(cp(0, 0),        'BOTH_OK',  'both succeed');
+is(cp(1210, 1210),  'MATCH',    'same error on both paths (the PS-11580 fixed behaviour)');
+is(cp(0, 1210),     'MISMATCH', 'ANN succeeds where the scan raises 1210 (PS-11580: silent empty result)');
+is(cp(1210, 0),     'MISMATCH', 'ANN raises an error the scan does not');
+is(cp(1210, 1064),  'MISMATCH', 'different errors');
+is(cp(undef, undef),'BOTH_OK',  'undef means success');
+is(cp(1213, 0),     'SKIP',     'deadlock on one side proves nothing');
+is(cp(0, 2013),     'SKIP',     'connection lost on the twin proves nothing');
+is(cp(0, 1146),     'SKIP',     'table gone mid-check (ddl_churn) is not a parity issue');
+is(cp(0, 1690),     'SKIP',     'DOUBLE overflow raised for a row only the scan visits is data dependent');
+is(cp(1690, 1690),  'SKIP',     'a data-dependent error is skipped even when both sides have it');
+is(cp(0, 9999, { 9999 => 1 }), 'SKIP', 'caller-supplied skip codes are honoured');
+is(cp(0, 9999),     'MISMATCH', '  and an unlisted code is a mismatch');
 
 done_testing();
