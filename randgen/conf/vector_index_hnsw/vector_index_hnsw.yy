@@ -976,6 +976,14 @@ dml_insert_boundary_small:
 # in the same run fail for an unrelated reason.
 # ---------------------------------------------------------------------------
 
+# STATUS 2026-10-08 (PS-11578 closed as by design / In Doc, fix on vector-mvp):
+# the "permanently blocks ADD VECTOR INDEX / ERROR 1034" claims above are
+# historical. Accepting a too-few-dimensions vector when the column has NO vector
+# index is BY DESIGN. Against the indexed vidx_small this rule now gets
+# ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040) and leaves no row. Adding an index over
+# a short row fails with 7040 and recovers once the row is removed. Pinned by the
+# mtr test percona.vector_dim_short_no_index. Kept as a standalone rule; it is
+# no longer a bug check, only a refusal check.
 dml_insert_dim_short_BUG:
 	INSERT INTO vidx_small (label, v) VALUES ( 'dim_short_bug', STRING_TO_VECTOR('[1,2,3]') ) ;
 
@@ -1029,6 +1037,14 @@ dml_insert_dim_short_BUG:
 # once it fires. One physical line -- see the note on dml_txn_commit_small.
 # ---------------------------------------------------------------------------
 
+# STATUS 2026-10-08 (PS-11797 filed, PS-11578 fixed on vector-mvp): the
+# "permanently blocks ADD VECTOR INDEX / ERROR 1034" claims above are
+# historical. On a table that HAS a vector index the row is now refused with
+# ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040), so this rule (which targets
+# vidx_small, normally indexed) mostly just gets 7040 now. The remaining bug is
+# on a table with NO vector index: the 0-byte value is still stored (PS-11797),
+# and ADD VECTOR INDEX over it fails cleanly with 7040 and recovers once the row
+# is removed. To reproduce, use a table without an index (the mtr test does).
 dml_insert_dim_long_BUG:
 	SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION' ; INSERT INTO vidx_small (label, v) VALUES ( 'dim_long_bug', STRING_TO_VECTOR('[1,2,3,4,5]') ) ;
 
@@ -1071,6 +1087,10 @@ dml_insert_dim_long_BUG:
 # every other check in the same run once it fires. One physical line.
 # ---------------------------------------------------------------------------
 
+# STATUS 2026-10-08: filed as PS-11797. Same note as dml_insert_dim_long_BUG:
+# against an indexed vidx_small this is now refused with 7040; the 0-byte row
+# only appears on a table with no vector index. No longer wedges ADD VECTOR
+# INDEX (fails with 7040, recovers once the row is removed).
 dml_insert_ignore_dim_long_BUG:
 	INSERT IGNORE INTO vidx_small (label, v) VALUES ( 'ignore_dim_long_bug', STRING_TO_VECTOR('[1,2,3,4,5]') ) ;
 
@@ -1100,6 +1120,10 @@ dml_insert_ignore_dim_long_BUG:
 # does). One physical line each -- see the note on dml_txn_commit_small.
 # ---------------------------------------------------------------------------
 
+# STATUS 2026-10-08: same as dml_insert_dim_short_BUG. Against the indexed
+# vidx_small the UPDATE is now refused with ER_VECTOR_INDEX_WRONG_DIMENSIONS
+# (7040) and the row keeps its old value (PS-11578). Without an index it is
+# accepted by design.
 dml_update_dim_short_BUG:
 	UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
 
@@ -1259,6 +1283,10 @@ ddl_alter_widen_dim_BUG:
 # dml_txn_commit_small.
 # ---------------------------------------------------------------------------
 
+# STATUS 2026-10-08: PS-11583 (ODKU too-few dims reusing the generic
+# corruption message) now raises ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040).
+# Pinned by percona.vector_odku_dim_mismatch_inconsistent. This rule is now a
+# refusal check, not a bug check.
 dml_odku_dim_short_BUG:
 	DROP TABLE IF EXISTS odku_probe ; CREATE TABLE odku_probe ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8) ) ; INSERT INTO odku_probe (id, v) VALUES ( 1, STRING_TO_VECTOR('[1,2,3,4]') ) ; INSERT INTO odku_probe (id, v) VALUES ( 1, STRING_TO_VECTOR('[1,2]') ) ON DUPLICATE KEY UPDATE v = VALUES(v) ;
 
