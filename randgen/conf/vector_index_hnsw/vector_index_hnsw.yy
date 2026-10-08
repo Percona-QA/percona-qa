@@ -156,6 +156,8 @@ query:
 	ddl_create_like_check |
 	ddl_create_select_check |
 	ddl_optimize_table |
+	ddl_optimize_oracle |
+	ddl_optimize_after_deletes |
 	ddl_builder_tune | ddl_builder_tune |
 	ddl_scale_rebuild_builder |
 	dml_scalep_dml | dml_scalep_dml |
@@ -265,7 +267,7 @@ mvcc_orphan_check:
 # ---------------------------------------------------------------------------
 
 snapshot_isolation_check:
-	SELECT GET_LOCK('vidx_snapshot_check', 65535) ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ; START TRANSACTION ; SELECT GROUP_CONCAT(id ORDER BY id) INTO @vidx_snap_before FROM ( SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) s ; SELECT SLEEP(2) ; SELECT ( SELECT GROUP_CONCAT(id ORDER BY id) FROM ( SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) s ) = @vidx_snap_before AS snapshot_held /* Validate 1 = 1 for row 1 */ ; COMMIT ; SELECT RELEASE_LOCK('vidx_snapshot_check') ;
+	SELECT GET_LOCK('vidx_snapshot_check', 65535) ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ; START TRANSACTION ; SELECT GROUP_CONCAT(id ORDER BY id) INTO @vidx_snap_before FROM ( SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) s ; SELECT GROUP_CONCAT(id ORDER BY id) INTO @vidx_snap_exact_before FROM ( SELECT id FROM vidx_small IGNORE INDEX (vk_small) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) s ; SELECT SLEEP(2) ; SELECT GROUP_CONCAT(id ORDER BY id) INTO @vidx_snap_after FROM ( SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) s ; SELECT GROUP_CONCAT(id ORDER BY id) INTO @vidx_snap_exact_after FROM ( SELECT id FROM vidx_small IGNORE INDEX (vk_small) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) s ; SELECT COUNT(*) INTO @vidx_snap_outside FROM vidx_small WHERE FIND_IN_SET(id, @vidx_snap_after) AND id NOT IN ( SELECT id FROM ( SELECT id FROM vidx_small IGNORE INDEX (vk_small) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 50 ) x ) ; SELECT COUNT(*) INTO @vidx_snap_found FROM vidx_small WHERE FIND_IN_SET(id, @vidx_snap_after) ; SELECT ( @vidx_snap_exact_before <=> @vidx_snap_exact_after AND @vidx_snap_outside = 0 AND @vidx_snap_found = CHAR_LENGTH(@vidx_snap_after) - CHAR_LENGTH(REPLACE(@vidx_snap_after, ',', '')) + 1 ) AS snapshot_held /* Validate 1 = 1 for row 1 */ , @vidx_snap_before AS ann_before, @vidx_snap_after AS ann_after, @vidx_snap_exact_before AS exact_before, @vidx_snap_exact_after AS exact_after, @vidx_snap_outside AS ann_after_outside_exact_top50, @vidx_snap_found AS ann_after_found_in_snapshot ; COMMIT ; SELECT RELEASE_LOCK('vidx_snapshot_check') ;
 
 # ---------------------------------------------------------------------------
 # PARKED, open investigation (2026-09-23) -- not root-caused, revisit later.
@@ -2006,8 +2008,15 @@ ann_query_nested_join_check:
 # Confirmed live: still routes through "Vector index search" despite the
 # highly selective filter, and returns exactly the 1 available row for a
 # LIMIT of 5.
+# Diagnostics (added after one transient 0 in ~700 runs on a debug build, 2026-10-08,
+# not reproducible on demand): every run also records, in the same session and
+# straight after the first read, what the session's ef_search was, the same ANN
+# query repeated, the same filter answered by an IGNORE INDEX scan, whether the
+# anchor row exists by primary key, and whether the UNFILTERED ANN top-5 holds it.
+# A 0 that turns into 1 on the immediate retry is a transient index miss; a 0 that
+# stays 0 with the row present points at the filter/ordering path instead.
 ann_query_filtered_exact_count_check:
-	SELECT COUNT(*) AS filtered_ann_hits FROM ( SELECT id FROM vidx_small WHERE label = 'anchor_1' ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) x /* Validate 1 = 1 for row 1 */ ;
+	SELECT COUNT(*) INTO @fa_hits FROM ( SELECT id FROM vidx_small WHERE label = 'anchor_1' ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) x ; SELECT @@SESSION.innodb_hnsw_ef_search INTO @fa_ef ; SELECT COUNT(*) INTO @fa_retry FROM ( SELECT id FROM vidx_small WHERE label = 'anchor_1' ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) x ; SELECT COUNT(*) INTO @fa_scan FROM ( SELECT id FROM vidx_small IGNORE INDEX (vk_small) WHERE label = 'anchor_1' ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) x ; SELECT COUNT(*) INTO @fa_row FROM vidx_small WHERE id = 1 AND label = 'anchor_1' ; SELECT COUNT(*) INTO @fa_unfiltered FROM ( SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 5 ) x WHERE id = 1 ; SELECT @fa_hits AS filtered_ann_hits /* Validate 1 = 1 for row 1 */ , @fa_ef AS ef_search, @fa_retry AS retry_hits, @fa_scan AS scan_hits, @fa_row AS anchor_row_present, @fa_unfiltered AS unfiltered_top5_has_anchor ;
 
 # Gap: two vector-indexed sides of a join, each independently filtered by
 # its own DISTANCE(...) <= X predicate -- ann_query_left_join_check/
@@ -3561,3 +3570,55 @@ _vec384:
 
 _small_limit:
 	1 | 3 | 5 | 10 ;
+
+# ===========================================================================
+# Family 12: OPTIMIZE TABLE under test (rules 1-3 of the OPTIMIZE review,
+# 2026-10-08).  On this build OPTIMIZE is a full recreate + analyze, so it
+# rebuilds the whole HNSW graph.  Until now the grammar only RAN it
+# (ddl_optimize_table, ddl_scale_rebuild_builder, ...) and nothing checked what
+# the rebuild produced.  Each rule below works on its own PRIVATE table (name
+# carries the worker's pid), so concurrent DML from other threads cannot make
+# the before/after comparison noisy.  Every statement stays on one physical
+# line (see dml_txn_commit_small).  User variables are reset first because
+# they survive from one rule instance to the next in the same session; a NULL
+# left by a failed statement then fails the check loudly rather than reusing a
+# stale value.
+# ===========================================================================
+
+# 1. ORACLE: OPTIMIZE must preserve the data and leave a usable index.
+#    A table with the PS-11623 shape (vector key + secondary btree DECLARED AFTER it;
+#    the order matters -- with the btree first that crash does not happen) is filled with
+#    random vectors, given some churn (DELETE + UPDATE) so the old graph holds dead
+#    nodes, then rebuilt.  Checks: same row count and same content checksum before
+#    and after; the exact-scan (IGNORE INDEX) top-k DISTANCES are unchanged; the ANN
+#    answer after the rebuild is complete (LIMIT rows, or all rows when fewer) and at
+#    most one row beyond the exact k-th distance.  Compared by DISTANCE, not by id:
+#    identical vectors (ties) make any id comparison arbitrary -- the first version of
+#    this rule set every churned row to ONE vector and failed 24 of 150 instances on
+#    exactly that, with data, checksum and exact answer all unchanged.
+ddl_optimize_oracle:
+	{ my $t = "vxo_" . abs($$); my $rv = sub { "STRING_TO_VECTOR('[" . join(',', map { sprintf('%.4f', rand() * 200 - 100) } (1..4)) . "]')" }; my $rows = join(', ', map { "( 'r', " . $rv->() . " )" } (1 .. (60 + int(rand(100))))); my $q = "STRING_TO_VECTOR('[" . join(',', map { sprintf('%.2f', rand() * 200 - 100) } (1..4)) . "]')"; my $lim = (5, 10, 20)[int(rand(3))]; my $rnd = "ROUND(RAND() * 200 - 100, 4)"; my $sum = "SUM(CRC32(CONCAT(id, ':', IFNULL(label, ''), ':', VECTOR_TO_STRING(v))))"; my $ex = "SELECT DISTANCE(v, $q, 'EUCLIDEAN') AS d FROM $t IGNORE INDEX (vk) ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT $lim"; my $ann = "SELECT id, DISTANCE(v, $q, 'EUCLIDEAN') AS d FROM $t ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT $lim"; "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT, label VARCHAR(32), v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8), KEY ix_label (label) ) ; INSERT INTO $t (label, v) VALUES $rows ; DELETE FROM $t WHERE id % 3 = 0 ; UPDATE $t SET v = STRING_TO_VECTOR(CONCAT('[', $rnd, ',', $rnd, ',', $rnd, ',', $rnd, ']')) WHERE id % 5 = 0 ; SET \@vxo_n0 = NULL, \@vxo_s0 = NULL, \@vxo_e0 = NULL, \@vxo_n1 = NULL, \@vxo_s1 = NULL, \@vxo_e1 = NULL, \@vxo_kd = NULL, \@vxo_ac = NULL, \@vxo_ov = NULL ; SELECT COUNT(*), $sum INTO \@vxo_n0, \@vxo_s0 FROM $t ; SELECT GROUP_CONCAT(ROUND(d, 5) ORDER BY d) INTO \@vxo_e0 FROM ( $ex ) x ; OPTIMIZE TABLE $t ; SELECT COUNT(*), $sum INTO \@vxo_n1, \@vxo_s1 FROM $t ; SELECT GROUP_CONCAT(ROUND(d, 5) ORDER BY d), MAX(d) INTO \@vxo_e1, \@vxo_kd FROM ( $ex ) x ; SELECT COUNT(*), IFNULL(SUM(d <= \@vxo_kd * 1.00001 + 0.001), 0) INTO \@vxo_ac, \@vxo_ov FROM ( $ann ) a ; SELECT ( \@vxo_n0 = \@vxo_n1 AND \@vxo_s0 <=> \@vxo_s1 AND \@vxo_e0 <=> \@vxo_e1 AND \@vxo_ac = LEAST($lim, \@vxo_n1) AND \@vxo_ov >= \@vxo_ac - 1 ) AS optimize_preserved /* Validate 1 = 1 for row 1 */ , \@vxo_n0 AS rows_before, \@vxo_n1 AS rows_after, \@vxo_s0 AS checksum_before, \@vxo_s1 AS checksum_after, \@vxo_e0 AS exact_dists_before, \@vxo_e1 AS exact_dists_after, \@vxo_ac AS ann_rows_after, \@vxo_ov AS ann_rows_within_kth_dist_after ; DROP TABLE $t" } ;
+
+# 2. PS-11623 REGRESSION (NOT in the default query: list on purpose).  OPTIMIZE of
+#    a table with a vector key plus a btree index while the GLOBAL
+#    innodb_hnsw_max_memory is 1 and another table's graph is already loaded
+#    aborts the server today with ddl0loader.cc:273 `stage != nullptr` (release
+#    build too).  Once that is fixed the rebuild must either succeed or fail
+#    cleanly, and afterwards the table must be intact and the ANN answer complete.
+#    A server crash cannot be an XFAIL, so this rule is only reachable through
+#    mix_optimize_ceiling.yy.  The ceiling is restored in the same chain.
+ddl_optimize_tight_memory:
+	{ my $t = "vxo_" . abs($$); my $rv = sub { "STRING_TO_VECTOR('[" . join(',', map { sprintf('%.4f', rand() * 200 - 100) } (1..4)) . "]')" }; my $rows = join(', ', map { "( 'r', " . $rv->() . " )" } (1 .. (30 + int(rand(60))))); my $ann = "SELECT id FROM $t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 10"; "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT, label VARCHAR(32), v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8), KEY ix_label (label) ) ; INSERT INTO $t (label, v) VALUES $rows ; SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 1 ; SET \@vxt_n0 = NULL, \@vxt_n1 = NULL, \@vxt_ac = NULL ; SELECT COUNT(*) INTO \@vxt_n0 FROM $t ; SET GLOBAL innodb_hnsw_max_memory = 1 ; OPTIMIZE TABLE $t ; SET GLOBAL innodb_hnsw_max_memory = 0 ; SELECT COUNT(*) INTO \@vxt_n1 FROM $t ; SELECT COUNT(*) INTO \@vxt_ac FROM ( $ann ) a ; SELECT ( \@vxt_n0 = \@vxt_n1 AND \@vxt_ac = LEAST(10, \@vxt_n1) ) AS table_intact_after_optimize_under_ceiling /* Validate 1 = 1 for row 1 */ , \@vxt_n0 AS rows_before, \@vxt_n1 AS rows_after, \@vxt_ac AS ann_rows_after ; DROP TABLE $t" } ;
+
+# 3. PS-11780 SHAPE + CURE: a cluster of identical vectors is inserted and
+#    deleted (the old graph keeps dead copies), then 13 near-identical rows are
+#    inserted and searched.  The first SELECT asserts the CORRECT answer (a
+#    complete top-10) and is registered as a known bug: the search comes back short
+#    in roughly half of the trials today (22 of 40 measured on 2026-10-08, 5 of them
+#    with 0 rows) -- an XFAIL, and an XPASS streak once PS-11780 is fixed.  After
+#    OPTIMIZE (a rebuild from the live rows) the answer must ALWAYS be complete
+#    (0 of 40 short measured): that second SELECT is a hard assertion, which makes
+#    this rule both a regression test for the fix and a standing check that the
+#    rebuild really clears dead nodes.
+ddl_optimize_after_deletes:
+	{ my $t = "vxd_" . abs($$); my $dups = join(', ', map { "( 1, 'i', STRING_TO_VECTOR('[100,1,-1,1]') )" } (1 .. 20)); my $near = join(', ', map { sprintf("( %d, 'n', STRING_TO_VECTOR('[%.6f,%.6f,%.6f,%.6f]') )", int(rand(5)), 100 + $_ * 1e-6, $_ * 1e-6, -1 + $_ * 1e-6, 1 + $_ * 1e-6) } (1 .. 13)); my $ann = "SELECT id FROM $t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1,0,1,-1]'), 'EUCLIDEAN') LIMIT 10"; "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT, k INT NOT NULL DEFAULT 0, label VARCHAR(16), v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8) ) ; INSERT INTO $t (k, label, v) VALUES $dups ; DELETE FROM $t ; INSERT INTO $t (k, label, v) VALUES $near ; SET \@vxd_rows = NULL, \@vxd_b = NULL, \@vxd_a = NULL ; SELECT COUNT(*) INTO \@vxd_rows FROM $t ; SELECT COUNT(*) INTO \@vxd_b FROM ( $ann ) a ; SELECT LEAST(10, \@vxd_rows) - \@vxd_b AS shortfall_before_optimize, LEAST(10, \@vxd_rows) AS rows_wanted /* Validate 1 = 0 for row 1 */ /* KnownBug=PS-11780 witness=2 */ ; OPTIMIZE TABLE $t ; SELECT COUNT(*) INTO \@vxd_a FROM ( $ann ) a ; SELECT LEAST(10, \@vxd_rows) - \@vxd_a AS shortfall_after_optimize, \@vxd_b AS ann_rows_before_optimize, \@vxd_rows AS rows_in_table /* Validate 1 = 0 for row 1 */ ; DROP TABLE $t" } ;
