@@ -744,6 +744,38 @@ Verified 2026-10-07 (4 threads, these rules + all four validators): `bld_mvp_non
 checks on the debug run, 0 mismatches. About 1,500 of the single-table queries per worker
 did not use the vector index (`LIMIT` >= table size etc.), which is by design.
 
+## Family 12: `OPTIMIZE TABLE` under test
+
+On this build `OPTIMIZE TABLE` is a full recreate + analyze, so it rebuilds the whole HNSW graph. Before this
+family the grammar only *ran* it (`ddl_optimize_table`, `ddl_scale_rebuild_builder`, ...: about 870 a hour
+on a release build) and nothing checked what the rebuild produced. Each rule works on its **own private
+table** (the name carries the worker's pid), so concurrent DML cannot make a before/after comparison noisy.
+
+| Rule | In default `query:` | What it asserts |
+|---|---|---|
+| `ddl_optimize_oracle` | yes | Random table with the PS-11623 shape (vector key, then a btree declared after it), churned by DELETE + UPDATE, then rebuilt. Same row count, same content checksum, same exact-scan top-k **distances**, a complete ANN answer (LIMIT rows, or all rows when fewer) and at most one row beyond the exact k-th distance. |
+| `ddl_optimize_after_deletes` | yes | The PS-11780 shape (insert a cluster of identical vectors, delete it, insert near-identical rows). The ANN answer before the rebuild is a `KnownBug=PS-11780` XFAIL/XPASS (short in about 55% of trials today); **after** the rebuild it must always be complete (hard assertion). |
+| `ddl_optimize_tight_memory` | **no** (`mix_optimize_ceiling.yy` only) | PS-11623 regression: `SET GLOBAL innodb_hnsw_max_memory = 1` while another table's graph is loaded, then `OPTIMIZE` of a vector + btree table. **Crashes the server today** (`ddl0loader.cc:273`, release and debug); a clean run means the fix works. Afterwards the table must be intact and the ANN answer complete. |
+
+Focused mixes: `mix_optimize.yy` (rules 1 and 3 plus background traffic) and `mix_optimize_ceiling.yy`
+(adds rule 2 and `mem_ceiling_stress`; expected to fail until PS-11623 is fixed). Use them with `--redefine`.
+
+**Measured when the rules were written (release, 2026-10-08)**
+- `OPTIMIZE` clears the PS-11780 state: 40 trials, 22 short before the rebuild (5 of them with 0 rows),
+  **0 short after**. That fits the "dead nodes persist in the old graph" explanation, and makes `OPTIMIZE`
+  (or `ALTER TABLE ... FORCE`) a workaround.
+- `ddl_optimize_oracle`: 150 of 150 instances pass; negative controls: a rebuild that loses a row, alters one
+  vector or alters one label fails it, a no-op passes. Rule 3's hard check fails in 42 of 60 instances when
+  `OPTIMIZE` is replaced by a no-op, and in none with the real one.
+
+**Oracle trap (cost 24 failures out of 150 before it was caught)**: the first version of rule 1 set every
+churned row to ONE vector (the random vector was generated once in Perl, not per row). That made a cluster of
+identical vectors, and comparing the ANN and exact answers **by id** then fails on arbitrary tie-breaking even
+though data, checksum and exact answer were unchanged. Compare by DISTANCE, and give each row its own value
+with `RAND()` in SQL. Related grammar gotchas found while writing these rules: the grammar parser splits
+alternatives on `|` even inside a Perl block (use another separator in `CONCAT`), and a user variable
+survives from one rule instance to the next, so reset it first.
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
