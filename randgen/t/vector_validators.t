@@ -230,4 +230,39 @@ is(cp(1690, 1690),  'SKIP',     'a data-dependent error is skipped even when bot
 is(cp(0, 9999, { 9999 => 1 }), 'SKIP', 'caller-supplied skip codes are honoured');
 is(cp(0, 9999),     'MISMATCH', '  and an unlisted code is a mismatch');
 
+# --- completeness (the PS-11780 class) ----------------------------------------
+# With { complete => 1 } the index answer must hold at least min(LIMIT, #rows) rows.
+# The caller sets it only for a query without a WHERE: a filter applied after the
+# search may legitimately leave fewer rows, so without the option a short answer
+# stays tolerated (see the 'empty answer' test above).
+sub chkc { return GenTest::Validator::VectorAnnEquivalence::check_resultsets_ex($_[0], $_[1], $_[2], [], { complete => 1 }) }
+is_deeply([chkc([[1,1],[2,2],[3,3]], \@exact, 3)], [], 'complete: LIMIT rows returned');
+is_deeply([chkc([[1,1],[2,2],[4,4]], \@exact, 3)], [], 'complete: a wrong neighbour with LIMIT rows is still complete (recall is a separate, soft statistic)');
+my @short = chkc([[1,1],[2,2]], \@exact, 3);
+is(scalar(@short), 1, 'one row short is one violation');
+like($short[0]{text}, qr/incomplete answer: 2 rows returned but min\(LIMIT 3, 10 rows in the table\) = 3 are expected/, '  and it names the numbers');
+ok($short[0]{incomplete}, '  and is flagged as incompleteness');
+is(scalar(chkc([], \@exact, 3)), 1, 'an empty answer from a table with rows is a violation when completeness is asserted');
+is_deeply([chkc([], [], 3)], [], 'an empty table gives an empty answer: complete');
+is_deeply([chkc([[1,1],[2,2]], [[1,1],[2,2]], 5)], [], 'LIMIT larger than the table: returning every row is complete');
+is(scalar(chkc([[1,1]], [[1,1],[2,2]], 5)), 1, 'LIMIT larger than the table: one row of two is a violation');
+is_deeply([chk([[1,1]], \@exact, 3)], [], 'without the option a short answer is still tolerated');
+# PS-11780: two clusters of 40 identical vectors, LIMIT 50, the index returns only the nearest cluster
+my @clusters = ((map { [$_, 0.1] } 1 .. 40), (map { [$_, 0.8] } 41 .. 80));
+my @pv = chkc([@clusters[0 .. 39]], \@clusters, 50);
+is(scalar(@pv), 1, 'the PS-11780 shape (40 of 50 rows) is caught');
+like($pv[0]{text}, qr/40 rows returned but min\(LIMIT 50, 80 rows in the table\) = 50/, '  with the numbers from the report');
+
+# --- the duplicate-vector table family (scoped by NAME, so other tables stay hard failures) ---
+sub fam { return GenTest::Validator::VectorAnnEquivalence::duplicate_family_table(@_) }
+is(fam('vx_dup_a'), 1, 'vx_dup_a belongs to the duplicate-vector family');
+is(fam('vx_dup_b'), 1, 'vx_dup_b too');
+is(fam('vidx_small'), 0, 'an ordinary vector table does not');
+is(fam('t_vx_dup_a'), 0, 'the pattern is anchored: a name that merely contains it does not');
+is(fam('vx_dup'), 0, 'neither does the bare prefix without the underscore suffix');
+is(fam(undef), 0, 'no table name: not in the family');
+{ local $ENV{VECTOR_DUP_TABLES_RE} = '^dupes_';
+  is(fam('dupes_1'), 1, 'VECTOR_DUP_TABLES_RE replaces the pattern');
+  is(fam('vx_dup_a'), 0, '  and the default no longer applies'); }
+
 done_testing();

@@ -34,6 +34,14 @@
 #     reads for the same primary key (so a column that is only wrong when the row
 #     is fetched through the vector index -- a VIRTUAL generated column, PS-11751
 #     -- is caught on every ANN query, whatever columns the query selected),
+#   * COMPLETENESS (query without a WHERE only): at least min(n, #rows) rows. An
+#     approximate search may return the wrong neighbours, but it may not return
+#     FEWER rows than were asked for while the table has them -- the exact scan of
+#     the same snapshot lists every row, so the shortfall is unambiguous. (A WHERE
+#     is applied after the search, so a short answer there is legitimate.) Found
+#     with PS-11780: clusters of identical vectors make the graph disconnected and
+#     the index returns one cluster's worth. A shortfall on a table that holds exact
+#     duplicate vectors is that known bug (XFAIL); anywhere else it is a hard fail.
 # plus a soft recall statistic (logged, never fails the run).
 # These are the properties a result-affecting HNSW bug (dangling graph nodes
 # after DML/rollback/online DDL, wrong visibility, stale candidates) violates
@@ -67,7 +75,25 @@ my $index_used_text = 'Vector index search';
 # columns are virtual generated columns is an expected failure (XFAIL); the
 # same table behaving correctly is an unexpected pass (XPASS).
 my $VIRTUAL_GCOL_BUG = 'PS-11751';
+# Known bug: ANN returns fewer rows than LIMIT when the table holds clusters of
+# identical vectors (neighbour selection fills every link with copies).
+my $DUPLICATE_CLUSTER_BUG = 'PS-11780';
+my $xfail_incomplete = 0;
 
+# Tables built to exercise the duplicate-vector family (RQG's vx_dup_a, vx_dup_b ...).
+# A completeness shortfall on them counts as PS-11780 even when no exact duplicate is
+# live at that moment: after DELETE of a group of identical vectors the dead copies stay
+# in the graph (DELETE never removes a node) and keep cutting the answers for rows
+# inserted afterwards (measured: 8 of 8 short, once empty, with no duplicates left).
+# This is scoped by table NAME on purpose, so a shortfall on any other table stays a hard
+# failure; the complete results on these tables still feed the XPASS streak, so a fix of
+# PS-11780 is noticed instead of being tolerated forever. VECTOR_DUP_TABLES_RE overrides
+# the pattern.
+sub duplicate_family_table {
+	my $table = shift;
+	my $re = $ENV{VECTOR_DUP_TABLES_RE} || '^vx_dup_';
+	return (defined $table && $table =~ /$re/) ? 1 : 0;
+}
 my $REL_EPS = 1e-4;
 my $ABS_EPS = 1e-6;
 
@@ -87,14 +113,25 @@ sub close_enough {
 #   $exact  arrayref of [id, distance, col...] for ALL rows of the exact query
 #   $limit  the query's LIMIT
 #   $cols   optional arrayref of the names of the col... positions
+#   $opts   optional hashref; { complete => 1 } also requires at least
+#           min($limit, #$exact) rows (use it only for a query without a WHERE: a
+#           filter applied after the search may legitimately leave fewer)
 # Returns a list of violations { text => ..., col => <column name or undef> };
-# an empty list means consistent. `col` is set for per-column value mismatches.
+# an empty list means consistent. `col` is set for per-column value mismatches;
+# `incomplete` is set on the shortfall violation.
 sub check_resultsets_ex {
-	my ($ann, $exact, $limit, $cols) = @_;
+	my ($ann, $exact, $limit, $cols, $opts) = @_;
 	$cols ||= [];
 	my @v;
 
 	push @v, { text => "more rows than LIMIT (".scalar(@$ann)." > $limit)" } if @$ann > $limit;
+
+	if ($opts && $opts->{complete}) {
+		my $want = @$exact < $limit ? scalar(@$exact) : $limit;
+		push @v, { incomplete => 1, text => "incomplete answer: ".scalar(@$ann)." rows returned but "
+			."min(LIMIT $limit, ".scalar(@$exact)." rows in the table) = $want are expected" }
+			if @$ann < $want;
+	}
 
 	my %exact_row = map { $_->[0] => $_ } @$exact;
 	my %seen_id;
@@ -162,6 +199,7 @@ sub progress {
 	$last_progress = time;
 	say("VectorAnnEquivalence progress (pid $$): checked=$checked"
 		.($xfail_gcol ? " xfail_$VIRTUAL_GCOL_BUG=$xfail_gcol" : '')
+		.($xfail_incomplete ? " xfail_$DUPLICATE_CLUSTER_BUG=$xfail_incomplete" : '')
 		.($recall_n ? sprintf(" mean_recall=%.3f", $recall_sum / $recall_n) : '')
 		." skipped{".join(', ', map { "$_=$skipped{$_}" } sort keys %skipped)."}");
 }
@@ -249,7 +287,9 @@ sub validate {
 	return skip('helper query error') unless $ann_rows && $exact_rows;
 
 	$checked++;
-	my @violations = check_resultsets_ex($ann_rows, $exact_rows, $ann->{limit}, \@col_names);
+	# Completeness is asserted only for a query without a WHERE (see the header).
+	my $want_complete = ($where eq '' && !$ENV{VECTOR_COMPLETENESS_OFF}) ? 1 : 0;
+	my @violations = check_resultsets_ex($ann_rows, $exact_rows, $ann->{limit}, \@col_names, { complete => $want_complete });
 	if (@violations) {
 		# A concurrent ddl_churn could have swapped the index under the
 		# snapshot-protected statements; only a stable index counts.
@@ -267,6 +307,26 @@ sub validate {
 			if ($ok) { tally_xfail(); return STATUS_OK; }
 		}
 
+		# A shortfall as the ONLY problem, on a table that holds exact duplicate
+		# vectors, is the known PS-11780 bug; a shortfall on a table without
+		# duplicates is a new finding and stays a hard failure.
+		my @not_incomplete = grep { !$_->{incomplete} } @hard;
+		if (@hard && !@not_incomplete) {
+			my $dups;
+			{
+				local $dbh->{PrintError} = 0;
+				($dups) = $dbh->selectrow_array("SELECT COUNT(*) - COUNT(DISTINCT `$ann->{column}`) FROM $tbl");
+			}
+			my $family = duplicate_family_table($ann->{table});
+			if ($family || (defined $dups && $dups > 0)) {
+				my $ok = GenTest::VectorQuery::known_bug_outcome($DUPLICATE_CLUSTER_BUG, 0,
+					"the vector index returned fewer rows than LIMIT on a table "
+					.(defined $dups && $dups > 0 ? "in which $dups row(s) repeat another row's vector" : "of the duplicate-vector family (dead duplicates can remain after a DELETE)")
+					.". Query: $ann->{sql}; ".$hard[0]->{text});
+				if ($ok) { $xfail_incomplete++; return STATUS_OK; }
+			}
+		}
+
 		say("VectorAnnEquivalence: the vector-index answer contradicts the exact scan of the same snapshot:");
 		say("  - $_->{text}") foreach @violations;
 		say("  ANN query:   $ann_sql");
@@ -282,6 +342,17 @@ sub validate {
 			"virtual generated column(s) ".join(', ', sort keys %virtual)." matched the exact scan on ".scalar(@$ann_rows)." rows. Query: $ann->{sql}");
 		unless ($ok) {
 			say("VectorAnnEquivalence: known bug $VIRTUAL_GCOL_BUG no longer reproduces and VECTOR_XPASS_FAIL is set.");
+			return STATUS_ENVIRONMENT_FAILURE;
+		}
+	}
+
+	# A complete answer on a table of the duplicate-vector family, with enough rows
+	# that it cannot be a trivial pass, is an unexpected pass for PS-11780.
+	if ($want_complete && duplicate_family_table($ann->{table}) && @$exact_rows >= $ann->{limit} && $ann->{limit} >= 3) {
+		my $ok = GenTest::VectorQuery::known_bug_outcome($DUPLICATE_CLUSTER_BUG, 1,
+			"complete answer ($ann->{limit} rows) on duplicate-family table $ann->{table}. Query: $ann->{sql}");
+		unless ($ok) {
+			say("VectorAnnEquivalence: known bug $DUPLICATE_CLUSTER_BUG no longer reproduces and VECTOR_XPASS_FAIL is set.");
 			return STATUS_ENVIRONMENT_FAILURE;
 		}
 	}
