@@ -160,6 +160,7 @@ query:
 	ddl_optimize_after_deletes |
 	ann_anchor_exact_match_check |
 	ann_anchor_exact_match_check |
+	ann_dup_churn_anchor_check |
 	ann_hd_recall_oracle |
 	ann_hd_recall_oracle |
 	dml_hd_dml |
@@ -3712,3 +3713,19 @@ ann_delete_then_search:
 # probabilistic), so an "appears fixed" streak message is expected noise until the bug is fixed.
 ann_anchor_exact_match_check:
 	{ my @a = ('[100,0,0,0]', '[0,100,0,0]', '[0,0,100,0]', '[0,0,0,100]', '[-100,0,0,0]'); my $i = int(rand(5)); my $lim = (1, 5, 10)[int(rand(3))]; "SELECT COUNT(*) AS anchor_found FROM ( SELECT id FROM vidx_small ORDER BY DISTANCE(v, STRING_TO_VECTOR('$a[$i]'), 'EUCLIDEAN') LIMIT $lim ) x WHERE id = " . ($i + 1) . " /* Validate 1 = 1 for row 1 */ /* KnownBug=PS-11780 */" } ;
+
+# PS-11780 REGRESSION (wrong-answer form) AND THE OPTIMIZE CURE, private table.  500 random rows plus one "seed"
+# row at [100,0,0,0], then 150 cycles of churn on copies of ONE vector (insert 1-5 copies of [1,2,3,4]; delete some
+# copies, or delete two random rows and insert two new ones, or delete all copies).  A query exactly at the seed row
+# must return it.  Measured (release build, 2026-10-12): the index loses it in about 40% of instances (the damaged graph
+# returns the duplicate cluster, or nothing, and can keep doing so after every duplicate row is gone); a rebuild
+# always cures it.  Two assertions:
+#   1. the index finds the seed row            registered as PS-11780: an XFAIL today, and an XPASS streak ("appears
+#                                              fixed") once it is fixed (25 consecutive passes at a 40% miss rate is
+#                                              not luck)
+#   2. after OPTIMIZE TABLE it ALWAYS does      a hard assertion; a failure here would be a new bug
+# Static duplicate clusters without deletes (PS-11780's description) and gradual loss under UPDATE/DELETE (PS-11823)
+# are different mechanisms and are not what this rule exercises.  The unrolled churn is about 300 statements, so one
+# instance takes about a second on a release build; it has one weight in query:.
+ann_dup_churn_anchor_check:
+	{ my $t = "vxc_" . abs($$); my $rv = sub { "STRING_TO_VECTOR('[" . join(',', map { sprintf('%.4f', rand() * 200 - 100) } (1..4)) . "]')" }; my $base = join(', ', map { "( 'r', " . $rv->() . " )" } (1 .. 500)); my $dup = "STRING_TO_VECTOR('[1,2,3,4]')"; my $cycles = 150; my $q = "STRING_TO_VECTOR('[100,0,0,0]')"; my $ann = "SELECT id FROM $t ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 5"; my $sql = "SET SESSION innodb_hnsw_ef_search = DEFAULT ; DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT, label VARCHAR(8) NOT NULL, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8) ) ; INSERT INTO $t (label, v) VALUES ( 'seed', $q ) ; INSERT INTO $t (label, v) VALUES $base ; "; foreach my $c (1 .. $cycles) { my $k = 1 + int(rand(5)); $sql .= "INSERT INTO $t (label, v) VALUES " . join(', ', map { "( 'dup', $dup )" } (1 .. $k)) . " ; "; my $r = rand(); if ($r < 0.5) { $sql .= "DELETE FROM $t WHERE label = 'dup' ORDER BY RAND() LIMIT 3 ; " } elsif ($r < 0.8) { $sql .= "DELETE FROM $t WHERE id > 1 AND label = 'r' ORDER BY RAND() LIMIT 2 ; INSERT INTO $t (label, v) VALUES ( 'r', " . $rv->() . " ), ( 'r', " . $rv->() . " ) ; " } else { $sql .= "DELETE FROM $t WHERE label = 'dup' ; " } } $sql .= "SELECT COUNT(*) AS anchor_found, ( SELECT COUNT(*) FROM $t WHERE label = 'dup' ) AS duplicate_rows_left, ( SELECT DISTANCE(v, $q, 'EUCLIDEAN') FROM $t ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 1 ) AS ann_top1_distance FROM ( $ann ) x WHERE id = 1 /* Validate 1 = 1 for row 1 */ /* KnownBug=PS-11780 */ ; OPTIMIZE TABLE $t ; SELECT COUNT(*) AS anchor_found_after_optimize FROM ( $ann ) x WHERE id = 1 /* Validate 1 = 1 for row 1 */ ; DROP TABLE $t"; $sql } ;

@@ -813,6 +813,14 @@ Same family as PS-11780 (dead nodes). Write-up draft: `ps_hnsw_recall_degrades_u
 **Before running it on a shared machine:** pick an `--mtr-build-thread` that is not in use (`ss -ltn`; the port is `10000 + 10 * thread`), and
 remember the other sessions' sweeps read `conf/vector_index_hnsw/*` from this same working tree at the start of every run.
 
+### `ann_dup_churn_anchor_check`: the PS-11780 wrong-answer regression test (default mix)
+A private-table rule: 500 random rows plus one `seed` row at `[100,0,0,0]`, then 150 cycles of churn on copies of one vector, then a query exactly
+at the seed row. Assertion 1 (the index returns the seed row) is registered as `KnownBug=PS-11780`: it fails in about 40% of instances today
+(XFAIL, logged) and becomes an "appears fixed" XPASS streak once the bug is fixed. Assertion 2 (after `OPTIMIZE TABLE` it always does) is a hard
+check. Costs about one second an instance on a release build. Negative controls: no churn passes 20 of 20; a wrong id fails; with `OPTIMIZE`
+replaced by a no-op the second verdict fails as often as the first. Scope: duplicates plus deletes (PS-11780), not the gradual loss under
+UPDATE/DELETE on distinct vectors (PS-11823, see the Family 14 reporter).
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
