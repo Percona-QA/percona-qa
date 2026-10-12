@@ -265,4 +265,14 @@ is(fam(undef), 0, 'no table name: not in the family');
   is(fam('dupes_1'), 1, 'VECTOR_DUP_TABLES_RE replaces the pattern');
   is(fam('vx_dup_a'), 0, '  and the default no longer applies'); }
 
+# --- VectorHintHonoured: a scan of a table the optimizer believes is no bigger than the LIMIT is legitimate
+{
+	my $e1 = "-> Limit: 1 row(s)  (cost=0.35 rows=1)\n    -> Sort: distance(vidx_small.v,to_vector('[1,2]'),'EUCLIDEAN'), limit input to 1 row(s) per chunk  (cost=0.35 rows=1)\n        -> Table scan on vidx_small  (cost=0.35 rows=1)\n";
+	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows($e1), 1, 'estimated rows read from the Table scan line, not the Limit line');
+	my $e2 = "-> Limit: 5 row(s)  (cost=9 rows=5)\n    -> Table scan on t  (cost=42.5 rows=400)\n";
+	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows($e2), 400, 'a scan of a table estimated at 400 rows');
+	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows("-> Limit: 1 row(s)  (cost=0.35 rows=1)\n    -> Vector index search on t using vk (v = to_vector('[1]'))  (cost=1 rows=1)\n"), undef, 'no Table scan line, no estimate');
+	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows(undef), undef, 'undef input is safe');
+}
+
 done_testing();

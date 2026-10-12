@@ -114,6 +114,17 @@ sub evaluate {
 	return ('FAIL', $what);
 }
 
+# The optimizer skips the vector index when LIMIT (+ OFFSET) is not below its ESTIMATED row count
+# (the "LIMIT < table_records" gate of the PS-11212 optimizer), and that estimate can be far below the real
+# row count after heavy DML (seen: "Table scan ... rows=1" on a table that always holds 5+ rows).  A plan
+# that scans a table the optimizer believes holds no more rows than the LIMIT is therefore legitimate, not a
+# dishonoured hint.  Returns the estimate from the first "Table scan" line of an EXPLAIN text, or undef.
+sub estimated_scan_rows {
+	my ($explain_text) = @_;
+	return $1 if defined $explain_text && $explain_text =~ m{Table scan on [^\n]*?\(cost=[^ )]+ rows=(\d+)\)};
+	return undef;
+}
+
 sub validate {
 	my ($validator, $executors, $results) = @_;
 
@@ -141,6 +152,11 @@ sub validate {
 	my $used = ($explain_text =~ m{\Q$index_used_text\E}io) ? 1 : 0;
 
 	my ($verdict, $text, $bug) = evaluate($query, $vk[0], $used);
+	if (!$used && ($verdict eq 'FAIL' || $verdict eq 'XFAIL')) {
+		my $est = estimated_scan_rows($explain_text);
+		my $reach = $ann->{limit} + ($ann->{offset} || 0);
+		if (defined $est && $est <= $reach) { tally('skip_estimated_rows_le_limit'); return STATUS_WONT_HANDLE; }
+	}
 	if ($verdict eq 'PASS') { tally('pass'); return STATUS_OK; }
 	if ($verdict eq 'WONT_HANDLE') { tally('skip_not_asserted'); return STATUS_WONT_HANDLE; }
 
