@@ -776,6 +776,43 @@ with `RAND()` in SQL. Related grammar gotchas found while writing these rules: t
 alternatives on `|` even inside a Perl block (use another separator in `CONCAT`), and a user variable
 survives from one rule instance to the next, so reset it first.
 
+## Streaming and drift: the `VectorRecallDrift` reporter (Family 14)
+
+Everything else in this kit checks an answer at one instant. This family watches the index **over time** while other threads stream
+inserts, updates and deletes into it, and writes a time series so a slow loss of recall or graph connectivity is visible instead of being
+averaged away (the per-worker `mean_recall` in `VectorAnnEquivalence` is cumulative and hides it).
+
+Pieces, all additive (nothing in the default mix changed):
+- `conf/vector_index_hnsw/init_stream.sql` -- standalone init (use with `--skip-gendata`): `vx_stream` (4-d, M = 16, 2000 seed rows, cap 4000),
+  `vx_stream_m4` (4-d, M = 4) and `vx_stream_hd` (128-d, M = 16, 1000 seed rows, cap 2000). Seed rows are labelled `seed` and never touched.
+- `conf/vector_index_hnsw/mix_stream.yy` -- `--redefine` mix: `dml_stream_insert` (grows each table from 50% to 100%), `dml_stream_churn`
+  (deletes and updates rows labelled `s`), `ann_stream_query`. All vectors are distinct, so recall is tie-free.
+- `lib/GenTest/Reporter/VectorRecallDrift.pm` -- every `VECTOR_DRIFT_INTERVAL` seconds (default 30) per table: rows, recall@10 and @100 (by
+  DISTANCE, exact scan in the same statement), completeness, **reachability** (40 `seed` rows each queried at their own vector, the nearest must be
+  distance 0; one retry), ANN latency p50/p95 against the exact scan, cumulative DML counts and the **turnover** `(updates + deletes) / rows`.
+  Unit tests: `t/vector_reporters.t`.
+
+```
+VECTOR_DRIFT_TABLES=vx_stream,vx_stream_hd,vx_stream_m4 VECTOR_DRIFT_INTERVAL=20 perl runall-new.pl --basedir=<build> \
+  --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_stream.yy --skip-gendata \
+  --post-gendata-sql=conf/vector_index_hnsw/init_stream.sql --threads=4 --duration=420 \
+  --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift --validators=VectorAnnEquivalence,VectorAnnErrorParity --mtr-build-thread=<free>
+```
+Read the `VectorRecallDrift t=... table=... recall@10=... turnover=...x` lines as a curve: recall against turnover is the "when must I rebuild" number.
+
+What fails the run: a persistent reachability miss and a short ANN answer (`VECTOR_DRIFT_ENFORCE`, default `reach,complete`); recall is only logged
+(add `recall` to enforce it, floor `VECTOR_DRIFT_RECALL_FLOOR`, default 0.90); latency is never asserted. `VECTOR_DRIFT_EXPECT_FAIL` (default
+`reach:vx_stream_hd`) lists known failures that are logged as XFAIL and do not fail the run; set it to `none` to check a fix.
+
+**What it found (2026-10-12, release build):** on the 128-d table recall@10 falls from 0.975 to 0.53 over 7 turnovers and some never-modified
+rows become unreachable (nearest distance about 8 instead of 0); the 4-d tables stay at 1.000. A controlled single-connection experiment (128-d,
+constant 2000 rows, 12 rounds of churn) gives recall@10 0.913 -> 0.647 on Percona at the default `ef_search` and 0.843 -> 0.947 on MariaDB 11.8.5
+with the same procedure; update-only and delete+insert-only churn both degrade, insert-only growth does not; `OPTIMIZE` restores about 0.90.
+Same family as PS-11780 (dead nodes). Write-up draft: `ps_hnsw_recall_degrades_under_update_delete_churn_JIRA.md` (outside the repo, not posted).
+
+**Before running it on a shared machine:** pick an `--mtr-build-thread` that is not in use (`ss -ltn`; the port is `10000 + 10 * thread`), and
+remember the other sessions' sweeps read `conf/vector_index_hnsw/*` from this same working tree at the start of every run.
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
