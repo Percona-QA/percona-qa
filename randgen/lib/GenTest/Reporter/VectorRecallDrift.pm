@@ -51,11 +51,21 @@
 #                                             VECTOR_DRIFT_RECALL_FLOOR (default
 #                                             0.90, used only when "recall" is
 #                                             enforced).
-# Latency is never asserted: it is a relative trend on a shared machine.
+# Two further failure kinds are OFF by default (add them to VECTOR_DRIFT_ENFORCE):
+#   rebuild   every VECTOR_DRIFT_REBUILD_EVERY samples (default 0 = never) the table is copied (at most
+#             VECTOR_DRIFT_REBUILD_MAX_ROWS rows, default 6000), a FRESH vector index is built over the copy and
+#             recall@10 is measured on both with the SAME queries.  The difference (rebuilt - live, logged as
+#             rebuilt@10= and delta=) is the loss the live index has accumulated, independent of how hard the data
+#             is.  Fails when it exceeds VECTOR_DRIFT_REBUILD_MAX_DELTA (default 0.15).
+#   latency   the ANN p95 stayed above both the exact-scan p50 (the index is then no better than a brute-force
+#             scan) and an absolute floor of 5 ms, for VECTOR_DRIFT_LATENCY_SAMPLES consecutive samples (default 3),
+#             on a table of at least 1000 rows.  Latency is otherwise only logged: it is noisy on a shared machine.
 #
-# The reporter assumes the table holds DISTINCT vectors (the stream rules in
-# conf/vector_index_hnsw/mix_stream.yy generate them); duplicate-vector tables
-# are the PS-11780 shape and belong to the dup-family rules, not here.
+# Data shapes.  Query vectors are uniform over the table's range for the default tables.  For tables whose name
+# ends in _cl (clustered) or _dup (duplicate-heavy) they are taken from the stored data plus a little noise, because a
+# uniform query is far from every cluster and says little.  VECTOR_DRIFT_QUERY_MODE=uniform|data|auto overrides.
+# Everything is compared by DISTANCE (never by id) and reachability asks for distance 0, so duplicate vectors are
+# fine; a duplicate-heavy table is the PS-11780 shape, where a short ANN answer is a known failure (see expected_fail).
 #
 # Note: RQG runs monitor() in ONE forked process every 10 s, so package-level
 # state (the first-sample baseline) lives as long as the run.
@@ -74,6 +84,8 @@ use GenTest::Reporter;
 
 my %first;          # table => { t, rows, recall10, p95 }
 my %xfail;          # "kind:table" => number of expected failures seen
+my %nsamples;       # table => samples taken so far (drives the rebuild cadence)
+my %lat_streak;     # table => consecutive samples with a latency regression
 my $started = 0;
 my $last_sample = 0;
 
@@ -129,8 +141,54 @@ sub enforced {
 # every enforced failure fatal again, e.g. to check a fix.
 sub expected_fail {
 	my ($kind, $table) = @_;
-	my $e = defined $ENV{VECTOR_DRIFT_EXPECT_FAIL} ? $ENV{VECTOR_DRIFT_EXPECT_FAIL} : 'reach:vx_stream_hd';
+	# defaults: the 128-d table's loss of reachability and rebuild gap (PS-11823), and a short ANN answer or a rebuild
+	# gap on the duplicate-heavy table (PS-11780)
+	my $e = defined $ENV{VECTOR_DRIFT_EXPECT_FAIL} ? $ENV{VECTOR_DRIFT_EXPECT_FAIL}
+	      : 'reach:vx_stream_hd,rebuild:vx_stream_hd,reach:vx_stream_dup,complete:vx_stream_dup,rebuild:vx_stream_dup,rebuild:vx_stream_cl';
 	return scalar grep { $_ eq "$kind:$table" } map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split /,/, $e;
+}
+
+# How query vectors are made for a table: 'uniform' (random over the range) or 'data' (a stored row's vector plus noise).
+sub query_mode {
+	my ($table) = @_;
+	my $m = $ENV{VECTOR_DRIFT_QUERY_MODE};
+	return $m if defined $m && $m =~ /^(uniform|data)$/;
+	return $table =~ /_(cl|dup)$/ ? 'data' : 'uniform';
+}
+
+# Add uniform noise of +-$noise to every component of a "[a,b,...]" string (4 decimals); undef when unparseable.
+sub perturb_vector_string {
+	my ($str, $noise) = @_;
+	return undef unless defined $str && $str =~ /^\s*\[(.*)\]\s*$/;
+	my @c = split /,/, $1;
+	return undef unless @c && !grep { !/^\s*-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?\s*$/ } @c;
+	return '[' . join(',', map { sprintf('%.4f', $_ + (rand() * 2 - 1) * $noise) } @c) . ']';
+}
+
+# From the text of SHOW CREATE TABLE: (key name, column, the whole key clause) of the first VECTOR key, or ().
+# The server prints it as  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)  with an optional COMMENT; the clause is re-usable in ADD.
+sub parse_vector_key {
+	my ($create) = @_;
+	return () unless defined $create && $create =~ /(VECTOR\s+KEY\s+`?(\w+)`?\s*\(\s*`?(\w+)`?\s*\)(?:[^,\n()]|\([^)\n]*\))*)/i;
+	return ($2, $3, $1);
+}
+
+# What a fresh index would gain over the live one (rebuilt - live); undef if either is unknown.
+sub rebuild_delta {
+	my ($rebuilt, $live) = @_;
+	return undef unless defined $rebuilt && defined $live;
+	return $rebuilt - $live;
+}
+
+# A latency regression message, or undef.  The index must stay faster than a brute-force scan: its p95 above both the
+# scan's p50 and an absolute floor (ms) means it is no better than not having the index.  Small tables are exempt (a scan
+# of a few hundred rows is as fast as anything).
+sub latency_regression {
+	my ($s, $floor_ms) = @_;
+	$floor_ms = 5 unless defined $floor_ms;
+	return undef unless $s && defined $s->{p95} && defined $s->{scan_p50} && ($s->{rows} || 0) >= 1000;
+	return undef unless $s->{p95} > $s->{scan_p50} && $s->{p95} > $floor_ms;
+	return sprintf('latency: ANN p95 %.2f ms is above the exact scan p50 %.2f ms (floor %g ms)', $s->{p95}, $s->{scan_p50}, $floor_ms);
 }
 
 # One log line for a sample; $first is the baseline sample of the same table (or undef).
@@ -149,6 +207,7 @@ sub format_sample {
 	if (defined $s->{upd} && $s->{rows}) {
 		$line .= sprintf(' dml=%d/%d/%d turnover=%.1fx', $s->{ins}, $s->{upd}, $s->{del}, ($s->{upd} + $s->{del}) / $s->{rows});
 	}
+	$line .= sprintf(' rebuilt@10=%.3f delta=%+.3f', $s->{rebuilt10}, $s->{delta}) if defined $s->{rebuilt10} && defined $s->{delta};
 	if ($first && $first->{t} != $s->{t}) {
 		my @d;
 		push @d, sprintf('recall@10 %+.3f', $s->{recall10} - $first->{recall10}) if defined $s->{recall10} && defined $first->{recall10};
@@ -167,8 +226,65 @@ sub connect_to {
 	return $dbh;
 }
 
+# One query vector (a "[...]" string) for a table: uniform over the range, or a stored row's vector plus a little noise.
+sub make_query_vector {
+	my ($dbh, $T, $dim, $range, $mode) = @_;
+	if ($mode eq 'data') {
+		my ($v) = $dbh->selectrow_array("SELECT VECTOR_TO_STRING(v) FROM $T WHERE id >= (SELECT FLOOR(1 + RAND() * MAX(id)) FROM $T) ORDER BY id LIMIT 1");
+		my $p = perturb_vector_string($v, 0.01 * $range);
+		return $p if defined $p;
+	}
+	return random_vector_string($dim, $range);
+}
+
+# Mean tie-proof recall@K of the ANN answer over a list of query vectors (ANN and exact scan in one statement), and how
+# many answers had min(K, rows) rows.  Returns (mean or undef, complete_ok, complete_n, \@failure_messages).
+sub recall_over {
+	my ($dbh, $T, $k, $queries) = @_;
+	my ($sum, $n, $cok, $cn, @f) = (0, 0, 0, 0);
+	foreach my $qs (@$queries) {
+		my $q = "STRING_TO_VECTOR('$qs')";
+		my $dist = "DISTANCE(v, $q, 'EUCLIDEAN')";
+		my $r = $dbh->selectrow_arrayref(
+			"WITH e AS (SELECT $dist AS d FROM $T USE INDEX () ORDER BY $dist LIMIT $k), "
+			. "a AS (SELECT $dist AS d FROM $T ORDER BY $dist LIMIT $k) "
+			. "SELECT (SELECT COUNT(*) FROM a), (SELECT COUNT(*) FROM e), "
+			. "(SELECT COUNT(*) FROM a WHERE d <= (SELECT MAX(d) FROM e) * 1.000001 + 0.000001)");
+		next unless $r;
+		my $rec = recall_of($r->[2], $r->[1]);
+		next unless defined $rec;
+		$sum += $rec; $n++;
+		$cn++; $cok++ if $r->[0] == $r->[1];
+		push @f, "complete: K=$k ANN returned $r->[0] rows, the exact scan $r->[1]" if $r->[0] != $r->[1] && @f < 3;
+	}
+	return ($n ? $sum / $n : undef, $cok, $cn, \@f);
+}
+
+# recall@10 of a FRESH vector index built over a copy of the table's current rows, on the same queries; undef if the
+# table is too big, has no parsable vector key, or any step fails.  The copy lives only for the duration of the call.
+sub measure_rebuilt {
+	my ($dbh, $table, $queries, $max_rows) = @_;
+	my $T = "test.$table";
+	my ($rows) = $dbh->selectrow_array("SELECT COUNT(*) FROM $T");
+	return undef if !$rows || $rows > $max_rows;
+	my $row = $dbh->selectrow_arrayref("SHOW CREATE TABLE $T");
+	my ($kname, $col, $clause) = $row ? parse_vector_key($row->[1]) : ();
+	return undef unless defined $kname;
+	my $T2 = "test.${table}_rb$$";
+	my ($ok, $r10) = (1, undef);
+	$dbh->do("DROP TABLE IF EXISTS $T2");
+	foreach my $sql ("CREATE TABLE $T2 LIKE $T", "ALTER TABLE $T2 DROP INDEX `$kname`", "INSERT INTO $T2 SELECT * FROM $T", "ALTER TABLE $T2 ADD $clause") {
+		$dbh->do($sql);
+		if ($dbh->err) { $ok = 0; last; }
+	}
+	($r10) = recall_over($dbh, $T2, 10, $queries) if $ok;
+	$dbh->do("DROP TABLE IF EXISTS $T2");
+	return $r10;
+}
+
 sub measure_table {
-	my ($dbh, $table, $t) = @_;
+	my ($dbh, $table, $t, $opts) = @_;
+	$opts ||= {};
 	my $T = "test.$table";
 
 	my ($rows) = $dbh->selectrow_array("SELECT COUNT(*) FROM $T");
@@ -186,26 +302,17 @@ sub measure_table {
 	@s{qw(ins upd del)} = @$io if $io;
 	my @failures;
 
-	# recall and completeness: 20 queries per K, ANN and exact scan in one statement
+	# one set of 20 query vectors per sample, shared by recall@10, recall@100, latency and the rebuild comparison
+	my $mode = query_mode($table);
+	my @qs = map { make_query_vector($dbh, $T, $dim, $range, $mode) } (1 .. 20);
+
+	# recall and completeness
 	foreach my $k (10, 100) {
 		next if $rows < $k;
-		my ($sum, $n) = (0, 0);
-		foreach (1 .. 20) {
-			my $q = "STRING_TO_VECTOR('" . random_vector_string($dim, $range) . "')";
-			my $dist = "DISTANCE(v, $q, 'EUCLIDEAN')";
-			my $r = $dbh->selectrow_arrayref(
-				"WITH e AS (SELECT $dist AS d FROM $T USE INDEX () ORDER BY $dist LIMIT $k), "
-				. "a AS (SELECT $dist AS d FROM $T ORDER BY $dist LIMIT $k) "
-				. "SELECT (SELECT COUNT(*) FROM a), (SELECT COUNT(*) FROM e), "
-				. "(SELECT COUNT(*) FROM a WHERE d <= (SELECT MAX(d) FROM e) * 1.000001 + 0.000001)");
-			next unless $r;
-			my $rec = recall_of($r->[2], $r->[1]);
-			next unless defined $rec;
-			$sum += $rec; $n++;
-			$s{complete_n}++; $s{complete_ok}++ if $r->[0] == $r->[1];
-			push @failures, "complete: K=$k ANN returned $r->[0] rows, the exact scan $r->[1]" if $r->[0] != $r->[1] && @failures < 3;
-		}
-		$s{"recall$k"} = $n ? $sum / $n : undef;
+		my ($rec, $cok, $cn, $f) = recall_over($dbh, $T, $k, \@qs);
+		$s{"recall$k"} = $rec;
+		$s{complete_ok} += $cok; $s{complete_n} += $cn;
+		push @failures, @$f if @failures < 3;
 	}
 
 	# reachability: each sampled seed row must be the nearest neighbour of its own vector
@@ -240,14 +347,25 @@ sub measure_table {
 
 	# latency: ANN LIMIT 10 against the exact scan, same queries
 	my (@ann, @scan);
-	foreach (1 .. 10) {
-		my $q = "STRING_TO_VECTOR('" . random_vector_string($dim, $range) . "')";
-		my $dist = "DISTANCE(v, $q, 'EUCLIDEAN')";
+	foreach my $i (0 .. 9) {
+		my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs[$i]'), 'EUCLIDEAN')";
 		my $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T ORDER BY $dist LIMIT 10"); push @ann, 1000 * (time - $t0);
-		if ($_ <= 4) { $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T USE INDEX () ORDER BY $dist LIMIT 10"); push @scan, 1000 * (time - $t0); }
+		if ($i < 4) { $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T USE INDEX () ORDER BY $dist LIMIT 10"); push @scan, 1000 * (time - $t0); }
 	}
 	@ann = sort { $a <=> $b } @ann; @scan = sort { $a <=> $b } @scan;
 	$s{p50} = percentile(\@ann, 50); $s{p95} = percentile(\@ann, 95); $s{scan_p50} = percentile(\@scan, 50);
+
+	# rebuild delta: what a fresh index over the same rows would gain (only on the sample cadence)
+	if ($opts->{rebuild}) {
+		my $max_rows = $ENV{VECTOR_DRIFT_REBUILD_MAX_ROWS} || 6000;
+		my $r10 = measure_rebuilt($dbh, $table, \@qs, $max_rows);
+		if (defined $r10) {
+			$s{rebuilt10} = $r10; $s{delta} = rebuild_delta($r10, $s{recall10});
+			my $max_delta = defined $ENV{VECTOR_DRIFT_REBUILD_MAX_DELTA} ? $ENV{VECTOR_DRIFT_REBUILD_MAX_DELTA} : 0.15;
+			push @failures, sprintf('rebuild: a fresh index over the same rows has recall@10 %.3f, %.3f above the live index (%.3f); allowed %.2f',
+				$r10, $s{delta}, $s{recall10}, $max_delta) if defined $s{delta} && $s{delta} > $max_delta;
+		}
+	}
 
 	$s{failures} = \@failures;
 	return \%s;
@@ -265,11 +383,19 @@ sub monitor {
 	my $status = STATUS_OK;
 
 	foreach my $table (parse_table_list($ENV{VECTOR_DRIFT_TABLES})) {
-		my $s = eval { measure_table($dbh, $table, $t) };
+		$nsamples{$table}++;
+		my $every = $ENV{VECTOR_DRIFT_REBUILD_EVERY} || 0;
+		my $s = eval { measure_table($dbh, $table, $t, { rebuild => ($every && $nsamples{$table} % $every == 0) ? 1 : 0 }) };
 		next unless $s;                              # not created yet / transient error
 		if ($s->{skipped}) { say("VectorRecallDrift t=${t}s table=$table rows=$s->{rows} (too few rows to measure)"); next; }
 		$first{$table} ||= { t => $t, rows => $s->{rows}, recall10 => $s->{recall10}, p95 => $s->{p95} };
 		say(format_sample($s, $first{$table}));
+
+		# latency: only a regression that persists for several samples in a row counts
+		my $lat = latency_regression($s);
+		$lat_streak{$table} = defined $lat ? ($lat_streak{$table} || 0) + 1 : 0;
+		my $need = $ENV{VECTOR_DRIFT_LATENCY_SAMPLES} || 3;
+		push @{$s->{failures}}, "$lat; $lat_streak{$table} samples in a row" if defined $lat && $lat_streak{$table} >= $need;
 
 		my $floor = defined $ENV{VECTOR_DRIFT_RECALL_FLOOR} ? $ENV{VECTOR_DRIFT_RECALL_FLOOR} : 0.90;
 		push @{$s->{failures}}, sprintf('recall: mean recall@10 %.3f is below the floor %.2f', $s->{recall10}, $floor)

@@ -113,4 +113,84 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	ok(call('expected_fail', 'complete', 'b') && call('expected_fail', 'reach', 'a'), 'a list with spaces');
 }
 
+# --- query_mode ---------------------------------------------------------------------
+{
+	local $ENV{VECTOR_DRIFT_QUERY_MODE};
+	delete $ENV{VECTOR_DRIFT_QUERY_MODE};
+	is(call('query_mode', 'vx_stream'), 'uniform', 'uniform queries by default');
+	is(call('query_mode', 'vx_stream_cl'), 'data', 'clustered table: queries are taken from the data');
+	is(call('query_mode', 'vx_stream_dup'), 'data', 'duplicate-heavy table: queries are taken from the data');
+	$ENV{VECTOR_DRIFT_QUERY_MODE} = 'data';
+	is(call('query_mode', 'vx_stream'), 'data', 'the environment forces data mode');
+	$ENV{VECTOR_DRIFT_QUERY_MODE} = 'auto';
+	is(call('query_mode', 'vx_stream_cl'), 'data', '"auto" falls back to the table name rule');
+}
+
+# --- perturb_vector_string ------------------------------------------------------------
+{
+	is(call('perturb_vector_string', '[1,2,3]', 0), '[1.0000,2.0000,3.0000]', 'zero noise only reformats');
+	my $p = call('perturb_vector_string', '[10,-20,30.5,0]', 0.5);
+	my @c = $p =~ /(-?\d+\.\d+)/g;
+	is(scalar(@c), 4, 'dimension is kept');
+	my @orig = (10, -20, 30.5, 0);
+	my $ok = 1; $ok &&= abs($c[$_] - $orig[$_]) <= 0.5001 for 0 .. 3;
+	ok($ok, 'every component stays within the noise bound');
+	is(call('perturb_vector_string', undef, 1), undef, 'undef in, undef out');
+	is(call('perturb_vector_string', 'not a vector', 1), undef, 'garbage is rejected');
+	is(call('perturb_vector_string', '[1,x,3]', 1), undef, 'a non-numeric component is rejected');
+	like(call('perturb_vector_string', '[1e-3,2E2]', 0), qr/^\[0\.0010,200\.0000\]$/, 'exponent notation parses');
+}
+
+# --- parse_vector_key -------------------------------------------------------------------
+{
+	my $create = "CREATE TABLE `t` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `v` vector(4) NOT NULL,\n  PRIMARY KEY (`id`),\n  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)\n) ENGINE=InnoDB";
+	my ($name, $col, $clause) = call('parse_vector_key', $create);
+	is($name, 'vk', 'key name'); is($col, 'v', 'key column');
+	like($clause, qr/^VECTOR KEY `vk` \(`v`\)/i, 'clause starts with the key definition');
+	is($clause, 'VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)', 'the whole clause, with its closing parenthesis, as the server prints it');
+	unlike($clause, qr/ENGINE|,/, 'clause stops at the end of the key definition');
+	my @none = call('parse_vector_key', "CREATE TABLE t (id int, KEY k (id))");
+	is(scalar(@none), 0, 'a table without a vector key gives an empty list');
+	@none = call('parse_vector_key', undef);
+	is(scalar(@none), 0, 'undef gives an empty list');
+}
+
+# --- rebuild_delta ---------------------------------------------------------------------
+{
+	ok(abs(call('rebuild_delta', 0.95, 0.70) - 0.25) < 1e-9, 'delta is rebuilt minus live');
+	ok(call('rebuild_delta', 0.60, 0.70) < 0, 'a live index better than a rebuilt one gives a negative delta');
+	is(call('rebuild_delta', undef, 0.7), undef, 'unknown rebuilt recall');
+	is(call('rebuild_delta', 0.7, undef), undef, 'unknown live recall');
+}
+
+# --- latency_regression ----------------------------------------------------------------
+{
+	my %ok = (rows => 4000, p95 => 2.0, scan_p50 => 30.0);
+	is(call('latency_regression', \%ok), undef, 'an index faster than the scan is fine');
+	like(call('latency_regression', { %ok, p95 => 40.0 }), qr/^latency: ANN p95 40\.00 ms is above the exact scan p50 30\.00 ms/, 'slower than the scan is reported');
+	is(call('latency_regression', { %ok, p95 => 4.0, scan_p50 => 1.0 }), undef, 'below the absolute floor it is ignored');
+	is(call('latency_regression', { %ok, p95 => 40.0, rows => 500 }), undef, 'small tables are exempt');
+	is(call('latency_regression', { rows => 4000, p95 => undef, scan_p50 => 1 }), undef, 'missing measurement');
+	like(call('latency_regression', { %ok, p95 => 8.0, scan_p50 => 1.0 }, 10) // 'none', qr/^none$/, 'a custom floor applies');
+}
+
+# --- format_sample with a rebuild --------------------------------------------------------
+{
+	my %b = (t => 60, table => 'x', rows => 2000, recall10 => 0.70, recall100 => 0.8, reach_ok => 40, reach_n => 40, reach_transient => 0,
+	         complete_ok => 40, complete_n => 40, p50 => 1, p95 => 2, scan_p50 => 9, rebuilt10 => 0.95, delta => 0.25);
+	like(call('format_sample', \%b, undef), qr/ rebuilt\@10=0\.950 delta=\+0\.250/, 'rebuild fields are logged when measured');
+	delete @b{qw(rebuilt10 delta)};
+	unlike(call('format_sample', \%b, undef), qr/rebuilt/, 'and absent otherwise');
+}
+
+# --- defaults for the new data shapes ------------------------------------------------------
+{
+	local $ENV{VECTOR_DRIFT_EXPECT_FAIL};
+	delete $ENV{VECTOR_DRIFT_EXPECT_FAIL};
+	ok(call('expected_fail', 'complete', 'vx_stream_dup'), 'a short answer on the duplicate-heavy table is a known failure (PS-11780)');
+	ok(call('expected_fail', 'rebuild', 'vx_stream_cl'), 'a rebuild gap on the clustered table is known');
+	ok(!call('expected_fail', 'rebuild', 'vx_stream'), 'a rebuild gap on the uniform 4-d table is not');
+	ok(!call('expected_fail', 'latency', 'vx_stream_dup'), 'latency is never expected to fail');
+}
+
 done_testing();

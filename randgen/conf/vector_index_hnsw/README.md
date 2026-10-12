@@ -784,16 +784,18 @@ averaged away (the per-worker `mean_recall` in `VectorAnnEquivalence` is cumulat
 
 Pieces, all additive (nothing in the default mix changed):
 - `conf/vector_index_hnsw/init_stream.sql` -- standalone init (use with `--skip-gendata`): `vx_stream` (4-d, M = 16, 2000 seed rows, cap 4000),
-  `vx_stream_m4` (4-d, M = 4) and `vx_stream_hd` (128-d, M = 16, 1000 seed rows, cap 2000). Seed rows are labelled `seed` and never touched.
+  `vx_stream_m4` (4-d, M = 4), `vx_stream_hd` (128-d, M = 16, 1000 seed rows, cap 2000) and two data shapes: `vx_stream_cl` (20 tight clusters,
+  +-2 noise) and `vx_stream_dup` (only 50 distinct points, about 40 identical copies each). Seed rows are labelled `seed` and never touched.
 - `conf/vector_index_hnsw/mix_stream.yy` -- `--redefine` mix: `dml_stream_insert` (grows each table from 50% to 100%), `dml_stream_churn`
-  (deletes and updates rows labelled `s`), `ann_stream_query`. All vectors are distinct, so recall is tie-free.
+  (deletes and updates rows labelled `s`), `ann_stream_query`. Vectors are distinct (recall is tie-free) except in the `_dup` and `_cl` tables, where
+  everything is compared by DISTANCE and query vectors are taken from the stored data (a stored row plus 1% noise) instead of uniformly at random.
 - `lib/GenTest/Reporter/VectorRecallDrift.pm` -- every `VECTOR_DRIFT_INTERVAL` seconds (default 30) per table: rows, recall@10 and @100 (by
   DISTANCE, exact scan in the same statement), completeness, **reachability** (40 `seed` rows each queried at their own vector, the nearest must be
   distance 0; one retry), ANN latency p50/p95 against the exact scan, cumulative DML counts and the **turnover** `(updates + deletes) / rows`.
   Unit tests: `t/vector_reporters.t`.
 
 ```
-VECTOR_DRIFT_TABLES=vx_stream,vx_stream_hd,vx_stream_m4 VECTOR_DRIFT_INTERVAL=20 perl runall-new.pl --basedir=<build> \
+VECTOR_DRIFT_TABLES=vx_stream,vx_stream_hd,vx_stream_m4,vx_stream_cl,vx_stream_dup VECTOR_DRIFT_INTERVAL=20 perl runall-new.pl --basedir=<build> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_stream.yy --skip-gendata \
   --post-gendata-sql=conf/vector_index_hnsw/init_stream.sql --threads=4 --duration=420 \
   --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift --validators=VectorAnnEquivalence,VectorAnnErrorParity --mtr-build-thread=<free>
@@ -801,8 +803,22 @@ VECTOR_DRIFT_TABLES=vx_stream,vx_stream_hd,vx_stream_m4 VECTOR_DRIFT_INTERVAL=20
 Read the `VectorRecallDrift t=... table=... recall@10=... turnover=...x` lines as a curve: recall against turnover is the "when must I rebuild" number.
 
 What fails the run: a persistent reachability miss and a short ANN answer (`VECTOR_DRIFT_ENFORCE`, default `reach,complete`); recall is only logged
-(add `recall` to enforce it, floor `VECTOR_DRIFT_RECALL_FLOOR`, default 0.90); latency is never asserted. `VECTOR_DRIFT_EXPECT_FAIL` (default
-`reach:vx_stream_hd`) lists known failures that are logged as XFAIL and do not fail the run; set it to `none` to check a fix.
+(add `recall` to enforce it, floor `VECTOR_DRIFT_RECALL_FLOOR`, default 0.90). `VECTOR_DRIFT_EXPECT_FAIL` lists known failures that are logged as XFAIL
+and do not fail the run (default: the 128-d table's reach and rebuild gap, and the duplicate-heavy table's reach, short answers and rebuild gap, and the
+clustered table's rebuild gap); set it to `none` to check a fix.
+
+Two further checks are **off by default** and cost extra time:
+- **Rebuild delta** (`VECTOR_DRIFT_REBUILD_EVERY=N`, every Nth sample of a table, tables up to `VECTOR_DRIFT_REBUILD_MAX_ROWS`, default 6000): copies the
+  table to a private `<table>_rb<pid>`, builds a FRESH vector index over the same rows and asks the same 20 queries of both. It logs
+  `rebuilt@10=... delta=...` (rebuilt minus live); `rebuild` in `VECTOR_DRIFT_ENFORCE` fails the run when the delta exceeds `VECTOR_DRIFT_REBUILD_MAX_DELTA`
+  (default 0.15). This separates "the index is bad in absolute terms" (a hard dataset: delta 0) from "the index is worse than it needs to be" (what churn does).
+  The copy is dropped on every path. Checked live: untouched tables delta +0.000; 128-d after 2.4 turnovers +0.140; after `OPTIMIZE` +0.005.
+- **Latency** (`latency` in `VECTOR_DRIFT_ENFORCE`): the index p95 above both the exact scan's p50 and 5 ms, for `VECTOR_DRIFT_LATENCY_SAMPLES` (default 3) samples
+  in a row, on tables of at least 1000 rows. An index that is no faster than not having one is a defect; a single slow sample is just a loaded machine.
+
+**Known-failure shape: `vx_stream_dup`.** With no churn at all, K = 100 returns exactly 40 rows (one point's worth of identical copies) and a few
+never-modified rows are unreachable; a freshly built index is no better (delta <= 0). That is PS-11780's static-duplicate case (missing edges), a different
+mechanism from the churn loss (stale nodes, PS-11823), which is why the two are kept apart in the expected-failure list.
 
 **What it found (2026-10-12, release build):** on the 128-d table recall@10 falls from 0.975 to 0.53 over 7 turnovers and some never-modified
 rows become unreachable (nearest distance about 8 instead of 0); the 4-d tables stay at 1.000. A controlled single-connection experiment (128-d,
