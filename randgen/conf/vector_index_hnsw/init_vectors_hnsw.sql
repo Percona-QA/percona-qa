@@ -926,4 +926,18 @@ CREATE TABLE test.vx_scale_probe (
 );
 CALL test.seed_vector_table('vx_scale_probe', 80, 384);
 
+-- Family 13: vx_hd -- a 128-dimensional table (1500 rows, uniform in [-1,1]) for the high-dimension recall
+-- oracle.  HNSW is trivially accurate on the 4-d tables used everywhere else, so recall and the ef_search
+-- trade-off only become visible here (measured on 3000 rows: recall@10 about 0.85 at the default ef_search,
+-- 0.998 at ef_search=200).  Only ever touched by dml_hd_dml and ann_hd_recall_oracle; never rebuilt (a
+-- 128-d rebuild is slow on a debug build).
+DROP TABLE IF EXISTS test.vx_hd;
+CREATE TABLE test.vx_hd (
+    id     BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    label  VARCHAR(32),
+    v      VECTOR(128) NOT NULL,
+    VECTOR KEY vk (v) TYPE hnsw (M = 16)
+);
+CALL test.seed_vector_table('vx_hd', 1500, 128);
+
 DROP PROCEDURE test.seed_vector_table;
