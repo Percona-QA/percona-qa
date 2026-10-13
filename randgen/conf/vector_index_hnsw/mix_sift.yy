@@ -1,0 +1,64 @@
+# Data model: SIFT-128 (real image descriptors, 128-d, integer 0..180).  Use with --redefine on top of vector_index_hnsw.yy.
+#
+#   PYTHONPATH=/home/saikumar/WORKDIR/rqg_pylibs python3 conf/vector_index_hnsw/build_vector_pools.py     # once
+#   VECTOR_DRIFT_TABLES=vx_sift VECTOR_DRIFT_QUERY_MODE=data VECTOR_DRIFT_RANGE=180 VECTOR_DRIFT_INTERVAL=30 \
+#   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
+#     --redefine=conf/vector_index_hnsw/mix_sift.yy --skip-gendata --post-gendata-sql=/home/saikumar/WORKDIR/rqg_data/init_sift.sql \
+#     --threads=3 --duration=1800 --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift \
+#     --validators=CheckFieldValue,VectorAnnEquivalence,VectorAnnErrorParity --mtr-build-thread=<free>
+#
+# Why a real-data model: the grammar's own generators are iid random, small-integer anchors, clusters and duplicates.
+# Real descriptors have the natural clusters and near-neighbour structure of real data, and a baseline with no known
+# failure: every row must be reachable and recall is about 1.0 on a fresh load (measured 2026-10-12, 78 loads of SIFT,
+# digits and MiniLM slices: 0 lost rows).  Anything that fails on this model is a finding, not noise.
+#
+# Pools are read from $VECTOR_POOL_DIR (default /home/saikumar/WORKDIR/rqg_data/pools) once per worker process.
+#   sift128_rand.vec     6000 distinct SIFT train vectors, shuffled; the first 2000 are the seed rows in init_sift.sql
+#   sift128_queries.vec  500 SIFT test queries (real queries, same distribution)
+# vx_sift: 128-d, M = 16, 2000 seed rows (label 'seed', never touched), cap 4000.  Inserts and updates take a pool
+# vector only if no row already holds it (vector equality), so the table stays free of duplicates (PS-11780's
+# mechanism) and the oracles stay tie-free.  That guard scans the table, which takes shared locks at REPEATABLE READ
+# and deadlocks the workers (measured: the guarded UPDATE changed 0 rows in 5000 tries), so those two statements run at
+# READ COMMITTED and put the level back.  Also: '#' starts a comment even inside a Perl block, so no '$#array'.  NB: the grammar parser splits on '|' even inside Perl blocks, so the
+# blocks below avoid '||' and '|='.
+query:
+	dml_sift_insert | dml_sift_insert | dml_sift_insert | dml_sift_insert |
+	dml_sift_churn | dml_sift_churn | dml_sift_churn |
+	ann_sift_query | ann_sift_query | ann_sift_query | ann_sift_query |
+	ann_sift_filtered |
+	ann_sift_completeness_check ;
+
+_vec_sift:
+	{ unless (defined $sift_pool) { my $d = defined $ENV{VECTOR_POOL_DIR} ? $ENV{VECTOR_POOL_DIR} : '/home/saikumar/WORKDIR/rqg_data/pools'; open(my $h, '<', "$d/sift128_rand.vec") or die "pool: $!"; my @l = <$h>; close($h); chomp(@l); $sift_pool = \@l; } "'" . $sift_pool->[int(rand(scalar(@$sift_pool)))] . "'" } ;
+
+_vec_sift_q:
+	{ unless (defined $sift_qpool) { my $d = defined $ENV{VECTOR_POOL_DIR} ? $ENV{VECTOR_POOL_DIR} : '/home/saikumar/WORKDIR/rqg_data/pools'; open(my $h, '<', "$d/sift128_queries.vec") or die "pool: $!"; my @l = <$h>; close($h); chomp(@l); $sift_qpool = \@l; } "'" . $sift_qpool->[int(rand(scalar(@$sift_qpool)))] . "'" } ;
+
+_sift_limit:
+	1 | 10 | 10 | 100 ;
+
+dml_sift_insert:
+	SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED ; SET @sv = _vec_sift ; INSERT INTO vx_sift (label, v) SELECT 's', STRING_TO_VECTOR(@sv) FROM DUAL WHERE NOT EXISTS ( SELECT 1 FROM vx_sift WHERE v = STRING_TO_VECTOR(@sv) ) AND ( SELECT COUNT(*) FROM ( SELECT id FROM vx_sift LIMIT 4000 ) c ) < 4000 ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ;
+
+dml_sift_churn:
+	DELETE FROM vx_sift WHERE label = 's' AND id = ( SELECT id FROM ( SELECT id FROM vx_sift WHERE label = 's' ORDER BY RAND() LIMIT 1 ) t ) |
+	SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED ; SET @sv = _vec_sift ; UPDATE vx_sift SET v = STRING_TO_VECTOR(@sv) WHERE label = 's' AND id = ( SELECT id FROM ( SELECT id FROM vx_sift WHERE label = 's' ORDER BY RAND() LIMIT 1 ) t ) AND NOT EXISTS ( SELECT 1 FROM ( SELECT id FROM vx_sift WHERE v = STRING_TO_VECTOR(@sv) ) d ) ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ;
+
+ann_sift_query:
+	SELECT id FROM vx_sift ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_sift_q), 'EUCLIDEAN') LIMIT _sift_limit ;
+
+ann_sift_filtered:
+	SELECT id FROM vx_sift WHERE label = 's' ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_sift_q), 'EUCLIDEAN') LIMIT 10 |
+	SELECT id FROM vx_sift WHERE id % 7 = 0 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_sift_q), 'EUCLIDEAN') LIMIT 10 ;
+
+# Private table, real data.  A random contiguous slice of the pool (1500 / 2000 / 3000 distinct SIFT vectors) is loaded in a
+# random order (file, reversed or shuffled) with M default, 8 or 16, then:
+#   1. COMPLETENESS: a full index scan (FORCE INDEX, LIMIT above the row count, ef_search 100000) returns every row.  The
+#      PS-11828 check, which recall-based oracles cannot see (4 of 1500 rows is 0.27%).  Hard assertion.
+#   2. RECALL: four real SIFT test queries, tie-proof (index answer within the exact 10th distance), at least 7 of 10 each.
+#      Measured 0.99-1.0 mean on such slices; a query under 7/10 would be an anomaly.  Hard assertion.
+# The load is 5-30 INSERT statements; a few seconds on a release build, much slower on a debug build.  Throttled to one run per
+# worker process every $VECTOR_POOL_CHECK_EVERY seconds (default 60; the other calls return SELECT 1), because otherwise it takes
+# nearly all the thread time and starves the churn (measured: 0.4x turnover in 15 minutes instead of several).
+ann_sift_completeness_check:
+	{ unless (defined $sift_pool) { my $d = defined $ENV{VECTOR_POOL_DIR} ? $ENV{VECTOR_POOL_DIR} : '/home/saikumar/WORKDIR/rqg_data/pools'; open(my $h, '<', "$d/sift128_rand.vec") or die "pool: $!"; my @l = <$h>; close($h); chomp(@l); $sift_pool = \@l; } unless (defined $sift_qpool) { my $d = defined $ENV{VECTOR_POOL_DIR} ? $ENV{VECTOR_POOL_DIR} : '/home/saikumar/WORKDIR/rqg_data/pools'; open(my $h, '<', "$d/sift128_queries.vec") or die "pool: $!"; my @l = <$h>; close($h); chomp(@l); $sift_qpool = \@l; } my $every = defined $ENV{VECTOR_POOL_CHECK_EVERY} ? $ENV{VECTOR_POOL_CHECK_EVERY} : 60; if (defined $sift_cc_last and time() - $sift_cc_last < $every) { return "SELECT 1"; } $sift_cc_last = time(); my $t = "vxs_" . abs($$); my $n = (1500, 2000, 3000)[int(rand(3))]; my $start = int(rand(scalar(@$sift_pool) - $n)); my @rows = @{$sift_pool}[$start .. $start + $n - 1]; my $o = int(rand(3)); if ($o == 1) { @rows = reverse(@rows); } elsif ($o == 2) { for (my $i = scalar(@rows) - 1; $i > 0; $i--) { my $j = int(rand($i + 1)); @rows[$i, $j] = @rows[$j, $i]; } } my $m = ('', '(M = 8)', '(M = 16)')[int(rand(3))]; my $zero = "STRING_TO_VECTOR('[" . join(',', (0) x 128) . "]')"; my $sql = "SET SESSION innodb_hnsw_ef_search = DEFAULT ; DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(128) NOT NULL, VECTOR KEY vk (v) TYPE hnsw $m ) ; "; for (my $i = 0; $i < $n; $i += 100) { my $e = $i + 99; $e = $n - 1 if $e > $n - 1; $sql .= "INSERT INTO $t VALUES " . join(', ', map { "(" . ($_ + 1) . ", STRING_TO_VECTOR('" . $rows[$_] . "'))" } ($i .. $e)) . " ; "; } $sql .= "SET SESSION innodb_hnsw_ef_search = 100000 ; SELECT ( SELECT COUNT(*) FROM $t ) - COUNT(*) AS rows_unreachable FROM ( SELECT id FROM $t FORCE INDEX (vk) ORDER BY DISTANCE(v, $zero, 'EUCLIDEAN') LIMIT 100000 ) x /* Validate 1 = 0 for row 1 */ ; SET SESSION innodb_hnsw_ef_search = DEFAULT ; "; foreach my $k (1 .. 4) { my $q = "STRING_TO_VECTOR('" . $sift_qpool->[int(rand(scalar(@$sift_qpool)))] . "')"; my $dist = "DISTANCE(v, $q, 'EUCLIDEAN')"; $sql .= "WITH e AS ( SELECT $dist AS d FROM $t USE INDEX () ORDER BY $dist LIMIT 10 ), a AS ( SELECT $dist AS d FROM $t ORDER BY $dist LIMIT 10 ) SELECT COUNT(*) AS recall10 FROM a WHERE d <= ( SELECT MAX(d) FROM e ) * 1.000001 + 0.000001 /* Validate 1 >= 7 for row 1 */ ; "; } $sql .= "DROP TABLE $t"; $sql } ;
