@@ -2203,12 +2203,15 @@ dml_vector_val_real_null_check:
 # bytes. Querying DISTANCE() against that corrupted row, with it as
 # EITHER argument position (both confirmed live, both raise the same
 # ER_TO_VECTOR_CONVERSION), reaches both branches directly -- no new
-# fault injection needed. Own throwaway table; deliberately triggers the
+# fault injection needed. NOTE the table name: the CrashRecovery reporter greps the dumped result of CHECK TABLE etc. for
+# error'|corrupt|repaired|invalid|crashed, so a table NAME containing one of those words fails the whole recovery check
+# (STATUS_DATABASE_CORRUPTION) even though CHECK TABLE says OK -- it was called val_real_corrupt_probe until 2026-10-13.
+# Own throwaway table; deliberately triggers the
 # same known corruption this session already reported as a bug, reusing
 # it here purely as a coverage vehicle. One physical line each -- see
 # the note on dml_txn_commit_small.
 dml_vector_val_real_corrupt_check:
-	DROP TABLE IF EXISTS val_real_corrupt_probe ; CREATE TABLE val_real_corrupt_probe ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL ) ; INSERT INTO val_real_corrupt_probe VALUES ( 1, STRING_TO_VECTOR('[1,2,3,4]') ) ; INSERT IGNORE INTO val_real_corrupt_probe VALUES ( 2, STRING_TO_VECTOR('[1,2,3,4,5]') ) ; SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'euclidean') FROM val_real_corrupt_probe WHERE id = 2 ; SELECT DISTANCE(STRING_TO_VECTOR('[1,2,3,4]'), v, 'euclidean') FROM val_real_corrupt_probe WHERE id = 2 ;
+	DROP TABLE IF EXISTS val_real_badbytes_probe ; CREATE TABLE val_real_badbytes_probe ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL ) ; INSERT INTO val_real_badbytes_probe VALUES ( 1, STRING_TO_VECTOR('[1,2,3,4]') ) ; INSERT IGNORE INTO val_real_badbytes_probe VALUES ( 2, STRING_TO_VECTOR('[1,2,3,4,5]') ) ; SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'euclidean') FROM val_real_badbytes_probe WHERE id = 2 ; SELECT DISTANCE(STRING_TO_VECTOR('[1,2,3,4]'), v, 'euclidean') FROM val_real_badbytes_probe WHERE id = 2 ;
 
 # ---------------------------------------------------------------------------
 # Coverage rules added 2026-09-24 following a "restricted context" and

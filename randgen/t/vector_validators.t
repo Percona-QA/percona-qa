@@ -275,4 +275,21 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows(undef), undef, 'undef input is safe');
 }
 
+# --- VectorAnnExplain::small_table_skip ----------------------------------------------------------------
+{
+	use GenTest::Validator::VectorAnnExplain;
+	my $skip = \&GenTest::Validator::VectorAnnExplain::small_table_skip;
+	my $scan1 = "-> Limit: 5 row(s)  (cost=0.35 rows=1)\n    -> Sort: distance(v)  (cost=0.35 rows=1)\n        -> Table scan on vidx_scale  (cost=0.35 rows=1)";
+	my $scan800 = "-> Limit: 10 row(s)  (cost=80 rows=10)\n    -> Sort: d  (cost=80 rows=800)\n        -> Table scan on vx_cos  (cost=80 rows=800)";
+	is($skip->($scan1, "SELECT id FROM t ORDER BY DISTANCE(v, x) LIMIT 5"), 1, 'table scan estimated at 1 row, LIMIT 5: skip');
+	is($skip->($scan800, "SELECT id FROM t ORDER BY DISTANCE(v, x) LIMIT 10"), 0, 'table scan estimated at 800 rows, LIMIT 10: still asserted');
+	is($skip->("-> Table scan on t  (cost=1 rows=10)", "SELECT 1 LIMIT 10"), 1, 'estimate equal to the LIMIT: skip (heuristic is strictly less than)');
+	is($skip->("-> Table scan on t  (cost=1 rows=10)", "SELECT 1 LIMIT 5, 5"), 1, 'LIMIT offset,count: needs offset + count rows');
+	is($skip->("-> Table scan on t  (cost=1 rows=10)", "SELECT 1 LIMIT 5 OFFSET 5"), 1, 'LIMIT count OFFSET n');
+	is($skip->("-> Table scan on t  (cost=1 rows=11)", "SELECT 1 LIMIT 5 OFFSET 5"), 0, 'one row above offset + count: asserted');
+	is($skip->("-> Vector index search on t using vk  (cost=1 rows=3)", "SELECT 1 LIMIT 5"), 0, 'a plan without a table scan is never skipped');
+	is($skip->(undef, "SELECT 1 LIMIT 5"), 0, 'no EXPLAIN text: not skipped');
+	is($skip->($scan1, "SELECT id FROM t"), 0, 'no LIMIT: not skipped');
+}
+
 done_testing();

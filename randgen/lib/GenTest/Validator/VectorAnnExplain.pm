@@ -63,6 +63,22 @@ use GenTest::Validator;
 use GenTest::VectorQuery;
 
 my $index_used_text = 'Vector index search';
+my $skipped = 0;
+
+# The optimizer only chooses the vector index when its row estimate for the table exceeds the LIMIT (select_limit < table_records),
+# and for a table that was just created, truncated or is tiny that estimate is volatile (rows=1 right after a TRUNCATE).  A plain table
+# scan whose estimated row count is not above the LIMIT(+OFFSET) is therefore a legitimate plan, not a missed index: the
+# /* ExpectVectorAnn */ assertion says nothing there.  Returns 1 to skip, 0 to assert.  (Same rule as VectorHintHonoured's
+# skip_estimated_rows_le_limit; found 2026-10-13 when this validator was first run on the default mix: vidx_scale, rows=1, LIMIT 5.)
+sub small_table_skip {
+	my ($explain_text, $query) = @_;
+	return 0 unless defined $explain_text && defined $query;
+	return 0 unless $explain_text =~ m{Table scan on [^\n]*?\(cost=[^ )]+ rows=(\d+)\)};
+	my $rows = $1;
+	return 0 unless $query =~ m{\bLIMIT\s+(?:(\d+)\s*,\s*)?(\d+)(?:\s+OFFSET\s+(\d+))?}io;
+	my $need = $2 + (defined $1 ? $1 : (defined $3 ? $3 : 0));
+	return $rows <= $need ? 1 : 0;
+}
 
 sub validate {
 	my ($validator, $executors, $results) = @_;
@@ -85,6 +101,12 @@ sub validate {
 	my $explain_text = join("\n", map { join(' ', map { $_ // '' } @$_) } @$explain_rows);
 
 	my $used = ($explain_text =~ m{\Q$index_used_text\E}sio) ? 1 : 0;
+
+	if ($expect_used && !$used && small_table_skip($explain_text, $query)) {
+		$skipped++;
+		say("VectorAnnExplain: skipped $skipped ExpectVectorAnn check(s): the table scan's row estimate is not above the LIMIT") if $skipped == 1 || $skipped % 500 == 0;
+		return STATUS_OK;
+	}
 
 	if (defined $known_bug) {
 		my $ok = GenTest::VectorQuery::known_bug_outcome($known_bug, $used == $expect_used,
