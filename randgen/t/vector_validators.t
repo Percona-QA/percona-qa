@@ -23,6 +23,7 @@ use Test::More;
 use GenTest::VectorQuery;
 use GenTest::Validator::VectorHintHonoured;
 use GenTest::Validator::VectorAnnEquivalence;
+use GenTest::Validator::VectorIndexParams;
 
 my $V = "ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 3";
 sub hq { "SELECT id, label FROM vidx_small @_ $V" }
@@ -290,6 +291,41 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is($skip->("-> Vector index search on t using vk  (cost=1 rows=3)", "SELECT 1 LIMIT 5"), 0, 'a plan without a table scan is never skipped');
 	is($skip->(undef, "SELECT 1 LIMIT 5"), 0, 'no EXPLAIN text: not skipped');
 	is($skip->($scan1, "SELECT id FROM t"), 0, 'no LIMIT: not skipped');
+}
+
+
+# --- VectorIndexParams (PS-11612): the parameters shown for the vector key ---------------------------------------------------
+{
+	my $pe = \&GenTest::Validator::VectorIndexParams::parse_expectation;
+	my $pd = \&GenTest::Validator::VectorIndexParams::parse_definition;
+	my $cp = \&GenTest::Validator::VectorIndexParams::compare_params;
+	sub show_create { my ($opts) = @_; return "CREATE TABLE `t1` (\n  `id` bigint unsigned NOT NULL,\n  `v` vector(4) NOT NULL,\n  PRIMARY KEY (`id`),\n"
+		. "  VECTOR KEY `vk` (`v`) USING `hnsw`" . (defined $opts ? " ($opts)" : "") . "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci" }
+
+	is($pe->("SHOW CREATE TABLE t1"), undef, 'no marker: not handled');
+	is_deeply($pe->("SHOW CREATE TABLE t1 /* ExpectVectorParams M=25 ef_construction=200 metric=euclidean */"),
+		{ m => 25, ef_construction => 200, metric => 'euclidean' }, 'marker parsed, keys lower-cased');
+	is_deeply($pe->("SHOW CREATE TABLE t1 /*ExpectVectorParams  M=8   Metric=COSINE */ /* KnownBug=PS-1 */"),
+		{ m => 8, metric => 'cosine' }, 'extra spaces, case, a second marker beside it');
+
+	my $full = $pd->(show_create('`M`=25, `ef_construction`=200, `metric`=`euclidean`'));
+	is_deeply($full, { m => 25, ef_construction => 200, metric => 'euclidean' }, 'the format the fixed server prints');
+	is_deeply($pd->(show_create(undef)), {}, 'an index with no list (pre-PS-11612, created without options) gives an empty set');
+	is_deeply($pd->(show_create('`M`=8')), { m => 8 }, 'pre-PS-11612 index created with M only');
+	is($pd->("CREATE TABLE `t1` (`id` int) ENGINE=InnoDB"), undef, 'no vector key');
+	is_deeply($pd->("CREATE TABLE `t` (`v` vector(4), KEY `k` (`v`), VECTOR KEY `vk2` (`v`) USING `hnsw` (`metric`=`cosine`, `M`=4, `ef_construction`=64))"),
+		{ metric => 'cosine', m => 4, ef_construction => 64 }, 'order does not matter, other keys ignored');
+
+	my $want = { m => 25, ef_construction => 200, metric => 'euclidean' };
+	is_deeply([$cp->($want, $full)], [], 'full match');
+	is_deeply([$cp->($want, $pd->(show_create(undef)))],
+		['ef_construction is not shown (expected ef_construction=200)', 'm is not shown (expected m=25)', 'metric is not shown (expected metric=euclidean)'],
+		'pre-fix index with no list: every parameter missing');
+	is_deeply([$cp->($want, $pd->(show_create('`M`=25')))], ['ef_construction is not shown (expected ef_construction=200)', 'metric is not shown (expected metric=euclidean)'],
+		'only the typed option shown (the PS-11612 symptom)');
+	is_deeply([$cp->($want, $pd->(show_create('`M`=16, `ef_construction`=200, `metric`=`euclidean`')))], ['m=16 (expected 25)'], 'wrong value');
+	is_deeply([$cp->({ m => 8 }, $pd->(show_create('`M`=8, `ef_construction`=200')))], ['unexpected parameter ef_construction=200'],
+		'a stored parameter the expectation does not list is a mismatch');
 }
 
 done_testing();

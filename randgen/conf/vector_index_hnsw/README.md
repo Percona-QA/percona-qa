@@ -883,6 +883,47 @@ Traps found while building it (all cost a false failure or a wrong design once):
 Checked live on a release build (2026-10-13, about 6 minutes): 10,404 refusals (error 7043) raised, 23,876 cosine ANN queries with 44,174 `EXPLAIN` plan
 checks and 0 failures, plus the private-table oracles.
 
+## Index parameters (PS-11612): `mix_params.yy` + `init_params.sql` + the `VectorIndexParams` validator
+
+PS-11612 makes `CREATE` resolve every HNSW parameter (`M`, `ef_construction`, `metric`) once and store the full set in the data dictionary, defaults included. Before it, an
+index created with no option list (or only some options) stored nothing for the rest, so every table open filled them in from the compiled-in defaults, and a later release that
+changed a default would silently reopen existing indexes with a different `M` or metric. Nothing in the kit could see this: the only non-debug view of what the DD holds is the
+text of `SHOW CREATE TABLE`, and `CheckFieldValue` compares numbers. So there is a validator for it. Standalone, like the cosine, stream and SIFT models:
+
+```
+perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_params.yy \
+  --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_params.sql --threads=3 --duration=1200 \
+  --reporter=Backtrace,ErrorLog,QueryTimeout --validators=CheckFieldValue,VectorIndexParams,VectorAnnEquivalence,VectorAnnErrorParity \
+  --mtr-build-thread=<free>
+```
+**`VectorIndexParams` is required**: it enforces `SHOW CREATE TABLE t /* ExpectVectorParams M=25 ef_construction=200 metric=euclidean */`. The parameters printed for the table's
+VECTOR KEY must be EXACTLY the listed set. Exact on purpose: a parameter that is shown but not expected means the grammar is stale, and one that is missing is the PS-11612 bug itself.
+`/* KnownBug=<id> */` works as in the other vector validators.
+
+**Persistence across a restart needs two phases** (a grammar cannot restart the server): run the command above, stop the server (or `kill -9` the `mysqld` of your own run), then run it
+again on the same `--vardir` with `--start-dirty` (that skips gendata and the init file). `params_keep_check` then asserts the stored set of `vx_par_keep` on the restarted server. The same
+two-phase pattern is the only way RQG reaches bugs that need a restart before the statement, such as PS-11673 (cross-schema `RENAME` after a restart).
+
+| Rule | Asserts |
+|---|---|
+| `params_create_check` | a fresh table with a random valid option set (any subset, any order, odd spellings `m = 006`, `ef_construction = 0064`, `metric = COSINE`, boundaries M 2/200 and ef_construction 1/4096) shows the resolved set; for a sane graph (M >= 8, ef_construction >= 32) a 30-row ANN finds row 7 |
+| `params_bounds_refused` | M outside 2..200, ef_construction outside 1..4096 or not a number, `ef_runtime`, an unknown or unsupported metric: refused, and no table appears |
+| `params_alter_check` | `ALTER ... ADD VECTOR KEY`, `CREATE VECTOR INDEX`, INPLACE replace (resolved from the NEW statement alone, not inherited from the old key), OPTIMIZE / `ENGINE=InnoDB, ALGORITHM=COPY` / `ADD COLUMN` INPLACE / `FORCE`, `RENAME`, `CREATE TABLE ... LIKE` |
+| `params_prepared` | a prepared `CREATE TABLE` executed twice shows the same resolved set both times (the parsed key is shared between executions) |
+| `params_keep_check`, `_rebuild`, `_dml`, `_ann` | `vx_par_keep` (init file) holds the NON-default set `M=8 ef_construction=48 metric=cosine`, so a fallback to a default is visible; it is checked again and again under DML, ANN, OPTIMIZE and rebuilding ALTER, and across a restart |
+
+Left out on purpose: `(M = 8, M = 16)` is accepted and the last one wins (PS-11588, still open); the rule would only report a known bug.
+
+Traps found while building it:
+- **A rule name inside a Perl string is not expanded.** The first version wrote `INSERT INTO $t _par_rows` inside a block and the literal text reached the server. The shared row SQL is now a variable (`$par_rows`, set once in `par_init`); the `$par_gen` option generator is shared the same way (globals persist across blocks in a worker process).
+- **Do not run the ANN check on a degenerate graph.** M = 2 or ef_construction = 1 over 30 rows can legitimately leave a row unreachable (PS-11780 / PS-11828 class), which is not what this family tests; those draws check the row count instead.
+- **The error log is full of expected failures** (`Illegal index construction parameter value: ...`): the refusals. A run with 10,000 of them is normal.
+
+Checked live (2026-10-13, vector-mvp 5c30ac32877): debug and release, 7 minutes per phase with a restart between them (clean on debug, `kill -9` on release), 0 validator complaints in both
+phases; one traced 60-second pass ran 13,535 parameter checks (3,504 of them on `vx_par_keep` after the restarts), 2,781 ANN self-matches, about 700 of each ALTER variant, 2,340 prepared executions and 2,247 refusals, all clean.
+Positive control: a copy of the grammar with a wrong expectation (`M=9` for the `M=8` table) is caught at once (`m=8 (expected 9)`, exit status 110). The unit tests (`t/vector_validators.t`) pin the pre-PS-11612 shapes
+(an index shown with no list, or with only the `M` the user typed), so the validator is known to fail on the old behaviour without needing an old server.
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
