@@ -43,7 +43,13 @@
 # and prints one line per table, with the change against the first sample, e.g.
 #   VectorRecallDrift t=120s table=vx_stream rows=2600 recall@10=1.000 ...
 #
-# What fails the run (STATUS_ENVIRONMENT_FAILURE):
+# What fails the run (STATUS_ENVIRONMENT_FAILURE, decided at the END of the run):
+# monitor() never returns a failure status itself, because RQG ends the periodic reporting process for good when a
+# periodic reporter returns one above STATUS_CRITICAL_FAILURE (GenTest.pm), which stopped the time series at the first
+# failure (SIFT run 3 and MiniLM run 2, 2026-10-12: no sample after t=319 s / t=223 s, just when the decay got
+# interesting).  Instead every failure and expected failure is appended to <vardir>/vector_recall_drift.state and
+# report() (this reporter is also REPORTER_TYPE_ALWAYS) reads it at the end, prints the tallies and returns the status.
+# VECTOR_DRIFT_FAIL_FAST=1 restores the old behaviour (fail, and stop sampling, at the first unexpected failure).
 #   reach     a persistent miss               VECTOR_DRIFT_ENFORCE (default
 #   complete  a short ANN answer              "reach,complete"; add "recall" or
 #   recall    mean recall@10 below a floor    set VECTOR_DRIFT_ENFORCE="" to only
@@ -86,6 +92,7 @@ my %first;          # table => { t, rows, recall10, p95 }
 my %xfail;          # "kind:table" => number of expected failures seen
 my %nsamples;       # table => samples taken so far (drives the rebuild cadence)
 my %lat_streak;     # table => consecutive samples with a latency regression
+my $state_started;  # the state file has been reset by this process
 my $started = 0;
 my $last_sample = 0;
 
@@ -374,6 +381,7 @@ sub measure_table {
 sub monitor {
 	my $reporter = shift;
 	$started ||= time;
+	if (!$state_started) { $state_started = 1; unlink state_file($reporter); }   # a reused vardir must not leak the last run's verdict
 	my $interval = $ENV{VECTOR_DRIFT_INTERVAL} || 30;
 	return STATUS_OK if $last_sample && time - $last_sample < $interval;
 	$last_sample = time;
@@ -406,10 +414,12 @@ sub monitor {
 			if (expected_fail($kind, $table)) {
 				$xfail{"$kind:$table"}++;
 				say("VectorRecallDrift: XFAIL (expected, count $xfail{\"$kind:$table\"}) table=$table t=${t}s rows=$s->{rows} -- $f");
+				record_state($reporter, state_line('XFAIL', $t, $kind, $table, $f));
 				next;
 			}
 			say("VectorRecallDrift: FAIL table=$table t=${t}s rows=$s->{rows} -- $f");
-			$status = STATUS_ENVIRONMENT_FAILURE;
+			record_state($reporter, state_line('FAIL', $t, $kind, $table, $f));
+			$status = STATUS_ENVIRONMENT_FAILURE if $ENV{VECTOR_DRIFT_FAIL_FAST};
 		}
 		say("VectorRecallDrift: note table=$table t=${t}s LOW recall@10 " . sprintf('%.3f', $s->{recall10}) . " (logged, not enforced)")
 			if defined $s->{recall10} && $s->{recall10} < 0.90 && !enforced('recall');
@@ -418,8 +428,62 @@ sub monitor {
 	return $status;
 }
 
+# --- failure state shared between the periodic process and the end-of-run report() -------------------------------
+# One line per event:  <FAIL|XFAIL> <t seconds> <kind> <table> <message>
+sub state_line {
+	my ($tag, $t, $kind, $table, $msg) = @_;
+	$msg = '' unless defined $msg;
+	$msg =~ s/[\r\n]+/ /g;
+	return join(' ', $tag, $t, $kind, $table, $msg);
+}
+
+# Lines of the state file -> (number of unexpected failures, { "kind:table" => expected count }, first unexpected line or undef,
+# { "kind:table" => unexpected count }).
+sub summarize_state {
+	my @lines = @_;
+	my ($fails, %x, %f, $first) = (0);
+	foreach my $l (@lines) {
+		chomp $l;
+		next unless $l =~ /^(FAIL|XFAIL) (\d+) (\w+) (\S+)/;
+		my ($tag, $t, $kind, $table) = ($1, $2, $3, $4);
+		if ($tag eq 'FAIL') { $fails++; $f{"$kind:$table"}++; $first = $l unless defined $first; }
+		else { $x{"$kind:$table"}++; }
+	}
+	return ($fails, \%x, $first, \%f);
+}
+
+sub state_file {
+	my $reporter = shift;
+	my $dir = eval { $reporter->properties->servers->[0]->vardir() };
+	$dir = $ENV{TMPDIR} || '/tmp' unless defined $dir && -d $dir;
+	return "$dir/vector_recall_drift.state";
+}
+
+sub record_state {
+	my ($reporter, $line) = @_;
+	if (open(my $h, '>>', state_file($reporter))) { print $h "$line\n"; close($h); }
+}
+
+sub report {
+	my $reporter = shift;
+	my $f = state_file($reporter);
+	return STATUS_OK unless -e $f && open(my $h, '<', $f);
+	my @lines = <$h>;
+	close($h);
+	my ($fails, $x, $first, $byk) = summarize_state(@lines);
+	if (%$x) {
+		say('VectorRecallDrift: expected failures (XFAIL) over the run: ' . join(', ', map { "$_ x$x->{$_}" } sort keys %$x));
+	}
+	if ($fails) {
+		say("VectorRecallDrift: $fails unexpected failure(s) over the run (" . join(', ', map { "$_ x$byk->{$_}" } sort keys %$byk) . "); first: $first");
+		return STATUS_ENVIRONMENT_FAILURE;
+	}
+	say('VectorRecallDrift: no unexpected failures over the run');
+	return STATUS_OK;
+}
+
 sub type {
-	return REPORTER_TYPE_PERIODIC;
+	return REPORTER_TYPE_PERIODIC | REPORTER_TYPE_ALWAYS;
 }
 
 1;

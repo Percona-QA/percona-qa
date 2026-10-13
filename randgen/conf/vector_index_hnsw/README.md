@@ -807,6 +807,13 @@ What fails the run: a persistent reachability miss and a short ANN answer (`VECT
 and do not fail the run (default: the 128-d table's reach and rebuild gap, and the duplicate-heavy table's reach, short answers and rebuild gap, and the
 clustered table's rebuild gap); set it to `none` to check a fix.
 
+**When the verdict is delivered.** The reporter never returns a failure status while the run is going: RQG stops the periodic reporting
+process for good when a periodic reporter returns one above `STATUS_CRITICAL_FAILURE`, which used to end the time series at the first failure
+(SIFT and MiniLM soak runs, 2026-10-12: no sample after the first `reach` failure, just as recall started to decay). Every failure and expected
+failure is appended to `<vardir>/vector_recall_drift.state`; at the end of the run `report()` prints the tallies (`expected failures (XFAIL) over
+the run: ...`, `N unexpected failure(s) over the run (...)`) and returns `STATUS_ENVIRONMENT_FAILURE` if there was an unexpected one.
+`VECTOR_DRIFT_FAIL_FAST=1` restores the old stop-at-first-failure behaviour.
+
 Two further checks are **off by default** and cost extra time:
 - **Rebuild delta** (`VECTOR_DRIFT_REBUILD_EVERY=N`, every Nth sample of a table, tables up to `VECTOR_DRIFT_REBUILD_MAX_ROWS`, default 6000): copies the
   table to a private `<table>_rb<pid>`, builds a FRESH vector index over the same rows and asks the same 20 queries of both. It logs

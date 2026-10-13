@@ -193,4 +193,34 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	ok(!call('expected_fail', 'latency', 'vx_stream_dup'), 'latency is never expected to fail');
 }
 
+# --- state_line / summarize_state (the end-of-run verdict) --------------------------------------------------------
+{
+	is(call('state_line', 'FAIL', 213, 'reach', 'vx_sift', "1 of 40\nseed rows missed"), 'FAIL 213 reach vx_sift 1 of 40 seed rows missed',
+	   'one line per event, newlines flattened');
+	my @lines = (
+		call('state_line', 'XFAIL', 20, 'complete', 'vx_stream_dup', 'short answer'),
+		call('state_line', 'XFAIL', 40, 'complete', 'vx_stream_dup', 'short answer'),
+		call('state_line', 'FAIL', 213, 'reach', 'vx_sift', 'first miss'),
+		call('state_line', 'FAIL', 233, 'reach', 'vx_sift', 'second miss'),
+		call('state_line', 'FAIL', 250, 'rebuild', 'vx_sift', 'delta 0.2'),
+		"garbage line\n",
+	);
+	my ($fails, $x, $first, $byk) = call('summarize_state', map { "$_\n" } @lines[0 .. 4], $lines[5]);
+	is($fails, 3, 'unexpected failures are counted');
+	is_deeply($x, { 'complete:vx_stream_dup' => 2 }, 'expected failures are tallied by kind:table');
+	is($first, 'FAIL 213 reach vx_sift first miss', 'the first unexpected failure is kept');
+	is_deeply($byk, { 'reach:vx_sift' => 2, 'rebuild:vx_sift' => 1 }, 'unexpected failures are tallied by kind:table');
+	my ($f0, $x0, $first0) = call('summarize_state');
+	is($f0, 0, 'an empty state file means no failures'); is_deeply($x0, {}, 'and no expected ones'); is($first0, undef, 'and no first failure');
+	my ($f1) = call('summarize_state', call('state_line', 'XFAIL', 5, 'reach', 'vx_stream_hd', 'x'));
+	is($f1, 0, 'expected failures alone do not fail the run');
+}
+
+# --- reporter type: the end-of-run report() must be called -------------------------------------------------------------
+{
+	use GenTest::Reporter;
+	ok(call('type') & REPORTER_TYPE_PERIODIC, 'still a periodic reporter');
+	ok(call('type') & REPORTER_TYPE_ALWAYS, 'and invoked at the end of every run, where it delivers the verdict');
+}
+
 done_testing();
