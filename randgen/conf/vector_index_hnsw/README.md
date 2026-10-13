@@ -844,6 +844,45 @@ check. Costs about one second an instance on a release build. Negative controls:
 replaced by a no-op the second verdict fails as often as the first. Scope: duplicates plus deletes (PS-11780), not the gradual loss under
 UPDATE/DELETE on distinct vectors (PS-11823, see the Family 14 reporter).
 
+## COSINE indexes (PS-11618): `mix_cosine.yy` + `init_cosine.sql`
+
+PS-11618 lets a vector index use the COSINE metric (`VECTOR KEY ... TYPE hnsw (M = 8, metric = cosine)`). Until then every `'COSINE'` in the
+kit queried a Euclidean index and only tested the fallback. This family tests the feature itself. Standalone, like the stream and SIFT models:
+
+```
+perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_cosine.yy \
+  --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_cosine.sql --threads=3 --duration=900 \
+  --reporter=Backtrace,ErrorLog,QueryTimeout --validators=CheckFieldValue,VectorAnnExplain,VectorAnnEquivalence,VectorAnnErrorParity,VectorHintHonoured \
+  --mtr-build-thread=<free>
+```
+**`VectorAnnExplain` is required**: it enforces the `/* ExpectVectorAnn */` / `/* ExpectNoVectorAnn */` tags. (None of the 2026-10-13 regression runs of the
+default mix had it, so the old `ExpectNoVectorAnn` rule on `'COSINE'` over a Euclidean index was never asserted there.)
+
+| Rule | Asserts |
+|---|---|
+| `ann_cos_query`, `ann_cos_const_first`, `ann_cos_filtered` | a cosine index serves COSINE (constant in either position, with filters); `VectorAnnEquivalence` compares index and exact scan |
+| `ann_cos_mismatch` | the cosine index does NOT serve EUCLIDEAN, EUCLIDEAN_SQUARED, DOT, MANHATTAN; the L2 index does not serve COSINE; control: the L2 index serves EUCLIDEAN |
+| `dml_cos_zero_refused` | INSERT and UPDATE of a zero vector are refused (error 7043 raised for my statement, nothing stored, value unchanged) |
+| `ddl_cos_add_index_zero` | `ALTER ... ADD VECTOR KEY ... metric = cosine` over a table holding a zero vector is refused on INPLACE and COPY and leaves no index; after the row is removed it builds and serves COSINE |
+| `ann_cos_zero_query` | a zero or NULL query vector (all distances NULL) still returns `LIMIT n` rows |
+| `ddl_cos_optimize_oracle` | cosine index under delete/update/insert churn + `OPTIMIZE`: every row reachable (full scan, `ef_search` 100000), ANN within the exact 10th distance |
+| `ann_cos_sift_check` | the same completeness/recall on a SIFT-128 slice with a cosine index (needs the pools from `build_vector_pools.py`; otherwise a no-op) |
+| `dml_cos_insert/update/delete` | churn on `vx_cos` (seed rows are never touched, so the refusal checks can use a fixed seed row) |
+
+Traps found while building it (all cost a false failure or a wrong design once):
+- **Refusals cannot be captured in a stored procedure**: error 7043's condition handler never fires (a duplicate key, 1062, is caught). Assert it from
+  `performance_schema.events_errors_summary_by_thread_by_error` (per-thread, `PS_CURRENT_THREAD_ID()`) plus a row count or the stored value.
+  `CheckFieldValue` reads only the FIRST `Validate` directive of a statement, so combine conditions into one boolean.
+- **A churn `UPDATE` must draw a vector PER ROW** (`RAND()` inside the SQL). One Perl-generated literal gives every updated row the same vector, a
+  duplicate cluster (PS-11780's shape), and rows go unreachable for that reason alone: it produced a false "6 rows unreachable after OPTIMIZE" in the first
+  version of `ddl_cos_optimize_oracle`. Checked with a per-row vector: 0 rows lost after churn or after `OPTIMIZE`, cosine and L2, fixed and pre-fix builds.
+- **`VectorAnnExplain` is for focused mixes.** On the default mix it fails when another thread has dropped the vector key it expects (`ddl_churn_small` on
+  `vidx_small`) or on a just-truncated table. The small-table case is now skipped (`small_table_skip`: a table scan whose estimate is not above the LIMIT is a
+  legitimate plan); the index-churn case is inherent, so use the validator with mixes whose shared tables keep their index (this one, `mix_sift.yy`, `mix_stream.yy`).
+
+Checked live on a release build (2026-10-13, about 6 minutes): 10,404 refusals (error 7043) raised, 23,876 cosine ANN queries with 44,174 `EXPLAIN` plan
+checks and 0 failures, plus the private-table oracles.
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
