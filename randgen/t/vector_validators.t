@@ -328,4 +328,15 @@ is(fam(undef), 0, 'no table name: not in the family');
 		'a stored parameter the expectation does not list is a mismatch');
 }
 
+
+# --- VectorAnnEquivalence::churn_family_table (PS-11823 scope) ---------------------------------------------------------------
+{
+	my $cf = \&GenTest::Validator::VectorAnnEquivalence::churn_family_table;
+	ok($cf->($_), "churn family: $_") for qw(vx_sift vx_minilm vx_stream vx_stream_dup vx_stream_cl vx_stream_m4 vx_hd);
+	ok(!$cf->($_), "not churn family: $_") for qw(vidx_small vx_dup_a vx_cos vx_par_keep vxc_123 vx_offpage_vec);
+	ok(!$cf->(undef), 'undef table');
+	local $ENV{VECTOR_CHURN_TABLES_RE} = '^vidx_';
+	ok($cf->('vidx_small') && !$cf->('vx_sift'), 'VECTOR_CHURN_TABLES_RE overrides the pattern');
+}
+
 done_testing();

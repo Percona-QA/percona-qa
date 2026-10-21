@@ -94,6 +94,18 @@ sub duplicate_family_table {
 	my $re = $ENV{VECTOR_DUP_TABLES_RE} || '^vx_dup_';
 	return (defined $table && $table =~ /$re/) ? 1 : 0;
 }
+# Known bug PS-11823: DELETE never removes a node and UPDATE adds one, so under churn the dead nodes keep crowding the candidate list and the index returns
+# fewer rows than LIMIT (measured on SIFT-128 / MiniLM-384: recall 0.02-0.37 after 12-38x turnover; the first combinations.pl sweep, 2026-10-13, hit a
+# 1-of-10 answer on vx_minilm after only 4x).  The real-data and stream tables, and the high-dimension table, are the kit's DEMONSTRATION of that decay (the
+# VectorRecallDrift reporter measures it), so a shortfall on them is an expected failure (XFAIL PS-11823), not a new finding.  Scoped by table NAME on purpose,
+# exactly like the duplicate family: a shortfall on any other table stays a hard failure.  VECTOR_CHURN_TABLES_RE overrides the pattern.
+my $CHURN_DECAY_BUG = 'PS-11823';
+my $xfail_churn = 0;
+sub churn_family_table {
+	my $table = shift;
+	my $re = $ENV{VECTOR_CHURN_TABLES_RE} || '^vx_(?:sift|minilm|stream|hd)';
+	return (defined $table && $table =~ /$re/) ? 1 : 0;
+}
 my $REL_EPS = 1e-4;
 my $ABS_EPS = 1e-6;
 
@@ -200,6 +212,7 @@ sub progress {
 	say("VectorAnnEquivalence progress (pid $$): checked=$checked"
 		.($xfail_gcol ? " xfail_$VIRTUAL_GCOL_BUG=$xfail_gcol" : '')
 		.($xfail_incomplete ? " xfail_$DUPLICATE_CLUSTER_BUG=$xfail_incomplete" : '')
+		.($xfail_churn ? " xfail_$CHURN_DECAY_BUG=$xfail_churn" : '')
 		.($recall_n ? sprintf(" mean_recall=%.3f", $recall_sum / $recall_n) : '')
 		." skipped{".join(', ', map { "$_=$skipped{$_}" } sort keys %skipped)."}");
 }
@@ -324,6 +337,11 @@ sub validate {
 					.(defined $dups && $dups > 0 ? "in which $dups row(s) repeat another row's vector" : "of the duplicate-vector family (dead duplicates can remain after a DELETE)")
 					.". Query: $ann->{sql}; ".$hard[0]->{text});
 				if ($ok) { $xfail_incomplete++; return STATUS_OK; }
+			}
+			if (churn_family_table($ann->{table})) {
+				my $ok = GenTest::VectorQuery::known_bug_outcome($CHURN_DECAY_BUG, 0,
+					"the vector index returned fewer rows than LIMIT on a table the workload deletes from and updates (dead nodes stay in the graph). Query: $ann->{sql}; ".$hard[0]->{text});
+				if ($ok) { $xfail_churn++; return STATUS_OK; }
 			}
 		}
 

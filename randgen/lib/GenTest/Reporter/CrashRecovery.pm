@@ -254,10 +254,22 @@ sub report {
 				if (defined $sth) {
 					$sth->execute();
 
-					return STATUS_DATABASE_CORRUPTION if $dbh->err() > 0 && $dbh->err() != 1178;
+					if ($dbh->err() > 0 && $dbh->err() != 1178) {
+						# PS-11619 (open): once a table with a vector index has been given a KEY_BLOCK_SIZE, every rebuilding statement on it is
+						# refused with ER_NOT_SUPPORTED_YET 1235.  That is a known refusal, not damage left by the crash: say so and move on.
+						if ($dbh->err() == 1235 && ($dbh->errstr() // '') =~ m{KEY_BLOCK_SIZE for vector indexes}sio) {
+							say("Known PS-11619 refusal on `$database`.`$table` ($sql), not corruption: ".$dbh->errstr());
+							next;
+						}
+						return STATUS_DATABASE_CORRUPTION;
+					}
 					if ($sth->{NUM_OF_FIELDS} > 0) {
 						my $result = Dumper($sth->fetchall_arrayref());
 						next if $result =~ m{is not BASE TABLE}sio;	# Do not process VIEWs
+						if ($result =~ m{KEY_BLOCK_SIZE for vector indexes}sio) {	# same PS-11619 refusal, reported as a result row by OPTIMIZE / ANALYZE / REPAIR
+							say("Known PS-11619 refusal on `$database`.`$table` ($sql), not corruption.");
+							next;
+						}
 						if ($result =~ m{error'|corrupt|repaired|invalid|crashed}sio) {
 							print $result;
 							return STATUS_DATABASE_CORRUPTION

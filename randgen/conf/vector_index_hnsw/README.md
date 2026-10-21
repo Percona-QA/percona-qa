@@ -839,8 +839,10 @@ remember the other sessions' sweeps read `conf/vector_index_hnsw/*` from this sa
 ### `ann_dup_churn_anchor_check`: the PS-11780 wrong-answer regression test (default mix)
 A private-table rule: 500 random rows plus one `seed` row at `[100,0,0,0]`, then 150 cycles of churn on copies of one vector, then a query exactly
 at the seed row. Assertion 1 (the index returns the seed row) is registered as `KnownBug=PS-11780`: it fails in about 40% of instances today
-(XFAIL, logged) and becomes an "appears fixed" XPASS streak once the bug is fixed. Assertion 2 (after `OPTIMIZE TABLE` it always does) is a hard
-check. Costs about one second an instance on a release build. Negative controls: no churn passes 20 of 20; a wrong id fails; with `OPTIMIZE`
+(XFAIL, logged) and becomes an "appears fixed" XPASS streak once the bug is fixed. Assertion 2 (after `OPTIMIZE TABLE` it finds it) was a hard check ("a rebuild always cures it"). That holds only once the duplicate copies are gone: while MORE THAN 2*M identical
+vectors are still in the table (17 for M = 8, 33 for M = 16), `OPTIMIZE` and `ALTER ... ADD VECTOR KEY` build the same disconnected graph again, the copies are an island, and a full index scan returns exactly the
+copies (17 of 518 rows). Measured 2026-10-13 on vector-mvp `5c30ac32877` and on the pre-fix `899b549c8d8`; the churn leaves 17+ copies in about 1 instance in 500, which is how the first `combinations.pl` sweep
+found it. It is PS-11780's mechanism, so the assertion is now `KnownBug=PS-11780` and the sweep logs it instead of stopping. Costs about one second an instance on a release build. Negative controls: no churn passes 20 of 20; a wrong id fails; with `OPTIMIZE`
 replaced by a no-op the second verdict fails as often as the first. Scope: duplicates plus deletes (PS-11780), not the gradual loss under
 UPDATE/DELETE on distinct vectors (PS-11823, see the Family 14 reporter).
 
