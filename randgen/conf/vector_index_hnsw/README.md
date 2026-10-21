@@ -926,6 +926,35 @@ phases; one traced 60-second pass ran 13,535 parameter checks (3,504 of them on 
 Positive control: a copy of the grammar with a wrong expectation (`M=9` for the `M=8` table) is caught at once (`m=8 (expected 9)`, exit status 110). The unit tests (`t/vector_validators.t`) pin the pre-PS-11612 shapes
 (an index shown with no list, or with only the `M` the user typed), so the validator is known to fail on the old behaviour without needing an old server.
 
+## Extended runs with `combinations.pl`: `vector_index_hnsw_sweep_{rel,dbg,asan,smoke}.cc`
+
+`combinations.pl` draws random combinations from a config file and runs one `runall-new.pl` per trial. The kit's three older combo files predate the cosine, params,
+stream and real-data models; these four cover all of them. Dimensions (a trial draws one value from each): the model (grammar + redefine + init file + the validators
+that model needs: `default` = `mix_default_safe.yy`, `scenarios`, `optimize`, `stream`, `cosine`, `params`, `sift`, `minilm`), threads (1, 3), server options (buffer pool
+256M / 32M, server-wide READ-COMMITTED with 64M) and reporters (base, `+CrashRecovery`, and on debug `+VectorFaultInjector`). A build is not a dimension: `combinations.pl`
+cannot say "only for this build", so there is one file per build, and `vector_index_hnsw_sweep_smoke.cc` runs every model, every server option and `CrashRecovery` once for 45 s
+(`--run-all-combinations-once`) before a long sweep.
+
+```
+MTR_BUILD_THREAD=2100 perl combinations.pl --config=conf/vector_index_hnsw/vector_index_hnsw_sweep_rel.cc --basedir=<build> \
+  --workdir=/dev/shm/rqg_sweep_rel --parallel=3 --trials=24 --force
+```
+
+Traps (each cost a wrong conclusion or a failed run once):
+- **Do not pass a top-level `--seed`**: it is appended to EVERY trial and overrides the per-trial `--seed=time` in the config, so trials with the same model and thread count see the same
+  query stream. Replay a trial from the `# --option` header at the top of its `trialN.log` instead (single-threaded trials replay exactly).
+- Workers take `MTR_BUILD_THREAD + 2 * (worker - 1)`, one vardir per worker (`<workdir>/current<N>_<worker>`). The vardir of a FAILED trial is kept as `<workdir>/vardir1_<trial>`
+  (about 1 GB each): good for a post-mortem, delete them when done. Keep the workdir on `/dev/shm`.
+- `--innodb-page-size` cannot be varied: RQG reuses a 16k template datadir and the server then refuses to start (the first smoke run showed it), so it is not a dimension.
+- RQG turns the general log on. A rule that INSERTs 384-d vectors (the MiniLM check) writes gigabytes of log in minutes and fills `/dev/shm` (the server then aborts on ENOSPC, which looks like
+  a crash). Pass `--mysqld=--general-log=OFF` for long single-rule runs.
+- A trial's `--mask` randomly prunes grammar alternatives, so a trial does not always exercise every rule of its model.
+- Anything that needs a restart in the middle (PS-11673, PS-11591, the PS-11612 persistence check) cannot be a combination: run twice on the same `--vardir`, the second time with
+  `--start-dirty` (see "Index parameters (PS-11612)").
+
+First sweep (2026-10-13, vector-mvp `5c30ac32877`, 54 trials): debug 18/18 and ASan 12/12 passed, release 17/24. All seven release failures were understood: four oracle or reporter
+assumptions (fixed), PS-11823 on a churned table (now an expected failure there), and PS-11780 surviving a rebuild (the `ann_dup_churn_anchor_check` assertion 2, now registered).
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
