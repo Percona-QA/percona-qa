@@ -32,8 +32,8 @@
 #     tolerance), and distances are non-decreasing,
 #   * EVERY non-vector column of a returned row equals the value the exact scan
 #     reads for the same primary key (so a column that is only wrong when the row
-#     is fetched through the vector index -- a VIRTUAL generated column, PS-11751
-#     -- is caught on every ANN query, whatever columns the query selected),
+#     is fetched through the vector index -- a VIRTUAL generated column, PS-11751,
+#     fixed in c0f76a5ecf7 -- is caught on every ANN query, whatever columns the query selected),
 #   * COMPLETENESS (query without a WHERE only): at least min(n, #rows) rows. An
 #     approximate search may return the wrong neighbours, but it may not return
 #     FEWER rows than were asked for while the table has them -- the exact scan of
@@ -70,11 +70,9 @@ use GenTest::VectorQuery;
 
 my $index_used_text = 'Vector index search';
 
-# Known bug: a VIRTUAL generated column read through the vector index returns
-# NULL/0 instead of its computed value. A violation whose ONLY mismatching
-# columns are virtual generated columns is an expected failure (XFAIL); the
-# same table behaving correctly is an unexpected pass (XPASS).
-my $VIRTUAL_GCOL_BUG = 'PS-11751';
+# PS-11751 (a VIRTUAL generated column read through the vector index returned NULL/0 or a stale value) was FIXED in c0f76a5ecf7 and verified on release and
+# debug on 2026-10-21 (about 600,000 rows, 0 wrong).  A column mismatch is therefore a hard failure again: this validator used to classify one confined to
+# virtual generated columns as an expected failure (XFAIL) and a clean comparison as an unexpected pass (XPASS), which would now hide a regression.
 # Known bug: ANN returns fewer rows than LIMIT when the table holds clusters of
 # identical vectors (neighbour selection fills every link with copies).
 my $DUPLICATE_CLUSTER_BUG = 'PS-11780';
@@ -111,8 +109,6 @@ my $ABS_EPS = 1e-6;
 
 my ($seen, $checked, $recall_sum, $recall_n) = (0, 0, 0, 0);
 my %skipped;
-my $xfail_gcol = 0;
-sub tally_xfail { $xfail_gcol++ }
 
 sub close_enough {
 	my ($a, $b) = @_;
@@ -210,7 +206,6 @@ sub maybe_progress {
 sub progress {
 	$last_progress = time;
 	say("VectorAnnEquivalence progress (pid $$): checked=$checked"
-		.($xfail_gcol ? " xfail_$VIRTUAL_GCOL_BUG=$xfail_gcol" : '')
 		.($xfail_incomplete ? " xfail_$DUPLICATE_CLUSTER_BUG=$xfail_incomplete" : '')
 		.($xfail_churn ? " xfail_$CHURN_DECAY_BUG=$xfail_churn" : '')
 		.($recall_n ? sprintf(" mean_recall=%.3f", $recall_sum / $recall_n) : '')
@@ -272,7 +267,6 @@ sub validate {
 	my @cols = grep { lc($_->{name}) ne lc($pk) } GenTest::VectorQuery::comparable_columns($dbh, $schema, $ann->{table});
 	@cols = @cols[0 .. $max_cols - 1] if @cols > $max_cols;
 	my @col_names = map { $_->{name} } @cols;
-	my %virtual = map { $_->{name} => 1 } grep { $_->{virtual} } @cols;
 	my $col_sql = join('', map { ", `$_`" } @col_names);
 
 	my $where = $ann->{where} ne '' ? "WHERE $ann->{where}" : '';
@@ -309,16 +303,7 @@ sub validate {
 		my @again = GenTest::VectorQuery::vector_index_names($dbh, $schema, $ann->{table}, $ann->{column});
 		return skip('vector index changed during check') unless @again == 1 && $again[0] eq $vk[0];
 
-		# Mismatches confined to VIRTUAL generated columns are the known
-		# PS-11751 bug; anything else is a hard failure.
-		my @hard = grep { !(defined $_->{col} && $virtual{$_->{col}}) } @violations;
-		if (!@hard) {
-			my $ok = GenTest::VectorQuery::known_bug_outcome($VIRTUAL_GCOL_BUG, 0,
-				"virtual generated column(s) ".join(', ', sort keys %{{ map { $_->{col} => 1 } @violations }})
-				." read through the vector index differ from the exact scan. Query: $ann->{sql}; "
-				.$violations[0]->{text});
-			if ($ok) { tally_xfail(); return STATUS_OK; }
-		}
+		my @hard = @violations;
 
 		# A shortfall as the ONLY problem, on a table that holds exact duplicate
 		# vectors, is the known PS-11780 bug; a shortfall on a table without
@@ -351,17 +336,6 @@ sub validate {
 		say("  exact query: $exact_sql");
 		say("  index rows (id, distance, columns...): ".join(' ', map { "(".join(',', map { $_ // 'NULL' } @$_).")" } @$ann_rows));
 		return STATUS_CONTENT_MISMATCH;
-	}
-
-	# A table with virtual generated columns that compared clean (>= 3 rows, so a
-	# coincidental 0 == 0 cannot pass for it) is an unexpected pass for PS-11751.
-	if (%virtual && @$ann_rows >= 3) {
-		my $ok = GenTest::VectorQuery::known_bug_outcome($VIRTUAL_GCOL_BUG, 1,
-			"virtual generated column(s) ".join(', ', sort keys %virtual)." matched the exact scan on ".scalar(@$ann_rows)." rows. Query: $ann->{sql}");
-		unless ($ok) {
-			say("VectorAnnEquivalence: known bug $VIRTUAL_GCOL_BUG no longer reproduces and VECTOR_XPASS_FAIL is set.");
-			return STATUS_ENVIRONMENT_FAILURE;
-		}
 	}
 
 	# A complete answer on a table of the duplicate-vector family, with enough rows

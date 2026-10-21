@@ -559,12 +559,12 @@ END$$
 --   @v9_gcol_ann_bad  rows RETURNED BY THE ANN QUERY (HNSW read path: vector
 --                     index -> clustered record -> generated value) whose
 --                     VIRTUAL generated value disagrees with its base column
---                     (known bug PS-11751, so its Validate carries KnownBug=);
+--                     (PS-11751, fixed in c0f76a5ecf7: now a hard assertion);
 --   @v9_gcol_ann_stored_bad  the same for the STORED column (a hard assertion);
 --   @v9_gcol_filt_diff  size of the symmetric difference of the id sets of
 --                     (ANN WHERE gv > 20) and (ANN WHERE n + n > 20): the same
 --                     predicate on the base column must select the same rows
---                     (PS-11751 returns an EMPTY set for the gv form);
+--                     (PS-11751 returned an EMPTY set for the gv form before the fix);
 --   @v9_gcol_filt_truth  rows the base-expression form returned (the witness: 0 means
 --                     the comparison was vacuous);
 --   @v9_gcol_idx_diff  COUNT(*) WHERE gv >= 0 (secondary index gi) minus COUNT(*)
@@ -631,7 +631,7 @@ DELIMITER ;
 -- three shapes the cycle above never builds (it always ADDs an indexed virtual
 -- column to a table that already has its vector index).  Probed on 2026-10-06:
 -- PS-11751 (a VIRTUAL generated column reads back wrong through the HNSW index)
--- reproduces for every VIRTUAL variant, so a fix has to be checked in all of them.
+-- reproduced for every VIRTUAL variant (2026-10-06); the fix c0f76a5ecf7 was checked in all of them on 2026-10-21.
 --   vx_gcd_idx    gv VIRTUAL indexed (gi), gl VIRTUAL over a string, gs STORED
 --   vx_gcd_noidx  the same, no index on gv
 --   vx_gcd_late   the same, vector key ADDed AFTER the generated columns exist

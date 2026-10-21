@@ -572,7 +572,7 @@ that selected the same rows by chance). The streak resets on every expected
 failure for that bug id.
 
 `CheckFieldValue` supports the same convention: `/* Validate 1 = 0 for row 1 */
-/* KnownBug=PS-11751 witness=2 */` makes a violation an expected failure, and a pass
+/* KnownBug=PS-11780 witness=2 */` makes a violation an expected failure, and a pass
 counts toward the XPASS streak only when field 2 of the same row is > 0 (the
 *witness*: rows examined), so a vacuous pass -- nothing selected, cycle lock not
 taken -- is neither reported nor counted. `CheckFieldValue` also now skips a
@@ -593,8 +593,8 @@ vacuous on exactly the tables where the column is indexed (found 2026-10-06).
 The filtered-ANN checks write the base side as `n + n` / `1 + n`, which do not
 match the stored expression; confirm with `EXPLAIN FORMAT=TREE` if you change
 them. (The plain `gv <=> n * 2` comparison in a scan check is not rewritten.)
-Side effect worth knowing for PS-11751 itself: on a table with an indexed virtual
-column, an ANN query filtered on the BASE expression `n * 2 > 14` returns the same
+Side effect that mattered for PS-11751 (fixed in `c0f76a5ecf7`, 2026-10-20): on a table with an indexed virtual
+column, an ANN query filtered on the BASE expression `n * 2 > 14` returned the same
 wrong (empty) set as one filtered on `gv`, because it is rewritten to `gv`.
 
 ### `VectorAnnErrorParity` -- same outcome on both access paths
@@ -639,10 +639,10 @@ distances non-decreasing, and **every non-vector column equal to the value the
 exact scan reads for the same primary key** (read from `information_schema`, so
 it covers whatever the table has, not what the query selected; capped by
 `VECTOR_EQUIV_MAX_COLS`, default 24). That last check catches a column that is
-only wrong when the row is fetched through the vector index (PS-11751). A
-violation whose only mismatching columns are VIRTUAL generated columns is
-classified as the registered known bug `PS-11751` (XFAIL); any other column or
-property is a hard failure. Recall (|index ∩ true top-k| / k) is logged
+only wrong when the row is fetched through the vector index (PS-11751, fixed in
+`c0f76a5ecf7`: verified on release and debug, about 600,000 rows, 0 wrong). Since that fix a
+mismatching column, virtual or not, is a hard failure; the validator no longer classifies
+virtual-column mismatches as a known bug. Recall (|index ∩ true top-k| / k) is logged
 (`mean_recall`) but never fails the run. Progress is reported per worker as
 `VectorAnnEquivalence progress (pid N): checked=.. mean_recall=.. skipped{reason=count,..}`
 on the 1st check and every 50th (grep the run log for `progress`; a worker with
