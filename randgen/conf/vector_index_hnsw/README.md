@@ -977,6 +977,44 @@ statement stream is reproducible, the order in which they hit the server is not)
 First sweep (2026-10-13, vector-mvp `5c30ac32877`, 54 trials): debug 18/18 and ASan 12/12 passed, release 17/24. All seven release failures were understood: four oracle or reporter
 assumptions (fixed), PS-11823 on a churned table (now an expected failure there), and PS-11780 surviving a rebuild (the `ann_dup_churn_anchor_check` assertion 2, now registered).
 
+## Memory accounting — `Innodb_hnsw_memory_used` (PS-11750): `VectorMemoryAccounting` + `mix_memory.yy`
+
+`Innodb_hnsw_memory_used` is the number `innodb_hnsw_max_memory` is compared with: the bytes held by every graph's arena, charged as a graph grows and discharged when it is freed.
+It does not count the node map or search scratch space. Two things check it here, at two strengths.
+
+**`VectorMemoryAccounting` (reporter, any mix, any thread count).** A periodic sampler (every `VECTOR_MEM_INTERVAL` = 5 s) writes `vector_memory_accounting.state` in the server vardir; `report()` reads it at
+the end. It asserts only what a random multi-thread workload can prove about a server-global counter:
+- **WRAP**: a sample >= 2^50 is an unsigned subtraction that went below zero (a graph discharged twice).
+- **CAP**: when `innodb_hnsw_max_memory` was the same in every sample, the counter stays within the cap + 5% + 4 MB (the limit asks "is the budget spent", not "will this fit", so a few slabs of overshoot are normal;
+  measured +0.2%). A run whose mix changes the cap is not checked here.
+- **LEAK**: after the workers stop, every table with a vector index is dropped and the counter must be EXACTLY 0. List the reporter LAST (`--reporters=...,VectorMemoryAccounting`: it drops the vector tables);
+  `VECTOR_MEM_FINAL_DROP=0` skips this. On a server without the variable (before PS-11750) it logs and does nothing, unless `VECTOR_MEM_REQUIRE=1`.
+
+**`mix_memory.yy` (standalone grammar, `--threads=1`).** Exact arithmetic needs every other graph in the server to stand still, so this is NOT a `--redefine` and runs one worker. Each rule works relative to a baseline it
+reads at its start (`@mb`), builds its own tables (`vxm_<pid>`), restores `innodb_hnsw_max_memory` and drops everything:
+
+| rule | asserts |
+|---|---|
+| `mem_lifecycle` | insert N rows grows the counter by ~(4*dims + 16*M + 50) * N (band -10% / +10% and two 64 KB slabs, the slab is the step size); `DROP TABLE` returns EXACTLY to the baseline |
+| `mem_free_exact` | two tables add up (the second one's growth is in the band); dropping the first leaves EXACTLY the second's share |
+| `mem_ddl` | `TRUNCATE`, `ALTER ... DROP KEY`, `DROP TABLE`, `DROP DATABASE` free exactly; `RENAME` (same and cross schema) changes nothing |
+| `mem_failing_dml` | 30 failing INSERTs (duplicate key, wrong dimension, NULL) change the counter by exactly 0 |
+| `mem_cap_build` | cap at 0.5 of the graph: `ALTER ... ADD VECTOR KEY` is refused (error 3170), no index, nothing left counted; at 1.6 it works |
+| `mem_cap_optimize` | cap at 1.5 x the loaded graph: `OPTIMIZE` is refused and EXACTLY the old graph stays counted; at 2.5 x it is accepted |
+| `mem_cap_fill` | cap ~0.6 MB above the baseline, ~1.7 MB inserted: the counter stops at the cap, overshoot <= 8 slabs |
+
+```
+perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --threads=1 --duration=300 --queries=100000000 \
+  --reporters=Backtrace,ErrorLog,QueryTimeout,VectorMemoryAccounting --validators=CheckFieldValue --mysqld=--general-log=OFF --mtr-build-thread=<free>
+MTR_BUILD_THREAD=2100 perl combinations.pl --config=conf/vector_index_hnsw/vector_index_hnsw_sweep_mem.cc --basedir=<build> --workdir=/dev/shm/rqg_sweep_mem \
+  --parallel=4 --run-all-combinations-once --force      # the four server set-ups once (buffer pool 256M / 32M, READ-COMMITTED, parallel read threads 1)
+```
+
+Positive controls (2026-10-22, release): a copy of the grammar whose final exact-zero check expects 1 fails at once on `CheckFieldValue`; a table the grammar never drops with
+`VECTOR_MEM_KEEP_TABLES=vxm_keep` ends with `LEAK: 131480 bytes are still counted after dropping 1 vector table(s) (1 kept by VECTOR_MEM_KEEP_TABLES)`. Unit tests (no server): `perl t/vector_memory.t`.
+First sweep (vector-mvp tip, 5 min per trial): release 4/4, debug 4/4, ASan 4/4 passed. Not covered here (need RSS, a restart or table-cache eviction, so they stay in the standalone scripts
+`ps11750_check.py` / `ps11750_scope_check.py`): the node map and search scratch space, restart, eviction.
+
 ## Fault injection under load — the `VectorFaultInjector` reporter
 
 `lib/GenTest/Reporter/VectorFaultInjector.pm` arms one of the vector index's
