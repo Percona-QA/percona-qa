@@ -942,7 +942,7 @@ MTR_BUILD_THREAD=2100 perl combinations.pl --config=conf/vector_index_hnsw/vecto
 
 Traps (each cost a wrong conclusion or a failed run once):
 - **Do not pass a top-level `--seed`**: it is appended to EVERY trial and overrides the per-trial `--seed=time` in the config, so trials with the same model and thread count see the same
-  query stream. Replay a trial from the `# --option` header at the top of its `trialN.log` instead (single-threaded trials replay exactly).
+  query stream. Replay a trial from the `# --option` header at the top of its `trialN.log` instead (the statement stream replays from the seed, see "Reproducing a run from its seed" for what is and is not covered).
 - Workers take `MTR_BUILD_THREAD + 2 * (worker - 1)`, one vardir per worker (`<workdir>/current<N>_<worker>`). The vardir of a FAILED trial is kept as `<workdir>/vardir1_<trial>`
   (about 1 GB each): good for a post-mortem, delete them when done. Keep the workdir on `/dev/shm`.
 - `--innodb-page-size` cannot be varied: RQG reuses a 16k template datadir and the server then refuses to start (the first smoke run showed it), so it is not a dimension.
@@ -951,6 +951,28 @@ Traps (each cost a wrong conclusion or a failed run once):
 - A trial's `--mask` randomly prunes grammar alternatives, so a trial does not always exercise every rule of its model.
 - Anything that needs a restart in the middle (PS-11673, PS-11591, the PS-11612 persistence check) cannot be a combination: run twice on the same `--vardir`, the second time with
   `--start-dirty` (see "Index parameters (PS-11612)").
+
+## Reproducing a run from its seed
+
+RQG seeds its own generator (`$prng`, `GenTest::Random`) from `--seed` (worker N gets `seed + N`) and never calls `srand()`. Perl's builtin `rand()` inside a grammar `{ }` block is a
+different generator, seeded randomly by Perl, so a grammar that uses it is NOT reproducible from `--seed`: measured on 2026-10-26, two runs with the same seed differed on 35-60% of the
+generated lines. All vector grammars (`vector_index_hnsw.yy` and every `mix_*.yy`, plus the hypergraph comparison grammar) now draw from `$prng`, so the same `--seed` gives the same statement
+stream. Write new rules the same way:
+
+| Perl | seeded replacement |
+|---|---|
+| `int(rand(N))`, `(a, b, c)[int(rand(3))]` | `$prng->uint16(0, N - 1)`, `(a, b, c)[$prng->uint16(0, 2)]`; or `$prng->arrayElement([a, b, c])` |
+| `rand()` (a float in [0, 1)) | `(($prng->uint16(0, 65535) * 65536 + $prng->uint16(0, 65535)) / 4294967296)`; two draws so that coordinates keep their resolution (one 16-bit draw gave 65536 distinct values per coordinate) |
+| `int(rand(N))` with N above 65535 | one draw has only 16 bits and can never reach past 65535: `int(<the float above> * N)` |
+| Fisher-Yates with `rand($i + 1)` | `$prng->uint16(0, $i)`, or `$prng->shuffleArray(\@a)` |
+
+`t/vector_grammar_seed.t` (no server) enforces it: no `rand(` outside comments, no `srand`, no `uint16(0, N)` with N above 65535, and the same seed in two separate processes gives the identical
+stream for all nine grammars (it fails on the old grammars: 18 of 54 checks). The conversion kept the behaviour: over 3000 statements per grammar the statement shapes, and the mean, spread, range
+and number of distinct values of the vector coordinates match the old grammars within sampling noise.
+
+**Not covered, so a replay is not byte-identical**: SQL-side `RAND()` (`ORDER BY RAND()`, `ROUND(RAND()*2-1,3)` in generated data) is evaluated by the server with its own seed; table names that carry the
+process id (`vxm_<pid>`, `$$`); wall-clock throttles (the pool check in `mix_cosine.yy` uses `time()`); and, with `--threads` above 1, the interleaving of the workers on the server (each worker's own
+statement stream is reproducible, the order in which they hit the server is not).
 
 First sweep (2026-10-13, vector-mvp `5c30ac32877`, 54 trials): debug 18/18 and ASan 12/12 passed, release 17/24. All seven release failures were understood: four oracle or reporter
 assumptions (fixed), PS-11823 on a churned table (now an expected failure there), and PS-11780 surviving a rebuild (the `ann_dup_churn_anchor_check` assertion 2, now registered).
@@ -1099,6 +1121,10 @@ live server connections rather than fuzzing a single server:
   2026-09-30, so both comparison grammars exercise the same harder,
   near-duplicate data regime) plus a 384-dim `vidx_scale_xdb` for
   SIMD-precision coverage.
+
+Run the Phase 1 grammar with `--basedir2=<same build> --mysqld2='--optimizer_switch=hypergraph_optimizer=on' --skip-gendata --skip-dump-compare --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw_compare.sql
+--validators=ResultsetComparator --threads=1 --queries=1500`. Without `--skip-dump-compare` the run ends with `STATUS_INTERNAL_ERROR` even when the test phase passes: the end-of-test `mysqldump` diff
+between the two servers always differs in `GTID_PURGED` (each server has its own UUID), which is unrelated to the grammar (checked 2026-10-26 with both the old and the converted grammar).
 
 Both are read-only, `--threads=1`, restricted to shapes verified live on
 both engines beforehand. Each file's own header comment has the full

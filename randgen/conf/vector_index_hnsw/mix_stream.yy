@@ -59,8 +59,8 @@ _stream_limit:
 
 # Clustered data: one of 20 tight clusters (same centres as init_stream.sql), +-2 noise per component.
 _vec4_cl:
-	{ my $j = int(rand(20)); "'[" . join(',', map { sprintf('%.4f', (($j * 53 + $_ * 29) % 161) - 80 + rand() * 4 - 2) } (0..3)) . "]'" } ;
+	{ my $j = $prng->uint16(0, 19); "'[" . join(',', map { sprintf('%.4f', (($j * 53 + $_ * 29) % 161) - 80 + (($prng->uint16(0, 65535) * 65536 + $prng->uint16(0, 65535)) / 4294967296) * 4 - 2) } (0..3)) . "]'" } ;
 
 # Duplicate-heavy data: one of only 50 distinct points (same points as init_stream.sql), no noise, so ~40 identical copies each.
 _vec4_dup:
-	{ my $i = int(rand(50)); "'[" . join(',', map { sprintf('%.4f', (($i * 37 + $_ * 91) % 201) - 100) } (0..3)) . "]'" } ;
+	{ my $i = $prng->uint16(0, 49); "'[" . join(',', map { sprintf('%.4f', (($i * 37 + $_ * 91) % 201) - 100) } (0..3)) . "]'" } ;

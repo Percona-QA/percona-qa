@@ -154,10 +154,10 @@ dml_vector_must_fallback_check:
 	SELECT id, label FROM vidx_small WHERE DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') <= 50 ORDER BY id ;
 
 _vec4:
-	{ "'[" . join(',', map { sprintf('%.4f', (rand()*200)-100) } (1..4)) . "]'" } ;
+	{ "'[" . join(',', map { sprintf('%.4f', ((($prng->uint16(0, 65535) * 65536 + $prng->uint16(0, 65535)) / 4294967296)*200)-100) } (1..4)) . "]'" } ;
 
 _vec384:
-	{ "'[" . join(',', map { sprintf('%.6f', (rand()*2)-1) } (1..384)) . "]'" } ;
+	{ "'[" . join(',', map { sprintf('%.6f', ((($prng->uint16(0, 65535) * 65536 + $prng->uint16(0, 65535)) / 4294967296)*2)-1) } (1..384)) . "]'" } ;
 
 # ---------------------------------------------------------------------------
 # Added 2026-09-30, after reading PS-11212's actual source diff (see
