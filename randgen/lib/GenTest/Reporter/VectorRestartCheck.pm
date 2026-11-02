@@ -160,6 +160,15 @@ sub tolerance_mem {
 	return $t < 3 ? 3 : $t;
 }
 
+# Phase E allowance: rows lost by inserting after the restart.  A multiple of what the same inserts lost before it (phase C) plus a floor of 1% of
+# the pool (at least 3).
+sub e_allowed {
+	my ($before_lost, $pool) = @_;
+	my $floor = int(($pool || 0) * 0.01 + 0.999999);
+	$floor = 3 if $floor < 3;
+	return 3 * ($before_lost || 0) + $floor;
+}
+
 # Decision for one table.  $c has: checked, unreachable, narrow (phase A); new_inserted, new_unreachable (B/C); regressed, old_checked (C).
 # Narrow misses (found only with a very wide search) are tolerated up to $narrow_pct percent of the rows checked, at least 3.
 # Returns ('ok'|'fail', reason text).
@@ -187,6 +196,17 @@ sub judge {
 		my $ts = tolerance($c->{rs_asked} || 0, undef);
 		push @why, "$c->{rs_errored} of $c->{rs_asked} probes failed with a statement error after a clean restart (allowed $ts)" if ($c->{rs_errored} || 0) > $ts;
 	}
+	if ($c->{e_ran}) {
+		my $te = e_allowed($c->{regressed}, $c->{e_pool});
+		push @why, "$c->{e_lost} of $c->{e_pool} rows lost by inserting after the clean restart (the same inserts before it lost $c->{regressed}; allowed $te): a label counter that did not survive the restart reissues labels of live nodes"
+			if $c->{e_lost} > $te;
+		my $tn = tolerance_mem($c->{e_inserted});
+		push @why, "$c->{e_new_unreachable} of $c->{e_inserted} rows inserted after the clean restart unreachable in memory (allowed $tn)" if $c->{e_new_unreachable} > $tn;
+	}
+	# An INSERT refused with a duplicate-key or corruption error on the vector index: a graph label handed out twice (a counter or watermark that did
+	# not survive the recovery).  B runs after CrashRecovery's SIGKILL restart, E after the clean one.
+	push @why, "an INSERT after the crash recovery failed with a vector-index error: $c->{b_insert_damage}" if $c->{b_insert_damage};
+	push @why, "an INSERT after the clean restart failed with a vector-index error: $c->{e_insert_damage}" if $c->{e_insert_damage};
 	my $allowed = $c->{checked} * $narrow_pct / 100;
 	$allowed = 3 if $allowed < 3;
 	push @why, "$c->{narrow} narrow misses of $c->{checked} (allowed " . int($allowed) . ")" if $c->{narrow} > $allowed;
@@ -233,6 +253,8 @@ sub summary_line {
 	my $again = $c->{restarted_again}
 		? sprintf(" | after a clean restart: new rows %d/%d unreachable, old rows %d/%d unreachable", $c->{rs_new_unreachable}, $c->{rs_new_checked}, $c->{rs_old_unreachable}, $c->{rs_old_checked})
 		: '';
+	$again .= sprintf(" | inserting again after it: %d inserted, %d of %d earlier rows lost (before the restart: %d)", $c->{e_inserted}, $c->{e_lost}, $c->{e_pool}, $c->{regressed})
+		if $c->{e_ran};
 	return sprintf("VectorRestartCheck %s %s metric=%s rows=%d plan=%s | restarted: checked=%d unreachable=%d narrow=%d | new rows: %d inserted, %d unreachable | old rows regressed %d%s [%.1fs]%s",
 		uc($v), $label, $metric, $rows, $plan, $c->{checked}, $c->{unreachable}, $c->{narrow}, $c->{new_inserted}, $c->{new_unreachable},
 		$c->{regressed}, $again, $secs, ($why ? " -- $why" : ''));
@@ -301,9 +323,50 @@ sub probe_uses_index {
 	return $try->();
 }
 
+# Insert $count random rows through the incremental INSERT path (the vectors come from the LCG seeded with $seed: phases B and E use different
+# seeds, so the rows of one phase are never exact duplicates of the other's).  Returns (\@new_ids) or (undef, note) when nothing could be inserted.
+sub insert_new_rows {
+	my ($dbh, $schema, $table, $pk, $col, $dim, $count, $seed, $last_id) = @_;
+	my $T = "`$schema`.`$table`";
+	my $cols = $dbh->selectall_arrayref("SELECT column_name, data_type, is_nullable, column_default, extra FROM information_schema.columns " .
+		"WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", undef, $schema, $table);
+	my $plan = insert_plan($cols || [], $col, $pk);
+	return (undef, "an INSERT needs a column this check cannot fill, the insert phases are skipped") if !$plan;
+	my @names = sort keys %$plan;
+	my $col_list = join(',', map { "`$_`" } @names);
+	my ($max_pk) = $dbh->selectrow_array("SELECT MAX(`$pk`) FROM $T");
+	my $next_pk = (defined $max_pk ? $max_pk : $last_id) + 1;
+	my $st = { s => $seed };
+	my (@new_ids, $failed);
+	$failed = 0;
+	for my $i (1 .. $count) {
+		my $vec = random_vector_text($dim, $st);
+		my $pk_val = $next_pk;
+		my $vals = join(',', map { my $e = $plan->{$_};
+			$e eq 'VEC' ? "STRING_TO_VECTOR('$vec')" : $e eq 'PK' ? $pk_val : $e } @names);
+		$dbh->do("INSERT INTO $T ($col_list) VALUES ($vals)");
+		if ($dbh->err) { $failed++; $next_pk++ if $plan->{$pk} && $plan->{$pk} eq 'PK'; last if $i == 1 || $failed > $count / 2; next; }
+		my $new_id = ($plan->{$pk} && $plan->{$pk} eq 'PK') ? $pk_val : $dbh->{mysql_insertid};
+		$next_pk = $new_id + 1;
+		push @new_ids, $new_id;
+	}
+	return (undef, "no new row could be inserted (" . ($dbh->errstr || 'unknown') . "), the insert phases are skipped", insert_damage($dbh->err, $dbh->errstr)) unless @new_ids;
+	return (\@new_ids);
+}
+
+# An INSERT error that says the vector index itself is damaged, as opposed to the table refusing a row (memory cap, lock timeout, a user unique
+# key).  ER_DUP_KEY (1022, "Can't write; duplicate key in table") is what a reissued graph label looks like: the aux table already holds that
+# label.  A clean server never answered either error to these inserts (16 clean trials, none).  Returns the text or undef.
+sub insert_damage {
+	my ($errno, $errstr) = @_;
+	return undef unless defined $errno && $errno;
+	return $errstr if $errno == 1022 || $errno == 1712 || (defined $errstr && $errstr =~ /is corrupted/i);
+	return undef;
+}
+
 sub check_table {
 	my ($dbh, $schema, $table, $max_rows, $new_rows) = @_;
-	my %c = (checked => 0, unreachable => 0, narrow => 0, new_inserted => 0, new_unreachable => 0, regressed => 0, old_checked => 0, restarted_again => 0, rs_new_checked => 0, rs_new_unreachable => 0, rs_old_checked => 0, rs_old_unreachable => 0, rs_asked => 0, rs_errored => 0);
+	my %c = (checked => 0, unreachable => 0, narrow => 0, new_inserted => 0, new_unreachable => 0, regressed => 0, old_checked => 0, restarted_again => 0, rs_new_checked => 0, rs_new_unreachable => 0, rs_old_checked => 0, rs_old_unreachable => 0, rs_asked => 0, rs_errored => 0, e_ran => 0, e_inserted => 0, e_new_unreachable => 0, e_pool => 0, e_lost => 0);
 	my $T = "`$schema`.`$table`";
 	my $label = "$schema.$table";
 	my %r = (label => $label, counts => \%c, plan => 'index', rows => 0, metric => 'EUCLIDEAN');
@@ -364,45 +427,23 @@ sub check_table {
 
 	# B + C
 	$r{dim} = $dim;
+	$r{state}{schema} = $schema; $r{state}{table} = $table; $r{state}{dim} = $dim; $r{state}{last_id} = $ids->[-1];
 	if ($new_rows > 0 && defined $dim) {
-		my $cols = $dbh->selectall_arrayref("SELECT column_name, data_type, is_nullable, column_default, extra FROM information_schema.columns " .
-			"WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", undef, $schema, $table);
-		my $plan = insert_plan($cols || [], $col, $pk);
-		if (!$plan) {
-			$r{insert_note} = "an INSERT needs a column this check cannot fill, phases B and C skipped";
+		my ($new_ids, $note, $damage) = insert_new_rows($dbh, $schema, $table, $pk, $col, $dim, $new_rows, 20260102, $ids->[-1]);
+		if ($note) {
+			$r{insert_note} = $note;
+			$c{b_insert_damage} = $damage if $damage;
 		} else {
-			my @names = sort keys %$plan;
-			my $col_list = join(',', map { "`$_`" } @names);
-			my ($max_pk) = $dbh->selectrow_array("SELECT MAX(`$pk`) FROM $T");
-			my $next_pk = (defined $max_pk ? $max_pk : $ids->[-1]) + 1;
-			my $st = { s => 20260102 };
-			my (@new_ids, $failed);
-			$failed = 0;
-			for my $i (1 .. $new_rows) {
-				my $vec = random_vector_text($dim, $st);
-				my $pk_val = $next_pk;
-				my $vals = join(',', map { my $e = $plan->{$_};
-					$e eq 'VEC' ? "STRING_TO_VECTOR('$vec')" : $e eq 'PK' ? $pk_val : $e } @names);
-				$dbh->do("INSERT INTO $T ($col_list) VALUES ($vals)");
-				if ($dbh->err) { $failed++; $next_pk++ if $plan->{$pk} && $plan->{$pk} eq 'PK'; last if $i == 1 || $failed > $new_rows / 2; next; }
-				my $new_id = ($plan->{$pk} && $plan->{$pk} eq 'PK') ? $pk_val : $dbh->{mysql_insertid};
-				$next_pk = $new_id + 1;
-				push @new_ids, $new_id;
-			}
-			if (@new_ids) {
-				$c{new_inserted} = scalar @new_ids;
-				my $n = sweep_ids($dbh, $T, $pk, $col, $metric, \@new_ids);
-				$r{state}{new_ids} = $n->{found};      # phase D asks about the rows that WERE reachable in memory, so a weak graph cannot look like restart damage
-				$c{new_unreachable} = scalar @{$n->{unreachable}};
-				$r{first_new_unreachable} = [ @{$n->{unreachable}}[0 .. ($#{$n->{unreachable}} < 5 ? $#{$n->{unreachable}} : 5)] ];
-				my $o = sweep_ids($dbh, $T, $pk, $col, $metric, $a->{found});
-				$c{old_checked} = $o->{checked};
-				$r{state}{old_found} = $o->{found};
-				$c{regressed} = scalar @{$o->{unreachable}};
-				$r{first_regressed} = [ @{$o->{unreachable}}[0 .. ($#{$o->{unreachable}} < 5 ? $#{$o->{unreachable}} : 5)] ];
-			} else {
-				$r{insert_note} = "no new row could be inserted (" . ($dbh->errstr || 'unknown') . "), phases B and C skipped";
-			}
+			$c{new_inserted} = scalar @$new_ids;
+			my $n = sweep_ids($dbh, $T, $pk, $col, $metric, $new_ids);
+			$r{state}{new_ids} = $n->{found};      # phase D asks about the rows that WERE reachable in memory, so a weak graph cannot look like restart damage
+			$c{new_unreachable} = scalar @{$n->{unreachable}};
+			$r{first_new_unreachable} = [ @{$n->{unreachable}}[0 .. ($#{$n->{unreachable}} < 5 ? $#{$n->{unreachable}} : 5)] ];
+			my $o = sweep_ids($dbh, $T, $pk, $col, $metric, $a->{found});
+			$c{old_checked} = $o->{checked};
+			$r{state}{old_found} = $o->{found};
+			$c{regressed} = scalar @{$o->{unreachable}};
+			$r{first_regressed} = [ @{$o->{unreachable}}[0 .. ($#{$o->{unreachable}} < 5 ? $#{$o->{unreachable}} : 5)] ];
 		}
 	}
 	return \%r;
@@ -416,12 +457,14 @@ sub recheck_table {
 	my $c = $r->{counts};
 	$c->{restarted_again} = 1;
 	$c->{rs_asked} = scalar(@{$s->{new_ids}}) + scalar(@{$s->{old_found}});
+	my @pool;
 	if (@{$s->{new_ids}}) {
 		my $n = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $s->{new_ids});
 		$c->{rs_new_checked} = $n->{checked};
 		$c->{rs_new_unreachable} = scalar @{$n->{unreachable}};
 		$c->{rs_errored} += $n->{errored};
 		$r->{rs_first_error} //= $n->{first_error};
+		push @pool, @{$n->{found}};
 		$r->{first_rs_new} = [ @{$n->{unreachable}}[0 .. ($#{$n->{unreachable}} < 5 ? $#{$n->{unreachable}} : 5)] ];
 	}
 	my $o = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $s->{old_found});
@@ -429,7 +472,31 @@ sub recheck_table {
 	$c->{rs_old_unreachable} = scalar @{$o->{unreachable}};
 	$c->{rs_errored} += $o->{errored};
 	$r->{rs_first_error} //= $o->{first_error};
+	push @pool, @{$o->{found}};
+	$s->{pool} = \@pool;
 	$r->{first_rs_old} = [ @{$o->{unreachable}}[0 .. ($#{$o->{unreachable}} < 5 ? $#{$o->{unreachable}} : 5)] ];
+}
+
+# Phase E, still on the restarted server: insert again and see whether rows that were fine a moment ago get lost.  A label counter that did not
+# survive the restart (label_counter_not_persisted, watermark_never_raised) hands out labels that already belong to live nodes, and each reissued
+# label overwrites a node.  Phases B/C cannot see that (the loss is a few percent of the rows, inside their in-memory tolerance, and the counter
+# went stale at the SIGKILL before them); here the pool is every row found after the restart and the allowance is relative to what the same
+# number of inserts lost BEFORE the restart (phase C, `regressed`), so a lossy graph does not look like a stale counter.
+sub churn_after_restart {
+	my ($dbh, $r, $new_rows) = @_;
+	my $s = $r->{state} or return;
+	my $c = $r->{counts};
+	return unless $new_rows > 0 && defined $s->{dim} && $s->{pool} && @{$s->{pool}};
+	my ($new_ids, $note, $damage) = insert_new_rows($dbh, $s->{schema}, $s->{table}, $s->{pk}, $s->{col}, $s->{dim}, $new_rows, 20260103, $s->{last_id});
+	if ($note) { $r->{e_note} = $note; $c->{e_insert_damage} = $damage if $damage; return; }
+	$c->{e_ran} = 1;
+	$c->{e_inserted} = scalar @$new_ids;
+	my $n = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $new_ids);
+	$c->{e_new_unreachable} = scalar @{$n->{unreachable}};
+	my $p = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $s->{pool});
+	$c->{e_pool} = $p->{checked};
+	$c->{e_lost} = scalar @{$p->{unreachable}};
+	$r->{first_e_lost} = [ @{$p->{unreachable}}[0 .. ($#{$p->{unreachable}} < 5 ? $#{$p->{unreachable}} : 5)] ];
 }
 
 # SHUTDOWN and start again on the same datadir (CrashRecovery's restart was after a SIGKILL).  Returns (1) or (0, reason).
@@ -489,7 +556,14 @@ sub report {
 		my ($ok, $why) = restart_server($reporter);
 		if ($ok) {
 			$dbh = DBI->connect($reporter->dsn(), undef, undef, { PrintError => 0, RaiseError => 0, mysql_auto_reconnect => 0 });
-			if ($dbh) { recheck_table($dbh, $_->[0]) foreach @done; }
+			if ($dbh) {
+				recheck_table($dbh, $_->[0]) foreach @done;
+				my $e_start = time;
+				foreach my $d (@done) {
+					if (time - $e_start > $budget) { say("VectorRestartCheck: time budget of ${budget}s used up for the insert-after-restart phase, remaining tables not churned"); last; }
+					churn_after_restart($dbh, $d->[0], $new_rows);
+				}
+			}
 			else { $restart_failed = "connect after the clean restart failed"; }
 		} else {
 			$restart_failed = $why;
@@ -506,8 +580,9 @@ sub report {
 		say(summary_line($v, $r->{label}, $r->{metric}, $r->{rows}, $r->{plan}, $r->{counts}, $secs, $why));
 		say("VectorRestartCheck $r->{label}: $r->{dup_rows} row(s) with a duplicated vector left out of the sweeps (PS-11780 class)") if $r->{dup_rows};
 		say("VectorRestartCheck $r->{label}: $r->{insert_note}") if $r->{insert_note};
+		say("VectorRestartCheck $r->{label}: after the restart: $r->{e_note}") if $r->{e_note};
 		say("VectorRestartCheck $r->{label}: first statement error after the clean restart: $r->{rs_first_error}") if $r->{rs_first_error};
-		foreach my $k (qw(first_unreachable first_new_unreachable first_regressed first_rs_new first_rs_old)) {
+		foreach my $k (qw(first_unreachable first_new_unreachable first_regressed first_rs_new first_rs_old first_e_lost)) {
 			(my $nice = $k) =~ s/_/ /g;
 			say("VectorRestartCheck $r->{label}: $nice ids: " . join(',', @{$r->{$k}})) if $r->{$k} && @{$r->{$k}};
 		}

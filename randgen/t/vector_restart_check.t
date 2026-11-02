@@ -153,6 +153,28 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	is((call('judge', { %no }, 2, 4))[0], 'ok', 'counters are ignored when no clean restart happened (VECTOR_RESTART_CLEAN_RESTART=0)');
 }
 
+# --- judge: phase E (insert again after the clean restart) ------------------------
+{
+	my %ok = (checked => 1000, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 1000,
+		restarted_again => 1, rs_new_checked => 100, rs_new_unreachable => 0, rs_old_checked => 1000, rs_old_unreachable => 0, rs_asked => 1100, rs_errored => 0,
+		e_ran => 1, e_inserted => 100, e_new_unreachable => 0, e_pool => 1100, e_lost => 0);
+	is(call('e_allowed', 0, 1100), 11, 'allowance with no loss before the restart: 1% of the pool');
+	is(call('e_allowed', 0, 50), 3, 'floor of 3 on a small pool');
+	is(call('e_allowed', 4, 1100), 23, '3 x what the same inserts lost before the restart, plus the floor');
+	is((call('judge', { %ok }, 2, 4))[0], 'ok', 'nothing lost: ok');
+	is((call('judge', { %ok, e_lost => 11 }, 2, 4))[0], 'ok', 'within the floor');
+	my ($v, $why) = call('judge', { %ok, e_lost => 100 }, 2, 4);
+	is($v, 'fail', 'a stale label counter reissues labels: ~100 live nodes overwritten by 100 inserts');
+	like($why, qr/100 of 1100 rows lost by inserting after the clean restart \(the same inserts before it lost 0; allowed 11\)/, 'reason names both numbers');
+	is((call('judge', { %ok, regressed => 8, e_lost => 30 }, 2, 4))[0], 'ok', 'a lossy graph (8 lost before) is allowed 3x as many after');
+	is((call('judge', { %ok, regressed => 8, e_lost => 36 }, 2, 4))[0], 'fail', 'but not more');
+	is((call('judge', { %ok, e_new_unreachable => 21 }, 2, 4))[0], 'fail', 'catastrophic in-memory loss of the rows inserted after the restart');
+	is((call('judge', { %ok, e_ran => 0, e_lost => 500 }, 2, 4))[0], 'ok', 'ignored when phase E did not run');
+	my $c = { checked => 10, unreachable => 0, narrow => 0, new_inserted => 10, new_unreachable => 0, regressed => 1, restarted_again => 1,
+		rs_new_checked => 10, rs_new_unreachable => 0, rs_old_checked => 10, rs_old_unreachable => 0, e_ran => 1, e_inserted => 10, e_pool => 20, e_lost => 2 };
+	like(call('summary_line', 'ok', 'test.t', 'EUCLIDEAN', 10, 'index', $c, 0.2, ''), qr/\| inserting again after it: 10 inserted, 2 of 20 earlier rows lost \(before the restart: 1\)/, 'summary shows phase E');
+}
+
 # --- summary_line with phase D ---------------------------------------------------
 {
 	my $c = { checked => 10, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 10,
@@ -198,6 +220,25 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 		'one line with the counters');
 	$c->{unreachable} = 3;
 	like(call('summary_line', 'fail', 'test.t', 'COSINE', 10, 'index', $c, 0.2, '3 restarted row(s) unreachable'), qr/^VectorRestartCheck FAIL .* -- 3 restarted row\(s\) unreachable$/, 'failure reason appended');
+}
+
+# --- insert_damage / the verdict on a refused INSERT -------------------------------
+{
+	like(call('insert_damage', 1022, "Can't write; duplicate key in table 'vidx_small'"), qr/duplicate key/, 'ER_DUP_KEY on the vector table is index damage');
+	like(call('insert_damage', 1712, 'Index vidx_small is corrupted'), qr/corrupted/, 'ER_INDEX_CORRUPT is index damage');
+	like(call('insert_damage', 9999, 'Index t is corrupted'), qr/corrupted/, 'the message alone is enough');
+	is(call('insert_damage', 1062, "Duplicate entry '5' for key 'PRIMARY'"), undef, 'a user unique-key violation is not index damage');
+	is(call('insert_damage', 1114, "The table 't' is full"), undef, 'a full table (memory cap) is not index damage');
+	is(call('insert_damage', 0, ''), undef, 'no error: nothing');
+	is(call('insert_damage', undef, undef), undef, 'undef error: nothing');
+	my $base = { checked => 100, unreachable => 0, narrow => 0, new_inserted => 0, new_unreachable => 0, regressed => 0 };
+	is((call('judge', { %$base }, 2, 8))[0], 'ok', 'a skipped insert phase with no error code is no failure');
+	my ($v, $why) = call('judge', { %$base, b_insert_damage => "Can't write; duplicate key in table 't'" }, 2, 8);
+	is($v, 'fail', 'a duplicate-key INSERT after the crash recovery fails the table');
+	like($why, qr/after the crash recovery failed with a vector-index error/, 'and says when');
+	($v, $why) = call('judge', { %$base, e_insert_damage => 'Index t is corrupted' }, 2, 8);
+	is($v, 'fail', 'a corruption error on the INSERT after the clean restart fails the table');
+	like($why, qr/after the clean restart failed with a vector-index error: Index t is corrupted/, 'and says when');
 }
 
 done_testing();
