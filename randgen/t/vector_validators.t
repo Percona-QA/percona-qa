@@ -20,6 +20,7 @@ use lib '../lib';
 
 use Test::More;
 
+use GenTest::Constants;
 use GenTest::VectorQuery;
 use GenTest::Validator::VectorHintHonoured;
 use GenTest::Validator::VectorAnnEquivalence;
@@ -291,6 +292,41 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is($skip->("-> Vector index search on t using vk  (cost=1 rows=3)", "SELECT 1 LIMIT 5"), 0, 'a plan without a table scan is never skipped');
 	is($skip->(undef, "SELECT 1 LIMIT 5"), 0, 'no EXPLAIN text: not skipped');
 	is($skip->($scan1, "SELECT id FROM t"), 0, 'no LIMIT: not skipped');
+}
+
+# --- probe_rows + VectorAnnExplain on a dead connection (2026-11-02) ------------------------------------------------------------
+# CrashRecovery SIGKILLs the server at the end of every run while workers are mid-query.  A probe that dies with its connection can return [] (error
+# raised while fetching), which is true in Perl; VectorAnnExplain read the empty plan as "index not used" and failed 5 of 16 clean-build trials.
+{
+	package FakeDbh;
+	sub new { my ($c, %a) = @_; return bless { rows => $a{rows}, err => $a{err}, die => $a{die} }, $c }
+	sub selectall_arrayref { my $s = shift; die "boom\n" if $s->{die}; return $s->{rows} }
+	sub err { return $_[0]->{err} }
+	package FakeResult;
+	sub new { my ($c, $q) = @_; return bless { q => $q }, $c }
+	sub query { return $_[0]->{q} }
+	package FakeExecutor;
+	sub new { my ($c, $d) = @_; return bless { dbh => $d }, $c }
+	sub dbh { return $_[0]->{dbh} }
+	package main;
+
+	my $pr = \&GenTest::VectorQuery::probe_rows;
+	my $plan = [['-> Limit: 3 row(s)  (cost=1 rows=3)'], ['    -> Vector index search on t using vk  (cost=1 rows=3)']];
+	is_deeply($pr->(FakeDbh->new(rows => $plan), 'EXPLAIN x'), $plan, 'a normal plan comes back unchanged');
+	is($pr->(FakeDbh->new(rows => undef), 'EXPLAIN x'), undef, 'undef result: probe failed');
+	is($pr->(FakeDbh->new(rows => []), 'EXPLAIN x'), undef, 'empty result for EXPLAIN: probe failed, [] is not a plan');
+	is_deeply($pr->(FakeDbh->new(rows => []), 'SELECT 1', 1), [], 'empty result is legitimate when the caller says so (ANN SELECT on an empty table)');
+	is($pr->(FakeDbh->new(rows => $plan, err => 2013), 'EXPLAIN x'), undef, 'rows plus a DBI error: probe failed');
+	is($pr->(FakeDbh->new(rows => [], err => 2013), 'SELECT 1', 1), undef, 'a DBI error is a failure even when empty is allowed');
+	is($pr->(FakeDbh->new(die => 1), 'EXPLAIN x'), undef, 'an exception inside the probe is contained');
+
+	my $q = "SELECT id FROM vidx_small $V /* ExpectVectorAnn */";
+	my $v = sub { my $d = shift; return GenTest::Validator::VectorAnnExplain->validate([FakeExecutor->new($d)], [FakeResult->new($q)]) };
+	is($v->(FakeDbh->new(rows => [])), STATUS_WONT_HANDLE, 'VectorAnnExplain: EXPLAIN returned nothing (server killed under the worker): no verdict');
+	is($v->(FakeDbh->new(rows => undef, err => 2013)), STATUS_WONT_HANDLE, 'VectorAnnExplain: EXPLAIN failed with a lost connection: no verdict');
+	is($v->(FakeDbh->new(rows => $plan)), STATUS_OK, 'VectorAnnExplain: index used as expected: still OK');
+	is($v->(FakeDbh->new(rows => [['-> Limit: 3 row(s)  (cost=900 rows=3)'], ['    -> Table scan on vidx_small  (cost=900 rows=800)']])),
+		STATUS_ENVIRONMENT_FAILURE, 'VectorAnnExplain: a real missed index (800-row scan) is still a failure');
 }
 
 

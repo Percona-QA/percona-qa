@@ -183,6 +183,19 @@ sub helper_dbh {
 	return $dbh;
 }
 
+# Run a validator's own probe (EXPLAIN, a snapshot read) and return its rows, or undef when the probe did not really run.  A probe that dies with its
+# connection can hand back [] instead of undef (the error comes while rows are fetched), and [] is true in Perl, so `unless ($rows)` does not catch
+# it; the validator then reads "no rows" as a verdict (the end-of-run kill by CrashRecovery turned that into a false STATUS_ENVIRONMENT_FAILURE in
+# VectorAnnExplain, 2026-11-02: 5 of 16 clean-build trials).  $allow_empty is for a probe whose empty answer is legitimate (an ANN SELECT on an
+# empty table); EXPLAIN never is empty.
+sub probe_rows {
+	my ($dbh, $sql, $allow_empty) = @_;
+	my $rows = eval { $dbh->selectall_arrayref($sql) };
+	return undef if $@ || !$rows || $dbh->err;
+	return undef if !$allow_empty && !@$rows;
+	return $rows;
+}
+
 # Names of the vector indexes on [schema.]table whose column is $column.
 sub vector_index_names {
 	my ($dbh, $schema, $table, $column) = @_;

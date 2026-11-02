@@ -281,14 +281,14 @@ sub validate {
 		$dbh->do("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
 		return skip('cannot start snapshot') unless $dbh->do("START TRANSACTION WITH CONSISTENT SNAPSHOT");
 
-		my $plan = $dbh->selectall_arrayref("EXPLAIN $ann_sql");
+		my $plan = GenTest::VectorQuery::probe_rows($dbh, "EXPLAIN $ann_sql");
 		if (!$plan) { $dbh->do("ROLLBACK"); return skip('explain failed'); }
 		if (join("\n", map { join(' ', map { $_ // '' } @$_) } @$plan) !~ m{\Q$index_used_text\E}io) {
 			$dbh->do("ROLLBACK");
 			return skip('plan did not use the vector index');
 		}
-		$ann_rows = $dbh->selectall_arrayref($ann_sql);
-		$exact_rows = $ann_rows ? $dbh->selectall_arrayref($exact_sql) : undef;
+		$ann_rows = GenTest::VectorQuery::probe_rows($dbh, $ann_sql, 1);
+		$exact_rows = $ann_rows ? GenTest::VectorQuery::probe_rows($dbh, $exact_sql, 1) : undef;
 		$dbh->do("ROLLBACK");
 	}
 	return skip('helper query error') unless $ann_rows && $exact_rows;

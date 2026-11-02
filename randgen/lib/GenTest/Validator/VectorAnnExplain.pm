@@ -64,6 +64,7 @@ use GenTest::VectorQuery;
 
 my $index_used_text = 'Vector index search';
 my $skipped = 0;
+my $probe_failed = 0;
 
 # The optimizer only chooses the vector index when its row estimate for the table exceeds the LIMIT (select_limit < table_records),
 # and for a table that was just created, truncated or is tiny that estimate is volatile (rows=1 right after a TRUNCATE).  A plain table
@@ -97,7 +98,14 @@ sub validate {
 
 	my $known_bug = ($query =~ m{/\*\s*KnownBug=([\w.-]+)\s*\*/}sio) ? $1 : undef;
 
-	my $explain_rows = $executor->dbh()->selectall_arrayref("EXPLAIN $query");
+	# The probe itself failed (dropped table, deadlock, or the server was killed under the worker: CrashRecovery does that at the end of every
+	# run): there is no plan to judge, so no verdict.  A real crash is the Crash reporter's finding, not this validator's.
+	my $explain_rows = GenTest::VectorQuery::probe_rows($executor->dbh(), "EXPLAIN $query");
+	unless ($explain_rows) {
+		$probe_failed++;
+		say("VectorAnnExplain: no verdict, the EXPLAIN did not run ($probe_failed so far)") if $probe_failed == 1 || $probe_failed % 500 == 0;
+		return STATUS_WONT_HANDLE;
+	}
 	my $explain_text = join("\n", map { join(' ', map { $_ // '' } @$_) } @$explain_rows);
 
 	my $used = ($explain_text =~ m{\Q$index_used_text\E}sio) ? 1 : 0;

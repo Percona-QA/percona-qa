@@ -146,7 +146,7 @@ sub validate {
 	my @vk = GenTest::VectorQuery::vector_index_names($dbh, $schema, $ann->{table}, $ann->{column});
 	unless (@vk == 1) { tally('skip_no_unique_vector_index'); return STATUS_WONT_HANDLE; }
 
-	my $explain_rows = $dbh->selectall_arrayref("EXPLAIN $query");
+	my $explain_rows = GenTest::VectorQuery::probe_rows($dbh, "EXPLAIN $query");
 	unless ($explain_rows) { tally('skip_explain_error'); return STATUS_WONT_HANDLE; }	# e.g. dropped table, deadlock
 	my $explain_text = join("\n", map { join(' ', map { $_ // '' } @$_) } @$explain_rows);
 	my $used = ($explain_text =~ m{\Q$index_used_text\E}io) ? 1 : 0;

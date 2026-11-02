@@ -1,0 +1,203 @@
+# Copyright (C) 2026 Percona LLC and/or its affiliates.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+
+# Server-less unit tests for the pure helpers of GenTest::Reporter::VectorRestartCheck (does the HNSW graph survive a restart).
+# Run: perl t/vector_restart_check.t   (from the randgen root)
+
+use strict;
+use lib 'lib';
+use lib '../lib';
+
+use Test::More;
+
+use GenTest::Reporter::VectorRestartCheck;
+
+my $R = 'GenTest::Reporter::VectorRestartCheck';
+sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name"; return $c->(@_); }
+
+# --- parse_table_list ------------------------------------------------------------
+{
+	is_deeply([ call('parse_table_list', undef) ], [], 'no list');
+	is_deeply([ call('parse_table_list', 'a,db2.b') ], [ [ 'test', 'a' ], [ 'db2', 'b' ] ], 'schema defaults to test');
+	is_deeply([ call('parse_table_list', 'ok,bad name,x;drop table t,1abc,a.b.c') ], [ [ 'test', 'ok' ] ],
+		'anything that is not [schema.]identifier is dropped (these names go into SQL)');
+}
+
+# --- parse_metric ------------------------------------------------------------------
+{
+	is(call('parse_metric', 'KEY `vk` (`v`) /*!80000 TYPE hnsw (M = 8) */'), 'EUCLIDEAN', 'no metric given: euclidean');
+	is(call('parse_metric', 'VECTOR KEY `vk` (`v`) TYPE hnsw (M = 8, metric = cosine)'), 'COSINE', 'cosine');
+	is(call('parse_metric', "VECTOR KEY vk (v) TYPE hnsw (M=8, METRIC = 'COSINE')"), 'COSINE', 'case and quotes');
+	is(call('parse_metric', 'VECTOR KEY vk (v) TYPE hnsw (metric = euclidean)'), 'EUCLIDEAN', 'explicit euclidean');
+	is(call('parse_metric', 'VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`cosine`)'), 'COSINE',
+		'the form SHOW CREATE TABLE really prints: both names backticked (the first version missed this and probed every cosine index as euclidean)');
+	is(call('parse_metric', 'VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `metric`=`euclidean`)'), 'EUCLIDEAN', 'backticked euclidean');
+	is(call('parse_metric', 'VECTOR KEY vk (v) TYPE hnsw (metric = dot)'), undef, 'a metric with no probe query: undef');
+	is(call('parse_metric', undef), undef, 'undef in, undef out');
+}
+
+# --- parse_dim ---------------------------------------------------------------------
+{
+	is(call('parse_dim', 'vector(4)'), 4, 'vector(4)');
+	is(call('parse_dim', 'VECTOR(2500)'), 2500, 'case');
+	is(call('parse_dim', 'varchar(32)'), undef, 'not a vector');
+	is(call('parse_dim', undef), undef, 'undef');
+}
+
+# --- sample_ids ------------------------------------------------------------------
+{
+	my @ids = (1 .. 10);
+	is_deeply([ call('sample_ids', \@ids, 20) ], \@ids, 'fewer rows than the cap: all of them');
+	is_deeply([ call('sample_ids', \@ids, 10) ], \@ids, 'exactly the cap: all of them');
+	my @s = call('sample_ids', [ 1 .. 1000 ], 5);
+	is(scalar @s, 5, 'capped');
+	is($s[0], 1, 'first row always included');
+	is($s[-1], 1000, 'last row always included (the newest rows are where a lost counter shows)');
+	is_deeply([ sort { $a <=> $b } @s ], \@s, 'original order kept');
+	is_deeply([ call('sample_ids', [ 7, 8, 9 ], 1) ], [ 7 ], 'cap 1: the first');
+	my %seen; my @t = call('sample_ids', [ 1 .. 12 ], 11);
+	is(scalar(grep { $seen{$_}++ } @t), 0, 'no duplicates when the stride is close to 1');
+}
+
+# --- lcg / random_vector_text --------------------------------------------------------
+{
+	my ($a, $b) = ({ s => 7 }, { s => 7 });
+	is_deeply([ map { call('lcg', $a) } 1 .. 5 ], [ map { call('lcg', $b) } 1 .. 5 ], 'same seed, same sequence (RQG runs must reproduce)');
+	my $x = { s => 1 };
+	my @v = map { call('lcg', $x) } 1 .. 200;
+	is(scalar(grep { $_ < 0 || $_ >= 1 } @v), 0, 'always in [0,1)');
+	my ($st1, $st2) = ({ s => 5 }, { s => 5 });
+	is(call('random_vector_text', 4, $st1), call('random_vector_text', 4, $st2), 'same seed, same vector');
+	like(call('random_vector_text', 4, { s => 9 }), qr/^\[(-?\d+\.\d{5},){3}-?\d+\.\d{5}\]$/, '4 components, bracketed');
+	is(scalar(split /,/, call('random_vector_text', 384, { s => 3 })), 384, '384 components');
+	my %distinct = map { call('random_vector_text', 4, { s => $_ }) => 1 } 1 .. 50;
+	ok(keys %distinct > 45, 'different seeds give different vectors');
+}
+
+# --- tolerance -------------------------------------------------------------------
+{
+	is(call('tolerance', 100, 4), 1, 'ordinary table, 100 rows: 1% = 1');
+	is(call('tolerance', 1500, 384), 15, 'ordinary table, 1500 rows: 15');
+	is(call('tolerance', 3, 4), 1, 'never below 1');
+	is(call('tolerance', 0, 4), 1, 'zero rows: still 1');
+	is(call('tolerance', 100, 3000), 10, 'dimension above 1000: 10% (random high-dimension vectors leave orphans without any restart)');
+	is(call('tolerance', 100, 1000), 1, 'exactly 1000 is still ordinary');
+	is(call('tolerance', 100, undef), 1, 'unknown dimension: ordinary');
+}
+
+# --- tolerance_mem ---------------------------------------------------------------
+{
+	is(call('tolerance_mem', 100), 20, 'a fifth of 100');
+	is(call('tolerance_mem', 5), 3, 'floor of 3');
+	is(call('tolerance_mem', 0), 3, 'zero rows: 3');
+	is(call('tolerance_mem', 1500), 300, 'a fifth of 1500');
+}
+
+# --- judge -----------------------------------------------------------------------
+{
+	my %ok = (checked => 1000, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 1000);
+	is_deeply([ call('judge', { %ok }, 2, 4) ], [ 'ok', '' ], 'clean');
+	is((call('judge', { %ok, unreachable => 10 }, 2, 4))[0], 'ok', 'ordinary: 10 of 1000 restarted rows is within the 1% tolerance');
+	my ($v, $why) = call('judge', { %ok, unreachable => 11 }, 2, 4);
+	is($v, 'fail', '11 of 1000 > 1%');
+	like($why, qr/11 of 1000 restarted row\(s\) unreachable \(allowed 10\)/, 'and says how many were allowed');
+	is((call('judge', { %ok, new_unreachable => 1 }, 2, 4))[0], 'ok', 'one new row of 100 is tolerated (floor 1)');
+	is((call('judge', { %ok, new_unreachable => 20 }, 2, 4))[0], 'ok', 'in memory (phase B): up to a fifth of the new rows may be unreachable on a clean server (clustered data, measured 6 of 100)');
+	is((call('judge', { %ok, new_unreachable => 21 }, 2, 4))[0], 'fail', 'more than a fifth is catastrophic (a label reissued over a live node)');
+	is((call('judge', { %ok, regressed => 2 }, 2, 4))[0], 'ok', '2 old rows lost of 1000: tolerated (1% = 10)');
+	is((call('judge', { %ok, regressed => 200 }, 2, 4))[0], 'ok', 'in memory (phase C): 200 of 1000 old rows is still within a fifth');
+	is((call('judge', { %ok, regressed => 201 }, 2, 4))[0], 'fail', '201 of 1000 old rows lost after the inserts: fail');
+	is((call('judge', { %ok, new_unreachable => 7, regressed => 6, old_checked => 106, unreachable => 1, checked => 106 }, 2, 3000))[0], 'ok',
+		'the measured clean-binary noise of vx_offpage_vec (3000-d: 7 of 100 new rows, 6 of 106 old rows, 1 restarted) passes');
+	is((call('judge', { %ok, new_unreachable => 21 }, 2, 3000))[0], 'fail', 'but 21 of 100 new rows fails even there');
+	is((call('judge', { %ok, narrow => 3 }, 2, 4))[0], 'ok', '3 narrow misses: tolerated (floor of 3)');
+	is((call('judge', { %ok, narrow => 20 }, 2, 4))[0], 'ok', '20 of 1000 = 2%: tolerated');
+	is((call('judge', { %ok, narrow => 21 }, 2, 4))[0], 'fail', '21 of 1000 > 2%: fail');
+	is((call('judge', { %ok, checked => 10, narrow => 4, old_checked => 10 }, 2, 4))[0], 'fail', 'small table: 4 narrow misses exceed the floor of 3');
+	is((call('judge', { %ok, checked => 1000, narrow => 50 }, 10, 4))[0], 'ok', 'the narrow percentage is a parameter');
+	($v, $why) = call('judge', { %ok, unreachable => 500, new_unreachable => 60, regressed => 400 }, 2, 4);
+	like($why, qr/500 of 1000 restarted.*60 of 100 new.*400 old/, 'all reasons are listed (persistence damage looks like this)');
+}
+
+# --- judge: phase D (after the clean restart) ------------------------------------
+{
+	my %ok = (checked => 1000, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 1000,
+		restarted_again => 1, rs_new_checked => 100, rs_new_unreachable => 0, rs_old_checked => 1000, rs_old_unreachable => 0);
+	is((call('judge', { %ok }, 2, 4))[0], 'ok', 'clean after the restart too');
+	is((call('judge', { %ok, rs_new_unreachable => 1 }, 2, 4))[0], 'ok', 'one inserted row lost by the restart: within the floor of 1');
+	my ($v, $why) = call('judge', { %ok, rs_new_unreachable => 98 }, 2, 4);
+	is($v, 'fail', 'neighbors_not_persisted / persist_label_as_base_pk look like this: nearly every inserted row lost');
+	like($why, qr/98 of 100 rows inserted by the check cannot be found after a clean restart \(allowed 1\)/, 'and the reason names the phase');
+	($v, $why) = call('judge', { %ok, rs_old_unreachable => 400 }, 2, 4);
+	is($v, 'fail', 'old rows lost by the restart fail');
+	like($why, qr/400 of 1000 rows that were found before cannot be found after a clean restart/, 'reason');
+	is((call('judge', { %ok, rs_new_unreachable => 7, rs_old_unreachable => 6, rs_old_checked => 106 }, 2, 3000))[0], 'fail',
+		'phase D is differential (only rows found in memory before the restart are asked about): high dimension is no excuse, 7 of 100 lost by the restart fail');
+	is((call('judge', { %ok, rs_new_unreachable => 1 }, 2, 3000))[0], 'ok', 'but the floor of 1 still applies');
+	# persist_level_minus_one: after the clean restart every probe errors, so nothing is "checked" -- that used to pass vacuously (0/0 checked).
+	($v, $why) = call('judge', { %ok, rs_asked => 1100, rs_errored => 1100, rs_new_checked => 0, rs_old_checked => 0 }, 2, 4);
+	is($v, 'fail', 'every probe erroring after the restart is a failure, not "nothing checked"');
+	like($why, qr/1100 of 1100 probes failed with a statement error after a clean restart \(allowed 11\)/, 'reason names the errors');
+	is((call('judge', { %ok, rs_asked => 1100, rs_errored => 11 }, 2, 4))[0], 'ok', 'a few errors within the 1% floor are tolerated');
+	is((call('judge', { %ok, rs_asked => 1100, rs_errored => 12 }, 2, 4))[0], 'fail', 'one more than allowed fails');
+	is((call('judge', { %ok, rs_asked => 1100, rs_errored => 1100, restarted_again => 0 }, 2, 4))[0], 'ok', 'ignored when no clean restart happened');
+	my %no = (%ok, restarted_again => 0, rs_new_checked => 0, rs_old_checked => 0, rs_new_unreachable => 50);
+	is((call('judge', { %no }, 2, 4))[0], 'ok', 'counters are ignored when no clean restart happened (VECTOR_RESTART_CLEAN_RESTART=0)');
+}
+
+# --- summary_line with phase D ---------------------------------------------------
+{
+	my $c = { checked => 10, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 10,
+		restarted_again => 1, rs_new_checked => 100, rs_new_unreachable => 3, rs_old_checked => 10, rs_old_unreachable => 0 };
+	like(call('summary_line', 'fail', 't.x', 'EUCLIDEAN', 10, 'index', $c, 0.5, 'why'),
+		qr/old rows regressed 0 \| after a clean restart: new rows 3\/100 unreachable, old rows 0\/10 unreachable \[0\.5s\] -- why$/, 'phase D counters shown');
+}
+
+# --- fill_value / insert_plan ----------------------------------------------------
+{
+	is(call('fill_value', 'int'), '0', 'int');
+	is(call('fill_value', 'VARCHAR'), "'rst'", 'varchar, case-insensitive');
+	is(call('fill_value', 'datetime'), "'2000-01-01 00:00:00'", 'datetime');
+	is(call('fill_value', 'json'), "CAST('{}' AS JSON)", 'json');
+	is(call('fill_value', 'enum'), undef, 'enum: unknown, undef');
+	is(call('fill_value', 'geometry'), undef, 'geometry: unknown, undef');
+
+	# [name, data_type, is_nullable, column_default, extra]
+	my $plain = [ [ 'id', 'bigint', 'NO', undef, 'auto_increment' ], [ 'label', 'varchar', 'YES', undef, '' ], [ 'v', 'vector', 'NO', undef, '' ] ];
+	is_deeply(call('insert_plan', $plain, 'v', 'id'), { v => 'VEC' }, 'auto-increment pk and a nullable column are left out');
+
+	my $label_not_null = [ [ 'id', 'bigint', 'NO', undef, 'auto_increment' ], [ 'label', 'varchar', 'NO', undef, '' ], [ 'v', 'vector', 'NO', undef, '' ] ];
+	is_deeply(call('insert_plan', $label_not_null, 'v', 'id'), { v => 'VEC', label => "'rst'" }, 'NOT NULL without default is filled (this was the vx_sift / vx_stream skip)');
+
+	my $manual_pk = [ [ 'id', 'bigint', 'NO', undef, '' ], [ 'v', 'vector', 'NO', undef, '' ] ];
+	is_deeply(call('insert_plan', $manual_pk, 'v', 'id'), { v => 'VEC', id => 'PK' }, 'a pk that does not auto-increment is marked PK (the vx_cos_l2 / vxs_ skip)');
+
+	my $has_default = [ [ 'id', 'bigint', 'NO', undef, 'auto_increment' ], [ 'k', 'int', 'NO', '0', '' ], [ 'v', 'vector', 'NO', undef, '' ] ];
+	is_deeply(call('insert_plan', $has_default, 'v', 'id'), { v => 'VEC' }, 'a column with a default is left out');
+
+	my $generated = [ [ 'id', 'bigint', 'NO', undef, 'auto_increment' ], [ 'g', 'int', 'NO', undef, 'VIRTUAL GENERATED' ], [ 'v', 'vector', 'NO', undef, '' ] ];
+	is_deeply(call('insert_plan', $generated, 'v', 'id'), { v => 'VEC' }, 'a generated column is left out');
+
+	my $odd = [ [ 'id', 'bigint', 'NO', undef, 'auto_increment' ], [ 'e', 'enum', 'NO', undef, '' ], [ 'v', 'vector', 'NO', undef, '' ] ];
+	is(call('insert_plan', $odd, 'v', 'id'), undef, 'a required column of an unknown type: no plan');
+}
+
+# --- summary_line ----------------------------------------------------------------
+{
+	my $c = { checked => 412, unreachable => 0, narrow => 1, new_inserted => 100, new_unreachable => 0, regressed => 0 };
+	my $line = call('summary_line', 'ok', 'test.vidx_small', 'EUCLIDEAN', 412, 'index', $c, 1.44, '');
+	like($line, qr/^VectorRestartCheck OK test\.vidx_small metric=EUCLIDEAN rows=412 plan=index \| restarted: checked=412 unreachable=0 narrow=1 \| new rows: 100 inserted, 0 unreachable \| old rows regressed 0 \[1\.4s\]$/,
+		'one line with the counters');
+	$c->{unreachable} = 3;
+	like(call('summary_line', 'fail', 'test.t', 'COSINE', 10, 'index', $c, 0.2, '3 restarted row(s) unreachable'), qr/^VectorRestartCheck FAIL .* -- 3 restarted row\(s\) unreachable$/, 'failure reason appended');
+}
+
+done_testing();
