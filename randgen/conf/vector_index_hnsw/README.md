@@ -846,6 +846,45 @@ found it. It is PS-11780's mechanism, so the assertion is now `KnownBug=PS-11780
 replaced by a no-op the second verdict fails as often as the first. Scope: duplicates plus deletes (PS-11780), not the gradual loss under
 UPDATE/DELETE on distinct vectors (PS-11823, see the Family 14 reporter).
 
+## Structured data shapes and the own-vector sweep (Family 15)
+
+Every family above feeds the index either uniform noise or, in `init_stream.sql`, 20 tight clusters and 50 duplicated points. None of the
+unreachable-node bugs found so far needs noise: PS-11828 needs the regular `RAND(n + i)` pattern, PS-11780 needs clusters or duplicates, and PS-11888
+needs a line filled by several threads at once. The oracles that exist also look at answers, not at whether a row can be found at all: the
+reporter's reachability probe samples 40 rows once per interval, which cannot see a loss of 0.2%. This family adds the shapes and a full sweep.
+
+Pieces, all additive (nothing in the default mix changed):
+- `conf/vector_index_hnsw/init_shapes.sql` -- standalone init (use with `--skip-gendata`): `vx_shape_ticket` (8-d, row n has component i = `RAND(n + i)`,
+  exactly the PS-11828 table, M = 16, 2000 seed rows), `vx_shape_line` (4-d, row n = base + n * 0.0007 * direction, evenly spaced points on one line,
+  M = 16, 2000 seed rows) and `vx_shape_ctr`, a counter per table. Same columns as `init_stream.sql` (`id`, `label`, `v`), so `VectorRecallDrift` works unchanged.
+- `conf/vector_index_hnsw/mix_shapes.yy` -- `--redefine` mix: `shape_insert_line` / `shape_insert_ticket` take a block of 32 consecutive positions from the
+  counter table (`UPDATE ... SET n = LAST_INSERT_ID(n + 32)`, then one `INSERT ... SELECT` of those positions), so with `--threads` > 1 neighbouring blocks of
+  the same line are written by different threads at the same time (the PS-11888 pattern); `shape_ann_query` is the query traffic. Insert-only: every row of
+  both labels (`seed`, `s`) is a stable set, so it can be probed.
+- `lib/GenTest/Reporter/VectorOwnVectorSweep.pm` -- at the END of the run, for every row of each table in `VECTOR_OWN_TABLES` (default
+  `vx_shape_ticket,vx_shape_line`; `VECTOR_OWN_MAX_ROWS`, default 20000): `ORDER BY DISTANCE(v, <the row's own vector>) LIMIT 1` through the index, the
+  nearest must be at distance 0 (a row with the same vector is as good). Each miss is retried at `innodb_hnsw_ef_search = 100000` (found = the default
+  width was too narrow; not found = the graph cannot reach the node) and counted per `label`, so a row lost to LATER inserts (`seed`, the PS-11828 mechanism)
+  is told from a row lost as it was inserted (`s`, PS-11888). Status: `STATUS_ENVIRONMENT_FAILURE` for a table with misses that is not listed in
+  `VECTOR_OWN_EXPECT_MISS` (the known-bug list); a listed table with no misses prints `XPASS` (the bug looks fixed); `VECTOR_OWN_ENFORCE=0` only logs.
+  Unit tests: `t/vector_reporters.t`.
+
+```
+VECTOR_DRIFT_TABLES=vx_shape_ticket,vx_shape_line VECTOR_DRIFT_REACH_LABEL=s VECTOR_DRIFT_INTERVAL=30 perl runall-new.pl --basedir=<build> \
+  --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_shapes.yy --skip-gendata \
+  --post-gendata-sql=conf/vector_index_hnsw/init_shapes.sql --threads=4 --queries=100000000 --duration=180 \
+  --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift,VectorOwnVectorSweep --mtr-build-thread=<free thread>
+```
+Always pass `--queries=100000000`: RQG's default of 1000 per thread ends the run within a minute and `--duration` never applies.
+
+First result (release build of tree 5c30ac32877, 4 threads, 180 s): `vx_shape_ticket` 6000 rows, **10** rows cannot find themselves (ids 512, 513, 514,
+515, 1880, 4483, ...; 5 `seed`, 5 `s`), and `vx_shape_line` 7984 rows, **23** rows (all `s`, none found even at `ef_search = 100000`) -- the PS-11828 and
+PS-11888 losses. The sampling reporter saw neither (`reach=40/40`, line recall@10 = 1.000).
+
+The same idea in pstress: `--vector-shape-percent N` gives N% of the vector tables a structured shape (`line`, `lattice`, `clusters`, `dups`; normal-range
+values only, so the ANN probes can judge them), `--own-vector-probe N` is the per-row check, and the exactness probe's scratch tables are sometimes built
+from a shape and made large enough to lose nodes.
+
 ## COSINE indexes (PS-11618): `mix_cosine.yy` + `init_cosine.sql`
 
 PS-11618 lets a vector index use the COSINE metric (`VECTOR KEY ... TYPE hnsw (M = 8, metric = cosine)`). Until then every `'COSINE'` in the
@@ -1344,3 +1383,17 @@ Confirmed clean both ways: the transformer fired 51 real
 `PREPARE`/rebuild/`EXECUTE` cycles across a full-grammar, full-fixture
 run with zero mismatches after the fix; the dedicated rule verified clean
 via `--redefine` and within the same full run.
+
+## Accounting oracle — `VectorHandlerCounters` (PS-11933)
+
+`--validators=VectorHandlerCounters` checks that rows read through the vector index show up in the session's
+`Handler_read_*` status counters. For every single-table ANN query answered by the vector index it re-runs the query and
+its exact twin (`IGNORE INDEX`) in the same session and compares the counter movement: the twin must move the counters
+(control), and an ANN result of n rows must move them by at least n. Today the ANN search moves them by 0 (known bug
+PS-11933, same for `performance_schema.table_io_waits_summary_by_index_usage` and the userstat tables), so every
+decision is an XFAIL, logged and counted like the other known-bug checks (`GenTest::VectorQuery::known_bug_outcome`).
+When the bug is fixed the same queries become XPASS and the log says so after 25 in a row. Switches:
+`VECTOR_KNOWN_BUGS_STRICT=1` makes an XFAIL a failure (exit 110), `VECTOR_XPASS_FAIL=1` makes the XPASS streak one;
+a delta between 0 and n is logged as partial accounting. Handler counters are per session, so it is safe at
+`--threads>1`. Queries with `FOR UPDATE/SHARE`, joins, aliases or `GROUP BY` are not parsed as ANN queries and skipped.
+Smoke run (release build, 150 s, `--threads=1`): about 450 decisions, all XFAIL, 0 XPASS, 0 partial; strict mode exits 110.

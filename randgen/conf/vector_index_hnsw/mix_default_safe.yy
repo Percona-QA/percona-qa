@@ -98,6 +98,7 @@ query:
 	ddl_ix_visibility |
 	ddl_vk_rename |
 	ddl_vk_invisible_refused_check |
+	ddl_functional_vector_key_refused_check |
 	dml_ixp_insert | dml_ixp_insert |
 	dml_ixp_update |
 	dml_ixp_delete |
@@ -118,6 +119,7 @@ query:
 	dml_opt_dml | dml_opt_dml | dml_opt_dml |
 	ann_opt_limit_vs_size | ann_opt_limit_vs_size | ann_opt_limit_vs_size |
 	ann_opt_window | ann_opt_lateral | ann_opt_join_shapes | ann_opt_join_shapes |
+	ann_opt_outer_vector_ref | ann_opt_outer_vector_ref |
 	ann_opt_explain | ann_opt_toggles | ann_opt_oracle | ann_opt_oracle | ann_opt_view |
 	ann_opt_error_shapes | ann_opt_error_shapes | ann_opt_error_shapes |
 	dml_dup_dml | dml_dup_dml | dml_dup_dml | dml_dup_dml |

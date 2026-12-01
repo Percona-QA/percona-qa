@@ -35,5 +35,6 @@ $combinations = [
 	[
 		'--reporter=Backtrace,ErrorLog,QueryTimeout',
 		'--reporter=Backtrace,ErrorLog,QueryTimeout,CrashRecovery',
+		'--reporter=Backtrace,ErrorLog,QueryTimeout,CrashRecovery,VectorRestartCheck',
 	],
 ]

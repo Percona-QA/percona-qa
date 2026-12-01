@@ -118,6 +118,7 @@ query:
 	ddl_ix_visibility |
 	ddl_vk_rename |
 	ddl_vk_invisible_refused_check |
+	ddl_functional_vector_key_refused_check |
 	dml_ixp_insert | dml_ixp_insert |
 	dml_ixp_update |
 	dml_ixp_delete |
@@ -138,6 +139,7 @@ query:
 	dml_opt_dml | dml_opt_dml | dml_opt_dml |
 	ann_opt_limit_vs_size | ann_opt_limit_vs_size | ann_opt_limit_vs_size |
 	ann_opt_window | ann_opt_lateral | ann_opt_join_shapes | ann_opt_join_shapes |
+	ann_opt_outer_vector_ref | ann_opt_outer_vector_ref |
 	ann_opt_explain | ann_opt_toggles | ann_opt_oracle | ann_opt_oracle | ann_opt_view |
 	ann_opt_error_shapes | ann_opt_error_shapes | ann_opt_error_shapes |
 	dml_dup_dml | dml_dup_dml | dml_dup_dml | dml_dup_dml |
@@ -2696,6 +2698,21 @@ ddl_vk_invisible_refused_check:
 	ALTER TABLE vidx_small ALTER INDEX vk_small INVISIBLE |
 	ALTER TABLE vidx_scale ALTER INDEX vk_scale INVISIBLE ;
 
+# PS-12106 (fixed on release-9.7.4-4, 183befa1fa6): a FUNCTIONAL vector key crashed the server in my_error() -- prepare_key_column()
+# reported ER_INDEX_MUST_HAVE_COMPATIBLE_COLUMN, a two-argument message, through a handler that passes no arguments.  The fix is
+# the argument-less ER_VECTOR_FUNCTIONAL_INDEX ("Vector functional index is not supported.").  Every statement below must be
+# REFUSED with an error (never a crash, never a table left behind); the three spellings (VECTOR KEY ... TYPE hnsw, VECTOR INDEX
+# ... USING hnsw, ALTER) reach prepare_key_column() through different parsers.  Private per-thread table names: nothing here
+# may collide across threads, and the ALTER shape needs a table of its own.
+ddl_functional_vector_key_refused_check:
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, VECTOR KEY (( TO_VECTOR('[1,2,3]') )) USING hnsw ) ; DROP TABLE IF EXISTS $t" } |
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, VECTOR INDEX fi (( TO_VECTOR('[1,2,3]') )) USING hnsw ) ; DROP TABLE IF EXISTS $t" } |
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (( v )) USING hnsw ) ; DROP TABLE IF EXISTS $t" } |
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (( STRING_TO_VECTOR('[1,2,3,4]') )) TYPE hnsw (M = 8) ) ; DROP TABLE IF EXISTS $t" } |
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8), VECTOR KEY (( TO_VECTOR('[1,2,3,4]') )) USING hnsw ) ; DROP TABLE IF EXISTS $t" } |
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL ) ; ALTER TABLE $t ADD VECTOR KEY (( TO_VECTOR('[1,2,3,4]') )) USING hnsw ; DROP TABLE $t" } |
+	{ my $t = "vxf_" . abs($$); "DROP TABLE IF EXISTS $t ; CREATE TABLE $t ( id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL ) ; ALTER TABLE $t ADD VECTOR KEY (( v )) USING hnsw ; DROP TABLE $t" } ;
+
 dml_ixp_insert:
 	INSERT INTO vx_idx_probe (label, v) VALUES ( 'row', STRING_TO_VECTOR(_vec4) ) ;
 
@@ -2947,6 +2964,23 @@ ann_opt_lateral:
 	SELECT s.x, l.id FROM ( SELECT 1 AS x UNION ALL SELECT 2 ) s, LATERAL ( SELECT id FROM vx_opt_a ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit ) l |
 	SELECT a.id, l.id FROM vx_opt_a a LEFT JOIN LATERAL ( SELECT id FROM vx_opt_b WHERE vx_opt_b.k = a.k ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) l ON TRUE WHERE a.id <= _digit |
 	SELECT a.id, ( SELECT id FROM vx_opt_b WHERE vx_opt_b.c = a.c ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) AS nearest FROM vx_opt_a a WHERE a.id <= _digit ;
+
+# PS-12110 (fixed on release-9.7.4-4, b49a688c063): add_vector_keys() dereferenced NULL for ORDER BY DISTANCE(outer.v, ...) inside
+# a subquery -- the vector column belongs to a table OUTSIDE the join being optimized.  ann_opt_lateral above only ever puts the
+# ordered table's OWN vector column in DISTANCE(); every shape here puts the OUTER table's vector column there: as the first
+# argument, as the second, mixed with the inner table's own column, with the ordered table having its own vector index (vx_opt_b)
+# and with it having none (a derived table), in scalar / WHERE / EXISTS / IN / LATERAL / join-condition position.
+# Crash-oriented like its neighbours: the server must stay up and answer (any error is logged and the run goes on).
+ann_opt_outer_vector_ref:
+	SELECT a.id, ( SELECT b.id FROM vx_opt_b b ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) AS nearest FROM vx_opt_a a WHERE a.id <= _digit |
+	SELECT a.id FROM vx_opt_a a WHERE ( SELECT b.id FROM vx_opt_b b ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) AND a.id <= _tinyint_unsigned |
+	SELECT a.id FROM vx_opt_a a WHERE EXISTS ( SELECT 1 FROM vx_opt_b b ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'COSINE') LIMIT 1 ) AND a.id <= _digit |
+	SELECT a.id FROM vx_opt_a a WHERE a.id IN ( SELECT b.id FROM vx_opt_b b WHERE b.k = a.k ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') ) AND a.id <= _digit |
+	SELECT a.id, l.id FROM vx_opt_a a, LATERAL ( SELECT b.id FROM vx_opt_b b ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 3 ) l WHERE a.id <= _digit |
+	SELECT a.id, ( SELECT b.id FROM vx_opt_b b ORDER BY DISTANCE(a.v, b.v, 'EUCLIDEAN') LIMIT 1 ) AS nearest FROM vx_opt_a a WHERE a.id <= _digit |
+	SELECT a.id, ( SELECT x.n FROM ( SELECT 1 AS n UNION ALL SELECT 2 ) x ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) AS pick FROM vx_opt_a a WHERE a.id <= _digit |
+	SELECT a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.k = a.k WHERE a.id <= _digit AND b.id = ( SELECT c.id FROM vx_opt_a c ORDER BY DISTANCE(b.v, a.v, 'EUCLIDEAN') LIMIT 1 ) |
+	EXPLAIN SELECT a.id, ( SELECT b.id FROM vx_opt_b b ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT 1 ) AS nearest FROM vx_opt_a a ;
 
 ann_opt_join_shapes:
 	SELECT STRAIGHT_JOIN a.id FROM vx_opt_a a JOIN vx_opt_b b ON b.k = a.k ORDER BY DISTANCE(a.v, STRING_TO_VECTOR(_vec4), 'EUCLIDEAN') LIMIT _opt_limit |
