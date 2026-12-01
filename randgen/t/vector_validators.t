@@ -301,6 +301,7 @@ is(fam(undef), 0, 'no table name: not in the family');
 	package FakeDbh;
 	sub new { my ($c, %a) = @_; return bless { rows => $a{rows}, err => $a{err}, die => $a{die} }, $c }
 	sub selectall_arrayref { my $s = shift; die "boom\n" if $s->{die}; return $s->{rows} }
+	sub quote { return "'$_[1]'" }
 	sub err { return $_[0]->{err} }
 	package FakeResult;
 	sub new { my ($c, $q) = @_; return bless { q => $q }, $c }
@@ -327,6 +328,38 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is($v->(FakeDbh->new(rows => $plan)), STATUS_OK, 'VectorAnnExplain: index used as expected: still OK');
 	is($v->(FakeDbh->new(rows => [['-> Limit: 3 row(s)  (cost=900 rows=3)'], ['    -> Table scan on vidx_small  (cost=900 rows=800)']])),
 		STATUS_ENVIRONMENT_FAILURE, 'VectorAnnExplain: a real missed index (800-row scan) is still a failure');
+}
+
+
+# --- VectorAnnExplain: the key is being rebuilt by another connection (ddl_churn_small, 2026-12-01) ---------------------------------
+{
+	package SeqDbh;   # answers by SQL text; EXPLAIN replies come from a queue so a second EXPLAIN can differ from the first
+	sub new { my ($c, %a) = @_; return bless { explains => [@{$a{explains}}], key => $a{key}, n_key => 0 }, $c }
+	sub quote { my ($s, $v) = @_; return "'$v'" }
+	sub err { return undef }
+	sub selectall_arrayref {
+		my ($s, $sql) = @_;
+		if ($sql =~ /^EXPLAIN/) { return @{$s->{explains}} > 1 ? shift @{$s->{explains}} : $s->{explains}->[0] }
+		if ($sql =~ /information_schema\.statistics/) { $s->{n_key}++; return $s->{key} eq 'die' ? undef : [[$s->{key}]] }
+		return undef;
+	}
+	package main;
+	my $scan = [['-> Limit: 3 row(s)  (cost=900 rows=3)'], ['    -> Table scan on vidx_small  (cost=900 rows=800)']];
+	my $hit  = [['-> Limit: 3 row(s)  (cost=1 rows=3)'], ['    -> Vector index search on vidx_small using vk_small  (cost=1 rows=3)']];
+	my $q = "SELECT id FROM vidx_small $V /* ExpectVectorAnn */";
+	my $run = sub { my ($d, $query) = @_; return GenTest::Validator::VectorAnnExplain->validate([FakeExecutor->new($d)], [FakeResult->new($query // $q)]) };
+
+	is($run->(SeqDbh->new(explains => [$scan], key => 0)), STATUS_OK, 'guard: miss while the table has no vector index = no verdict');
+	is($run->(SeqDbh->new(explains => [$scan], key => 1)), STATUS_ENVIRONMENT_FAILURE, 'guard: miss with the index present and a stable plan is still a failure');
+	is($run->(SeqDbh->new(explains => [$scan, $hit], key => 1)), STATUS_OK, 'guard: index re-added between EXPLAIN and key check, 2nd EXPLAIN uses it = no verdict');
+	is($run->(SeqDbh->new(explains => [$scan], key => 'die')), STATUS_ENVIRONMENT_FAILURE, 'guard: key probe failed (unknown) = fall back to asserting');
+	my $d = SeqDbh->new(explains => [$hit], key => 0);
+	is($run->($d), STATUS_OK, 'guard: a hit is OK');
+	is($d->{n_key}, 0, 'guard: a hit costs no extra probe');
+	is($run->(SeqDbh->new(explains => [$scan], key => 0), "SELECT id FROM vidx_small WHERE id IN (SELECT 1) /* ExpectVectorAnn */"),
+		STATUS_ENVIRONMENT_FAILURE, 'guard: unparseable query shape is not excused');
+	is($run->(SeqDbh->new(explains => [$scan], key => 0), "SELECT id FROM vidx_small $V /* ExpectNoVectorAnn */"),
+		STATUS_OK, 'ExpectNoVectorAnn is unaffected by the guard');
 }
 
 

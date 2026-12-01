@@ -223,4 +223,27 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	ok(call('type') & REPORTER_TYPE_ALWAYS, 'and invoked at the end of every run, where it delivers the verdict');
 }
 
+# --- VectorOwnVectorSweep: pure helpers ---------------------------------------------
+{
+	use GenTest::Reporter::VectorOwnVectorSweep;
+	my $S = 'GenTest::Reporter::VectorOwnVectorSweep';
+	my $sc = sub { my $name = shift; my $c = $S->can($name) or die "no such helper $name"; return $c->(@_); };
+
+	is_deeply([ $sc->('parse_table_list', undef, 'a,b') ], [ 'a', 'b' ], 'default list is used when the variable is unset');
+	is_deeply([ $sc->('parse_table_list', '', 'a,b') ], [ 'a', 'b' ], 'and when it is empty');
+	is_deeply([ $sc->('parse_table_list', 'x, y ,z;DROP', 'a') ], [ 'x', 'y' ], 'whitespace is trimmed and unsafe identifiers are dropped');
+	is_deeply([ $sc->('parse_table_list', undef, undef) ], [], 'no list and no default: nothing to sweep');
+
+	is($sc->('verdict', 0, 0), 'ok', 'no misses, not expected: ok');
+	is($sc->('verdict', 3, 0), 'fail', 'misses, not expected: fail');
+	is($sc->('verdict', 3, 1), 'xfail', 'misses, expected (known bug): xfail');
+	is($sc->('verdict', 0, 1), 'xpass', 'no misses on a table listed as expected to miss: xpass (the bug looks fixed)');
+
+	is($sc->('by_label_text', {}), '-', 'no misses: a dash');
+	is($sc->('by_label_text', { s => 23 }), 's=23', 'one label');
+	is($sc->('by_label_text', { seed => 5, s => 61, other => 5 }), 's=61 other=5 seed=5', 'largest first, ties by name');
+	ok($sc->('type') & REPORTER_TYPE_ALWAYS, 'runs at the end of the run');
+	ok(!($sc->('type') & REPORTER_TYPE_PERIODIC), 'and is not periodic');
+}
+
 done_testing();
