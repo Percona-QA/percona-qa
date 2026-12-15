@@ -18,8 +18,8 @@
 # * --parallel=2 assigns trial N to worker ((N-1) mod 2) + 1, so the entries are
 #   ordered to balance the two workers (3900 s vs 3300 s of workload).
 # * mix_optimize_ceiling.yy and the same-ALTER FULLTEXT+VECTOR _BUG family are
-#   left out on purpose: both crash the server (PS-11623), and a crash loses
-#   every gcov counter of that server.
+#   left out on purpose: on builds without the PS-11623 fix (older than 9.7.4-4) both crash
+#   the server, and a crash loses every gcov counter of that server.
 # * VectorFaultInjector needs a debug build (session-scoped debug keywords).
 # * Counters are flushed only on a clean server shutdown.
 #

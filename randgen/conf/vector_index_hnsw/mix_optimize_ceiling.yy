@@ -1,7 +1,8 @@
 # Focused mix for OPTIMIZE TABLE under a tight GLOBAL memory ceiling (Family 12).
-# EXPECTED TO CRASH THE SERVER TODAY: PS-11623 (ddl0loader.cc:273 `stage != nullptr`) is hit by
-# ddl_optimize_tight_memory on release and debug builds.  Run it as the regression test for the
-# fix; a clean STATUS_OK run means the fix works.  Same as mix_optimize.yy plus the ceiling rules.  Use with --redefine; the three
+# Regression test for PS-11623 (ddl0loader.cc:273 `stage != nullptr`), fixed in Percona Server 9.7.4-4:
+# before the fix ddl_optimize_tight_memory crashed release and debug builds.  A clean STATUS_OK run means
+# the fix holds, a crash is a regression (builds older than 9.7.4-4 are expected to crash).
+# Same as mix_optimize.yy plus the ceiling rules.  Use with --redefine; the three
 # oracle rules carry most of the weight, the rest is background DML and ANN
 # traffic so the rebuilds race real activity on the shared tables.
 #

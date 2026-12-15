@@ -3338,10 +3338,10 @@ ann_complete_distinct:
 # no FULLTEXT index -- expected.
 #
 # NOT in the default mix: the ddl_ftvec_*_BUG rules.  ADD FULLTEXT KEY and ADD
-# VECTOR KEY in ONE ALTER TABLE is the shape behind an open, not reliably
-# reproducible crash -- ddl0loader.cc:273 assertion `stage != nullptr` in
-# ddl::Loader::~Loader(), seen once under a 40-table pstress run with a
-# concurrent MODIFY COLUMN.  Run them with
+# VECTOR KEY in ONE ALTER TABLE is the shape behind PS-11623 (fixed in 9.7.4-4) --
+# ddl0loader.cc:273 assertion `stage != nullptr` in ddl::Loader::~Loader(), first
+# seen under a 40-table pstress run with a concurrent MODIFY COLUMN, later reduced
+# to a deterministic repro.  A crash from these rules is now a regression.  Run them with
 #   --redefine=conf/vector_index_hnsw/vector_index_hnsw_ftvec_bug.yy --threads=2 (or more)
 # which only lists these rules (the combined ALTER in both orders, the unguarded
 # raw form so threads race each other into duplicate-key refusals the way the
@@ -3676,8 +3676,8 @@ ddl_optimize_oracle:
 # 2. PS-11623 REGRESSION (NOT in the default query: list on purpose).  OPTIMIZE of
 #    a table with a vector key plus a btree index while the GLOBAL
 #    innodb_hnsw_max_memory is 1 and another table's graph is already loaded
-#    aborts the server today with ddl0loader.cc:273 `stage != nullptr` (release
-#    build too).  Once that is fixed the rebuild must either succeed or fail
+#    aborted the server with ddl0loader.cc:273 `stage != nullptr` (release build
+#    too) before the fix in 9.7.4-4.  Now the rebuild must either succeed or fail
 #    cleanly, and afterwards the table must be intact and the ANN answer complete.
 #    A server crash cannot be an XFAIL, so this rule is only reachable through
 #    mix_optimize_ceiling.yy.  The ceiling is restored in the same chain.

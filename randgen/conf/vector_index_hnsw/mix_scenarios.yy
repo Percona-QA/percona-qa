@@ -1,7 +1,7 @@
 # Focused mix for the Family 13 scenario rules (high-dimension recall, insert / update / delete then
 # search).  Use with --redefine.  Background DML and ANN traffic runs beside the new rules so the shared
 # 128-d table vx_hd and the global state see real concurrency; the private-table rules must stay correct
-# regardless.  The memory-ceiling rules are not included (PS-11623).
+# regardless.  The memory-ceiling rules are not included (see mix_optimize_ceiling.yy; they crashed the server before the PS-11623 fix in 9.7.4-4).
 #
 #   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_scenarios.yy \

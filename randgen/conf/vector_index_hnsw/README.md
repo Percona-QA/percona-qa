@@ -1,5 +1,8 @@
 # RQG Grammar Kit — HNSW Vector Index Fuzz/Crash and Replication Testing
 
+**New here? Start with [QUICKSTART.md](QUICKSTART.md)**: what the kit contains, how to run it, how to read the result.
+This file is the full reference.
+
 Files in this directory:
 
 - `vector_index_hnsw.yy` — the query grammar
@@ -682,11 +685,12 @@ injected phantom-row / duplicate-id / wrong-distance answers are all caught.
 ### The FULLTEXT + VECTOR crash family (standalone, not in `query:`)
 
 `ALTER TABLE ... ADD FULLTEXT KEY ft (body), ADD VECTOR KEY vk (v) TYPE hnsw (...)`
-in ONE statement is the shape behind an open crash (`ddl0loader.cc:273`,
+in ONE statement is the shape behind PS-11623, a crash (`ddl0loader.cc:273`,
 assertion `stage != nullptr` in `ddl::Loader::~Loader()` <-
-`ddl::Context::build` <- `ha_innobase::inplace_alter_table_impl`), seen once under
-a 40-table pstress run with a concurrent `MODIFY COLUMN` on the vector column and
-not reliably reproducible. Rules (all `_BUG`-suffixed, defined in the main
+`ddl::Context::build` <- `ha_innobase::inplace_alter_table_impl`) that is fixed in
+9.7.4-4. It was first seen under a 40-table pstress run with a concurrent `MODIFY COLUMN`
+on the vector column, and later reduced to a deterministic repro (another table's loaded
+graph exhausting `innodb_hnsw_max_memory`), so a crash from these rules is now a regression. Rules (all `_BUG`-suffixed, defined in the main
 grammar, selected by `vector_index_hnsw_ftvec_bug.yy`):
 `ddl_ftvec_combined_add_ft_first_BUG`, `ddl_ftvec_combined_add_vk_first_BUG` (both
 orders, guarded: only act from the no-index state), `ddl_ftvec_combined_add_unguarded_BUG`
@@ -756,7 +760,7 @@ table** (the name carries the worker's pid), so concurrent DML cannot make a bef
 | `ddl_optimize_tight_memory` | **no** (`mix_optimize_ceiling.yy` only) | PS-11623 regression: `SET GLOBAL innodb_hnsw_max_memory = 1` while another table's graph is loaded, then `OPTIMIZE` of a vector + btree table. **Crashes the server today** (`ddl0loader.cc:273`, release and debug); a clean run means the fix works. Afterwards the table must be intact and the ANN answer complete. |
 
 Focused mixes: `mix_optimize.yy` (rules 1 and 3 plus background traffic) and `mix_optimize_ceiling.yy`
-(adds rule 2 and `mem_ceiling_stress`; expected to fail until PS-11623 is fixed). Use them with `--redefine`.
+(adds rule 2 and `mem_ceiling_stress`; the regression test for PS-11623, fixed in 9.7.4-4: a clean run means the fix holds, builds older than 9.7.4-4 crash). Use them with `--redefine`.
 
 **Measured when the rules were written (release, 2026-10-08)**
 - `OPTIMIZE` clears the PS-11780 state: 40 trials, 22 short before the rebuild (5 of them with 0 rows),
@@ -1381,17 +1385,3 @@ Confirmed clean both ways: the transformer fired 51 real
 `PREPARE`/rebuild/`EXECUTE` cycles across a full-grammar, full-fixture
 run with zero mismatches after the fix; the dedicated rule verified clean
 via `--redefine` and within the same full run.
-
-## Accounting oracle — `VectorHandlerCounters` (PS-11933)
-
-`--validators=VectorHandlerCounters` checks that rows read through the vector index show up in the session's
-`Handler_read_*` status counters. For every single-table ANN query answered by the vector index it re-runs the query and
-its exact twin (`IGNORE INDEX`) in the same session and compares the counter movement: the twin must move the counters
-(control), and an ANN result of n rows must move them by at least n. Today the ANN search moves them by 0 (known bug
-PS-11933, same for `performance_schema.table_io_waits_summary_by_index_usage` and the userstat tables), so every
-decision is an XFAIL, logged and counted like the other known-bug checks (`GenTest::VectorQuery::known_bug_outcome`).
-When the bug is fixed the same queries become XPASS and the log says so after 25 in a row. Switches:
-`VECTOR_KNOWN_BUGS_STRICT=1` makes an XFAIL a failure (exit 110), `VECTOR_XPASS_FAIL=1` makes the XPASS streak one;
-a delta between 0 and n is logged as partial accounting. Handler counters are per session, so it is safe at
-`--threads>1`. Queries with `FOR UPDATE/SHARE`, joins, aliases or `GROUP BY` are not parsed as ANN queries and skipped.
-Smoke run (release build, 150 s, `--threads=1`): about 450 decisions, all XFAIL, 0 XPASS, 0 partial; strict mode exits 110.
