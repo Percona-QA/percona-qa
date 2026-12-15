@@ -1,3 +1,19 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
 # PS-11614 regression: a locking vector search (FOR UPDATE / INSERT ... SELECT ... FOR UPDATE) must not keep a row lock on a stale HNSW candidate outside the result.
 # The fix calls unlock_row(): under READ COMMITTED the lock is released, under REPEATABLE READ it is kept BY DESIGN, so these rules run under READ COMMITTED.
 # Use with --threads=1: the rules create / drop fixed-name tables (lockbug_probe, insel_bug_*) and count performance_schema.data_locks for them, so a second

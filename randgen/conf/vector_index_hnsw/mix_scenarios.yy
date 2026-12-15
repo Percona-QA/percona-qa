@@ -1,3 +1,19 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
 # Focused mix for the Family 13 scenario rules (high-dimension recall, insert / update / delete then
 # search).  Use with --redefine.  Background DML and ANN traffic runs beside the new rules so the shared
 # 128-d table vx_hd and the global state see real concurrency; the private-table rules must stay correct

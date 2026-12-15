@@ -1,3 +1,19 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
 # Regression mix for fixes that landed on 9.7: the _BUG rules that no other mix lists (the main grammar says
 # "excluded from the main query: mix, run individually via --redefine").  A clean STATUS_OK run means the fixes hold;
 # any failure here is a regression of that ticket.  Use with --redefine and --threads>=2 (PS-11615 is a two-connection race).

@@ -1,3 +1,19 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
 # Memory-accounting family: PS-11750 "Innodb_hnsw_memory_used" (the bytes held by all HNSW graph arenas, the number innodb_hnsw_max_memory is compared with).
 # SINGLE-THREAD, STANDALONE grammar (not a --redefine): the counter is server-global, so exact arithmetic needs every other graph in the server to stand still.
 #
