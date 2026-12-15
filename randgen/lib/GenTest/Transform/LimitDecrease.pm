@@ -1,5 +1,7 @@
 # Copyright (c) 2008, 2012 Oracle and/or its affiliates. All rights reserved.
 # Use is subject to license terms.
+# Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -31,8 +33,24 @@ sub transform {
 	my ($class, $orig_query) = @_;
 
 	# We skip: - [OUTFILE | INFILE] queries because these are not data producing and fail (STATUS_ENVIRONMENT_FAILURE)
+	#          - SELECT ... INTO @variable and queries already carrying
+	#            their own /* Validate ... */ marker -- see LimitIncrease.pm's
+	#            comment for both; the same reasoning applies here (a blind
+	#            LIMIT rewrite can land on a subquery's LIMIT feeding an
+	#            outer scalar/aggregate comparison, invalidating a
+	#            pre-existing hand-asserted result for reasons unrelated to
+	#            the query's real semantics).
+	#          - approximate-nearest-neighbor DISTANCE() queries -- see
+	#            LimitIncrease.pm's comment; confirmed live (Percona
+	#            Server's HNSW vector index) that a LIMIT-1 result can
+	#            legitimately fall outside a same-query LIMIT-3 result
+	#            under low ef_search, the feature's own documented
+	#            approximate/non-bit-reproducible behavior, not a defect.
 	return STATUS_WONT_HANDLE if $orig_query =~ m{(OUTFILE|INFILE|PROCESSLIST)}sio
-		|| $orig_query =~ m{OFFSET}sio;
+		|| $orig_query =~ m{OFFSET}sio
+		|| $orig_query =~ m{INTO\s+\@}sio
+		|| $orig_query =~ m{/\*\s*Validate\s}sio
+		|| $orig_query =~ m{DISTANCE\s*\(}sio;
 
 	if (my ($orig_limit) = $orig_query =~ m{LIMIT (\d+)}sio) {
 		return STATUS_WONT_HANDLE if $orig_limit == 0;

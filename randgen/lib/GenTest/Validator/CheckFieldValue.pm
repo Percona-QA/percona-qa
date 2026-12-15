@@ -1,4 +1,6 @@
 # Copyright (C) 2013 Monty Program Ab
+# Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 # 
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License
@@ -33,6 +35,7 @@ use GenTest::Comparator;
 use GenTest::Constants;
 use GenTest::Result;
 use GenTest::Validator;
+use GenTest::VectorQuery;
 
 sub validate {
 	my ($validator, $executors, $results) = @_;
@@ -43,6 +46,22 @@ sub validate {
 
 	return STATUS_OK if $query !~ m{validate\s+(\d+)\s*([<>=]+)\s*(\w+)\s+for\s+row\s+(\d+|all)}io;
 	my ($pos, $sign, $value, $row) = ($1, $2, $3, lc($4));
+
+	# A query that raised an error has no result set to inspect (this used to
+	# die dereferencing undef). Whether the error itself is acceptable is the
+	# executor's/other validators' business, not this one's.
+	return STATUS_OK if $result->status() != STATUS_OK || !defined $result->data();
+
+	# Optional "/* KnownBug=<id> */": the asserted condition is the CORRECT
+	# behaviour and the server is known to violate it. A violation is then an
+	# expected failure (logged, run continues) and a pass an unexpected pass
+	# ("appears fixed"). See GenTest::VectorQuery::known_bug_outcome for the
+	# VECTOR_KNOWN_BUGS_STRICT / VECTOR_XPASS_FAIL switches.
+	# "/* KnownBug=<id> witness=<field> */": a pass only counts as an unexpected pass
+	# when field <field> of the same row is > 0, i.e. the check really looked at
+	# something. A vacuous pass (nothing selected, lock not taken, empty table)
+	# proves nothing about the bug, so it is neither reported nor counted.
+	my ($known_bug, $witness_field) = ($query =~ m{/\*\s*KnownBug=([\w.-]+)(?:\s+witness=(\d+))?\s*\*/}io) ? ($1, $2) : (undef, undef);
 
 	my @rownums = ();
 	if ( $row eq 'all' ) { 
@@ -65,7 +84,16 @@ sub validate {
 			or ( ( $sign eq '<=' ) and not ( $val <= $value ) )
 			or ( ( $sign eq '>=' ) and not ( $val >= $value ) ) )
 		{
-			say("ERROR: For row " . ( $r + 1 ) . " result " . $val . " does not meet the condition $sign $value");
+			if (defined $known_bug) {
+				my $ok = GenTest::VectorQuery::known_bug_outcome($known_bug, 0,
+					"row ".($r + 1)." result ".(defined $val ? $val : 'NULL')." does not meet the condition $sign $value. Query: $query");
+				return STATUS_OK if $ok;
+			}
+			say("ERROR: For row " . ( $r + 1 ) . " result " . (defined $val ? $val : 'NULL') . " does not meet the condition $sign $value");
+			# Say WHICH statement failed: in a long multi-rule run the number alone cannot be traced
+			# back to a rule (a spurious failure and a real one look identical without it).
+			my $shown = $query; $shown =~ s/\s+/ /g; $shown = substr($shown, 0, 1500).' ...[truncated]' if length($shown) > 1500;
+			say("Failing statement: $shown");
 			my $rowset = '';
 			foreach my $i ( 0..$#{$result->data()->[$row-1]} ) 
 			{
@@ -74,6 +102,14 @@ sub validate {
 			say("Full row:$rowset");
 			return STATUS_ENVIRONMENT_FAILURE;
 		}
+	}
+	if (defined $known_bug) {
+		if (defined $witness_field) {
+			my $w = $result->data()->[0]->[$witness_field - 1];
+			return STATUS_OK unless defined $w && $w > 0;	# vacuous pass: say nothing
+		}
+		my $ok = GenTest::VectorQuery::known_bug_outcome($known_bug, 1, "condition $sign $value met. Query: $query");
+		return STATUS_ENVIRONMENT_FAILURE unless $ok;
 	}
 	return STATUS_OK;
 }

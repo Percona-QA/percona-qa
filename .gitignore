@@ -1,1 +1,6 @@
 .DS_Store
+
+# RQG vector index: generated pools and init SQL (conf/vector_index_hnsw/build_vector_pools.py)
+randgen/rqg_data/
+__pycache__/
+randgen/conf/vector_index_hnsw/.rqg_post_gendata_*

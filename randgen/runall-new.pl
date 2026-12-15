@@ -3,6 +3,8 @@
 # Copyright (c) 2010, 2012, Oracle and/or its affiliates. All rights reserved.
 # Copyright (c) 2013, Monty Program Ab.
 # Use is subject to license terms.
+# Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -297,9 +299,30 @@ my $rplsrv;
 if ($rpl_mode ne '') {
     my @options;
     push @options, lc("--$engine") if defined $engine && (lc($engine) ne lc('myisam') && lc($engine) ne lc('memory'));
-    
-    push @options, "--sql-mode=no_engine_substitution" if join(' ', @ARGV_saved) !~ m{sql-mode}io;
-    
+
+    # No explicit --sql-mode override when the user didn't ask for one: let
+    # the server fall back to its own compiled-in default (servers here are
+    # always started with --no-defaults, so that default isn't shadowed by
+    # any my.cnf). Previously this pushed "--sql-mode=no_engine_substitution"
+    # unconditionally, which -- because --sql-mode on the command line
+    # REPLACES the whole mode set rather than adding one flag to whatever
+    # the default already was -- silently ran every default-sql-mode run
+    # under a NON-strict mode instead of the product's real default
+    # (confirmed 2026-09-30: a vanilla server with no override at all, and
+    # separately mysql-test-run.pl itself, both report sql_mode as
+    # "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,
+    # ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION" -- NO_ENGINE_
+    # SUBSTITUTION is already part of that real default, so there was never
+    # anything to add on top of it). Letting the server's own default apply
+    # tracks whatever that default actually is on whichever version RQG is
+    # pointed at, rather than freezing today's known string in RQG itself.
+    # If a grammar run surfaces new/unexpected errors after this change
+    # (most likely: something that used to silently succeed or truncate
+    # under the old accidental non-strict mode now correctly refuses under
+    # strict mode instead), that's very likely this change surfacing a
+    # sql_mode-sensitive rule that assumed the old default -- revisit here
+    # first before assuming it's a new product bug.
+
     if (defined $mysqld_options[0]) {
         push @options, @{$mysqld_options[0]};
     }
@@ -395,9 +418,15 @@ if ($rpl_mode ne '') {
         
         my @options;
         push @options, lc("--$engine") if defined $engine && (lc($engine) ne lc('myisam') && lc($engine) ne lc('memory'));
-        
-        push @options, "--sql-mode=no_engine_substitution" if join(' ', @ARGV_saved) !~ m{sql-mode}io;
-        
+
+        # See the matching comment above (single-server / replication path)
+        # for why this deliberately does NOT push an explicit --sql-mode:
+        # letting the server's own compiled-in default apply (confirmed
+        # 2026-09-30 to match mysql-test-run.pl's own default exactly) is
+        # more robust than freezing a copy of that default here, and a
+        # previous version of this line silently ran every default run
+        # under a non-strict mode instead by mistake.
+
         if (defined $mysqld_options[$server_id]) {
             push @options, @{$mysqld_options[$server_id]};
         }

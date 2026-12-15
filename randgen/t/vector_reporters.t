@@ -1,0 +1,249 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+
+# Server-less unit tests for the pure helpers of GenTest::Reporter::VectorRecallDrift.
+# Run: perl t/vector_reporters.t   (from the randgen root)
+
+use strict;
+use lib 'lib';
+use lib '../lib';
+
+use Test::More;
+
+use GenTest::Reporter::VectorRecallDrift;
+
+my $R = 'GenTest::Reporter::VectorRecallDrift';
+# call a helper of the reporter by name (code ref lookup, so strict refs stays on)
+sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name"; return $c->(@_); }
+
+# --- parse_table_list ------------------------------------------------------------
+{
+	is_deeply([ call('parse_table_list', undef) ], [ 'vx_stream', 'vx_stream_hd' ], 'default table list');
+	is_deeply([ call('parse_table_list', '') ], [ 'vx_stream', 'vx_stream_hd' ], 'empty string means default');
+	is_deeply([ call('parse_table_list', ' a_1 , b2 ') ], [ 'a_1', 'b2' ], 'whitespace trimmed');
+	is_deeply([ call('parse_table_list', 'ok,bad name,x;drop table t,1abc,fine') ], [ 'ok', 'fine' ],
+		'anything that is not a plain identifier is dropped (these names go into SQL)');
+}
+
+# --- percentile ------------------------------------------------------------------
+{
+	my @s = (1 .. 10);
+	is(call('percentile', \@s, 50), 6, 'p50 of 1..10 (nearest rank, upper)');
+	is(call('percentile', \@s, 95), 10, 'p95 of 1..10');
+	is(call('percentile', \@s, 100), 10, 'p100 does not run off the end');
+	is(call('percentile', [ 7 ], 95), 7, 'single value');
+	is(call('percentile', [], 50), undef, 'empty list gives undef');
+	is(call('percentile', undef, 50), undef, 'undef list gives undef');
+}
+
+# --- random_vector_string / default_range ------------------------------------------
+{
+	my $v = call('random_vector_string', 4, 100);
+	like($v, qr/^\[(-?\d+\.\d{4},){3}-?\d+\.\d{4}\]$/, 'four components, four decimals, bracketed');
+	my @c = split /,/, substr(call('random_vector_string', 128, 1), 1, -1);
+	is(scalar @c, 128, '128 components');
+	my $out = grep { abs($_) > 1 } @c;
+	is($out, 0, 'every component within the requested range');
+	my $big = grep { abs($_) > 100 } split /,/, substr(call('random_vector_string', 500, 100), 1, -1);
+	is($big, 0, 'range 100 respected');
+	is(call('default_range', 4), 100, 'low dimension: +-100');
+	is(call('default_range', 8), 100, 'dimension 8 is still low');
+	is(call('default_range', 128), 1, 'high dimension: +-1');
+}
+
+# --- recall_of ---------------------------------------------------------------------
+{
+	is(call('recall_of', 10, 10), 1, 'all within the exact K-th distance');
+	is(call('recall_of', 8, 10), 0.8, 'two beyond it');
+	is(call('recall_of', 0, 10), 0, 'none within');
+	is(call('recall_of', 0, 0), undef, 'empty exact answer: no recall');
+	is(call('recall_of', 5, undef), undef, 'undef exact count: no recall');
+}
+
+# --- enforced ----------------------------------------------------------------------
+{
+	local $ENV{VECTOR_DRIFT_ENFORCE};
+	delete $ENV{VECTOR_DRIFT_ENFORCE};
+	ok(call('enforced', 'reach'), 'reach enforced by default');
+	ok(call('enforced', 'complete'), 'complete enforced by default');
+	ok(!call('enforced', 'recall'), 'recall NOT enforced by default');
+	$ENV{VECTOR_DRIFT_ENFORCE} = 'recall, reach';
+	ok(call('enforced', 'recall'), 'recall can be switched on');
+	ok(!call('enforced', 'complete'), 'and complete is then off');
+	$ENV{VECTOR_DRIFT_ENFORCE} = '';
+	ok(!call('enforced', 'reach'), 'an empty setting means log only');
+}
+
+# --- format_sample -----------------------------------------------------------------
+{
+	my %base = (t => 30, table => 'vx_stream', rows => 2000, recall10 => 1.0, recall100 => 0.999,
+	            reach_ok => 40, reach_n => 40, reach_transient => 0, complete_ok => 40, complete_n => 40,
+	            p50 => 1.5, p95 => 2.5, scan_p50 => 9.0);
+	my $l1 = call('format_sample', \%base, \%base);
+	like($l1, qr/^VectorRecallDrift t=30s table=vx_stream rows=2000 recall\@10=1\.000 recall\@100=0\.999 reach=40\/40 \(transient 0\) complete=40\/40 ann_p50=1\.50ms ann_p95=2\.50ms scan_p50=9\.00ms$/,
+		'first sample: no comparison suffix');
+	my $l1b = call('format_sample', { %base, ins => 100, upd => 3000, del => 1000 }, undef);
+	like($l1b, qr/ dml=100\/3000\/1000 turnover=2\.0x$/, 'cumulative dml counts and turnover (updates + deletes per row)');
+	my %later = (%base, t => 150, rows => 3000, recall10 => 0.95, p95 => 5.0, reach_transient => 2);
+	my $l2 = call('format_sample', \%later, \%base);
+	like($l2, qr/reach=40\/40 \(transient 2\)/, 'transient misses are shown');
+	like($l2, qr/\| vs first sample: recall\@10 -0\.050, rows x1\.50, ann_p95 x2\.00$/, 'drift against the first sample');
+	my $l3 = call('format_sample', { %base, recall10 => undef, recall100 => undef, p50 => undef, p95 => undef, scan_p50 => undef }, \%base);
+	like($l3, qr/recall\@10=n\/a recall\@100=n\/a/, 'missing measurements print n/a instead of dying');
+}
+
+# --- expected_fail -----------------------------------------------------------------
+{
+	local $ENV{VECTOR_DRIFT_EXPECT_FAIL};
+	delete $ENV{VECTOR_DRIFT_EXPECT_FAIL};
+	ok(call('expected_fail', 'reach', 'vx_stream_hd'), 'the 128-d reachability loss is expected by default');
+	ok(!call('expected_fail', 'reach', 'vx_stream'), 'but not on the 4-d table');
+	ok(!call('expected_fail', 'complete', 'vx_stream_hd'), 'nor an incomplete answer');
+	$ENV{VECTOR_DRIFT_EXPECT_FAIL} = 'none';
+	ok(!call('expected_fail', 'reach', 'vx_stream_hd'), '"none" makes everything fatal again');
+	$ENV{VECTOR_DRIFT_EXPECT_FAIL} = 'reach:a, complete:b';
+	ok(call('expected_fail', 'complete', 'b') && call('expected_fail', 'reach', 'a'), 'a list with spaces');
+}
+
+# --- query_mode ---------------------------------------------------------------------
+{
+	local $ENV{VECTOR_DRIFT_QUERY_MODE};
+	delete $ENV{VECTOR_DRIFT_QUERY_MODE};
+	is(call('query_mode', 'vx_stream'), 'uniform', 'uniform queries by default');
+	is(call('query_mode', 'vx_stream_cl'), 'data', 'clustered table: queries are taken from the data');
+	is(call('query_mode', 'vx_stream_dup'), 'data', 'duplicate-heavy table: queries are taken from the data');
+	$ENV{VECTOR_DRIFT_QUERY_MODE} = 'data';
+	is(call('query_mode', 'vx_stream'), 'data', 'the environment forces data mode');
+	$ENV{VECTOR_DRIFT_QUERY_MODE} = 'auto';
+	is(call('query_mode', 'vx_stream_cl'), 'data', '"auto" falls back to the table name rule');
+}
+
+# --- perturb_vector_string ------------------------------------------------------------
+{
+	is(call('perturb_vector_string', '[1,2,3]', 0), '[1.0000,2.0000,3.0000]', 'zero noise only reformats');
+	my $p = call('perturb_vector_string', '[10,-20,30.5,0]', 0.5);
+	my @c = $p =~ /(-?\d+\.\d+)/g;
+	is(scalar(@c), 4, 'dimension is kept');
+	my @orig = (10, -20, 30.5, 0);
+	my $ok = 1; $ok &&= abs($c[$_] - $orig[$_]) <= 0.5001 for 0 .. 3;
+	ok($ok, 'every component stays within the noise bound');
+	is(call('perturb_vector_string', undef, 1), undef, 'undef in, undef out');
+	is(call('perturb_vector_string', 'not a vector', 1), undef, 'garbage is rejected');
+	is(call('perturb_vector_string', '[1,x,3]', 1), undef, 'a non-numeric component is rejected');
+	like(call('perturb_vector_string', '[1e-3,2E2]', 0), qr/^\[0\.0010,200\.0000\]$/, 'exponent notation parses');
+}
+
+# --- parse_vector_key -------------------------------------------------------------------
+{
+	my $create = "CREATE TABLE `t` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `v` vector(4) NOT NULL,\n  PRIMARY KEY (`id`),\n  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)\n) ENGINE=InnoDB";
+	my ($name, $col, $clause) = call('parse_vector_key', $create);
+	is($name, 'vk', 'key name'); is($col, 'v', 'key column');
+	like($clause, qr/^VECTOR KEY `vk` \(`v`\)/i, 'clause starts with the key definition');
+	is($clause, 'VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)', 'the whole clause, with its closing parenthesis, as the server prints it');
+	unlike($clause, qr/ENGINE|,/, 'clause stops at the end of the key definition');
+	my @none = call('parse_vector_key', "CREATE TABLE t (id int, KEY k (id))");
+	is(scalar(@none), 0, 'a table without a vector key gives an empty list');
+	@none = call('parse_vector_key', undef);
+	is(scalar(@none), 0, 'undef gives an empty list');
+}
+
+# --- rebuild_delta ---------------------------------------------------------------------
+{
+	ok(abs(call('rebuild_delta', 0.95, 0.70) - 0.25) < 1e-9, 'delta is rebuilt minus live');
+	ok(call('rebuild_delta', 0.60, 0.70) < 0, 'a live index better than a rebuilt one gives a negative delta');
+	is(call('rebuild_delta', undef, 0.7), undef, 'unknown rebuilt recall');
+	is(call('rebuild_delta', 0.7, undef), undef, 'unknown live recall');
+}
+
+# --- latency_regression ----------------------------------------------------------------
+{
+	my %ok = (rows => 4000, p95 => 2.0, scan_p50 => 30.0);
+	is(call('latency_regression', \%ok), undef, 'an index faster than the scan is fine');
+	like(call('latency_regression', { %ok, p95 => 40.0 }), qr/^latency: ANN p95 40\.00 ms is above the exact scan p50 30\.00 ms/, 'slower than the scan is reported');
+	is(call('latency_regression', { %ok, p95 => 4.0, scan_p50 => 1.0 }), undef, 'below the absolute floor it is ignored');
+	is(call('latency_regression', { %ok, p95 => 40.0, rows => 500 }), undef, 'small tables are exempt');
+	is(call('latency_regression', { rows => 4000, p95 => undef, scan_p50 => 1 }), undef, 'missing measurement');
+	like(call('latency_regression', { %ok, p95 => 8.0, scan_p50 => 1.0 }, 10) // 'none', qr/^none$/, 'a custom floor applies');
+}
+
+# --- format_sample with a rebuild --------------------------------------------------------
+{
+	my %b = (t => 60, table => 'x', rows => 2000, recall10 => 0.70, recall100 => 0.8, reach_ok => 40, reach_n => 40, reach_transient => 0,
+	         complete_ok => 40, complete_n => 40, p50 => 1, p95 => 2, scan_p50 => 9, rebuilt10 => 0.95, delta => 0.25);
+	like(call('format_sample', \%b, undef), qr/ rebuilt\@10=0\.950 delta=\+0\.250/, 'rebuild fields are logged when measured');
+	delete @b{qw(rebuilt10 delta)};
+	unlike(call('format_sample', \%b, undef), qr/rebuilt/, 'and absent otherwise');
+}
+
+# --- defaults for the new data shapes ------------------------------------------------------
+{
+	local $ENV{VECTOR_DRIFT_EXPECT_FAIL};
+	delete $ENV{VECTOR_DRIFT_EXPECT_FAIL};
+	ok(call('expected_fail', 'complete', 'vx_stream_dup'), 'a short answer on the duplicate-heavy table is a known failure (PS-11780)');
+	ok(call('expected_fail', 'rebuild', 'vx_stream_cl'), 'a rebuild gap on the clustered table is known');
+	ok(!call('expected_fail', 'rebuild', 'vx_stream'), 'a rebuild gap on the uniform 4-d table is not');
+	ok(!call('expected_fail', 'latency', 'vx_stream_dup'), 'latency is never expected to fail');
+}
+
+# --- state_line / summarize_state (the end-of-run verdict) --------------------------------------------------------
+{
+	is(call('state_line', 'FAIL', 213, 'reach', 'vx_sift', "1 of 40\nseed rows missed"), 'FAIL 213 reach vx_sift 1 of 40 seed rows missed',
+	   'one line per event, newlines flattened');
+	my @lines = (
+		call('state_line', 'XFAIL', 20, 'complete', 'vx_stream_dup', 'short answer'),
+		call('state_line', 'XFAIL', 40, 'complete', 'vx_stream_dup', 'short answer'),
+		call('state_line', 'FAIL', 213, 'reach', 'vx_sift', 'first miss'),
+		call('state_line', 'FAIL', 233, 'reach', 'vx_sift', 'second miss'),
+		call('state_line', 'FAIL', 250, 'rebuild', 'vx_sift', 'delta 0.2'),
+		"garbage line\n",
+	);
+	my ($fails, $x, $first, $byk) = call('summarize_state', map { "$_\n" } @lines[0 .. 4], $lines[5]);
+	is($fails, 3, 'unexpected failures are counted');
+	is_deeply($x, { 'complete:vx_stream_dup' => 2 }, 'expected failures are tallied by kind:table');
+	is($first, 'FAIL 213 reach vx_sift first miss', 'the first unexpected failure is kept');
+	is_deeply($byk, { 'reach:vx_sift' => 2, 'rebuild:vx_sift' => 1 }, 'unexpected failures are tallied by kind:table');
+	my ($f0, $x0, $first0) = call('summarize_state');
+	is($f0, 0, 'an empty state file means no failures'); is_deeply($x0, {}, 'and no expected ones'); is($first0, undef, 'and no first failure');
+	my ($f1) = call('summarize_state', call('state_line', 'XFAIL', 5, 'reach', 'vx_stream_hd', 'x'));
+	is($f1, 0, 'expected failures alone do not fail the run');
+}
+
+# --- reporter type: the end-of-run report() must be called -------------------------------------------------------------
+{
+	use GenTest::Reporter;
+	ok(call('type') & REPORTER_TYPE_PERIODIC, 'still a periodic reporter');
+	ok(call('type') & REPORTER_TYPE_ALWAYS, 'and invoked at the end of every run, where it delivers the verdict');
+}
+
+# --- VectorOwnVectorSweep: pure helpers ---------------------------------------------
+{
+	use GenTest::Reporter::VectorOwnVectorSweep;
+	my $S = 'GenTest::Reporter::VectorOwnVectorSweep';
+	my $sc = sub { my $name = shift; my $c = $S->can($name) or die "no such helper $name"; return $c->(@_); };
+
+	is_deeply([ $sc->('parse_table_list', undef, 'a,b') ], [ 'a', 'b' ], 'default list is used when the variable is unset');
+	is_deeply([ $sc->('parse_table_list', '', 'a,b') ], [ 'a', 'b' ], 'and when it is empty');
+	is_deeply([ $sc->('parse_table_list', 'x, y ,z;DROP', 'a') ], [ 'x', 'y' ], 'whitespace is trimmed and unsafe identifiers are dropped');
+	is_deeply([ $sc->('parse_table_list', undef, undef) ], [], 'no list and no default: nothing to sweep');
+
+	is($sc->('verdict', 0, 0), 'ok', 'no misses, not expected: ok');
+	is($sc->('verdict', 3, 0), 'fail', 'misses, not expected: fail');
+	is($sc->('verdict', 3, 1), 'xfail', 'misses, expected (known bug): xfail');
+	is($sc->('verdict', 0, 1), 'xpass', 'no misses on a table listed as expected to miss: xpass (the bug looks fixed)');
+
+	is($sc->('by_label_text', {}), '-', 'no misses: a dash');
+	is($sc->('by_label_text', { s => 23 }), 's=23', 'one label');
+	is($sc->('by_label_text', { seed => 5, s => 61, other => 5 }), 's=61 other=5 seed=5', 'largest first, ties by name');
+	ok($sc->('type') & REPORTER_TYPE_ALWAYS, 'runs at the end of the run');
+	ok(!($sc->('type') & REPORTER_TYPE_PERIODIC), 'and is not periodic');
+}
+
+done_testing();

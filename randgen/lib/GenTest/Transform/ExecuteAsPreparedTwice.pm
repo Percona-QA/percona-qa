@@ -1,5 +1,7 @@
 # Copyright (c) 2008, 2012 Oracle and/or its affiliates. All rights reserved.
 # Use is subject to license terms.
+# Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -32,9 +34,16 @@ sub transform {
 
 	# We skip: - [OUTFILE | INFILE] queries because these are not data producing and fail (STATUS_ENVIRONMENT_FAILURE)
 	#          - Certain HANDLER statements: they can not be re-run as prepared because they advance a cursor
+	#          - SELECT ... INTO @variable, because it produces no
+	#            client-visible result set at all (the output goes to the
+	#            variable, not to the client) -- there is nothing for
+	#            TRANSFORM_OUTCOME_UNORDERED_MATCH to compare, which
+	#            surfaces as "produced no query which could be validated"
+	#            rather than a clean skip
 	return STATUS_WONT_HANDLE if $orig_query =~ m{(OUTFILE|INFILE|PROCESSLIST)}sio
 		|| $orig_query !~ m{SELECT|HANDLER}sio
-		|| $orig_query =~ m{PREPARE|OPEN|CLOSE|PREV|NEXT}sio;
+		|| $orig_query =~ m{PREPARE|OPEN|CLOSE|PREV|NEXT}sio
+		|| $orig_query =~ m{INTO\s+\@}sio;
 
 	return [
 		"PREPARE prep_stmt_$$ FROM ".$executor->dbh()->quote($orig_query),
