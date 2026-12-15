@@ -16,7 +16,7 @@
 #   --mysqld=--plugin-dir=<basedir>/plugin_output_directory --mysqld=--plugin-load-add=rocksdb=ha_rocksdb.so
 # Without it that engine's ALTER fails (unknown engine) and the rule is a logged no-op for ROCKSDB; MEMORY / MyISAM / ARCHIVE still run.
 #
-#   perl runall-new.pl --basedir=/home/saikumar/WORKDIR/PS/percona-server/bld_974 --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
+#   perl runall-new.pl --basedir=<basedir> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_regress_fixed.yy --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
 #     --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw.sql --threads=4 \
 #     --validators=CheckFieldValue,VectorAnnErrorParity,VectorAnnEquivalence,VectorHintHonoured \

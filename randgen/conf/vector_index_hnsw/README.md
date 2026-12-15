@@ -16,13 +16,12 @@ concurrent writes, crashes, and replication.
 
 ## Status: verified against a live build
 
-A working build exists at `/home/saikumar/WORKDIR/PS/DEV/percona-server/bld`
-(basedir for `runall-new.pl`; the raw build tree, not the separate
-`bld/install` prefix, which is older and does *not* have this feature). No
-other build checked earlier in this environment (8.0.x/8.4.x/9.6/9.7.1
-minimal and debug) supports `VECTOR KEY ... TYPE hnsw` — all reject it as a
-parse error — so if you're pointed at a different basedir, check for that
-error first before assuming something else is broken.
+Use a Percona Server build that has the HNSW vector index (Percona Server 9.7.4-4
+or later; a source build tree or the release tarball both work) as the `--basedir`
+for `runall-new.pl`. Builds without the feature (8.0.x/8.4.x/9.6 and the earlier
+9.7.0/9.7.1 releases) reject `VECTOR KEY ... TYPE hnsw` as a parse error, so if you're
+pointed at a different basedir, check for that error first before assuming something
+else is broken.
 
 A conservative first run (`--threads=1`, `--queries=300`, `--duration=60`,
 `--validators=CheckFieldValue`) has actually been run against this build and
@@ -315,10 +314,9 @@ out of the general fuzz mix — see each rule's own comment for why):
 | `ddl_add_column_no_default_BUG` | `ALTER TABLE ... ADD COLUMN v VECTOR(n) NOT NULL` with **no** `DEFAULT` at all, on a populated table, silently fills every existing row with a 0-length value that isn't a valid vector at all (not merely wrong-dimension) — `CHECK TABLE` reports OK regardless. A plain `INSERT` omitting the same column correctly errors (`ER_NO_DEFAULT_FOR_FIELD`), so the engine knows `VECTOR` has no sensible implicit default; the `ALTER`'s own backfill path just doesn't apply that check. Genuinely distinct from the dimension-mismatch family above — MariaDB accepts the same `ALTER` but backfills a *valid* zero-vector instead, a concrete precedent for the fix |
 | `ddl_vector_index_duplicate_option_BUG` | `TYPE hnsw (...)`'s option-list parser silently accepts a repeated key (e.g. `M = 8, M = 16`) with no error — last one wins. A repeated key differing only by case (`m`/`M`) is worse: the DDL-time validator treats it as one key (case-insensitive), but the data dictionary stores both spellings separately, so the value an already-built index actually uses can disagree with the value validated at DDL time. Covers all three DDL forms: `CREATE TABLE`, `ALTER TABLE ... ADD VECTOR INDEX`, `CREATE VECTOR INDEX`. Filed by another reporter as **PS-11588**, not found by this grammar — added here for ongoing coverage after the fact, since this grammar had never generated more than one key=value pair inside `TYPE hnsw (...)` before |
 
-All six are cross-checked against MariaDB 11.8.5 (binary at
-`/home/saikumar/WORKDIR/MD/`) and root-caused in the C++ source with
-file:line references — see each rule's own comment block in the grammar
-for the full writeup, or the session's JIRA-style summaries.
+All six are cross-checked against MariaDB 11.8.5 and root-caused in the C++
+source with file:line references — see each rule's own comment block in the
+grammar for the full writeup.
 
 ### Expected errors from negative-case/boundary rules — don't chase these
 

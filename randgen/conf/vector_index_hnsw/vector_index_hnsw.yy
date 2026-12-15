@@ -295,7 +295,7 @@ snapshot_isolation_check:
 # PARKED, open investigation (2026-09-23) -- not root-caused, revisit later.
 #
 # Confirmed live, twice, reproducibly, under a WITH_DEBUG=1 build of
-# /home/saikumar/WORKDIR/PS/DEV/percona-server/bld, running the FULL grammar
+# <basedir>, running the FULL grammar
 # mix at --threads=4: the fixed, hardcoded, always-valid literal this rule's
 # own SELECT ... INTO @vidx_snap_before uses -- STRING_TO_VECTOR('[100,0,0,0]')
 # -- fails with "ERROR 6138: Data cannot be converted to a valid vector: ''",
@@ -962,7 +962,7 @@ dml_insert_boundary_small:
 # ---------------------------------------------------------------------------
 # CONFIRMED BUG, found by exactly this kind of black-box boundary testing --
 # no DBUG sync point, no rebuild, reproduced live against
-# /home/saikumar/WORKDIR/PS/DEV/percona-server/bld/bin/mysqld as-is:
+# <basedir>/bin/mysqld as-is:
 #
 #   A VECTOR(4) NOT NULL column silently ACCEPTS and stores a vector with
 #   FEWER than 4 dimensions when no vector index currently exists on that

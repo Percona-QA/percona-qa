@@ -5,7 +5,7 @@
 # clusters, near-duplicates and low intrinsic dimension, which is where graph-construction bugs live (PS-11828 needed
 # a data shape no iid generator produces).  A pool lets the grammar and the init SQL draw real vectors instead.
 #
-#   PYTHONPATH=/home/saikumar/WORKDIR/rqg_pylibs python3 conf/vector_index_hnsw/build_vector_pools.py [--out DIR]
+#   python3 conf/vector_index_hnsw/build_vector_pools.py [--out DIR]      # run from randgen/; needs numpy, scikit-learn, h5py, sentence-transformers
 #
 # Pools written (all deterministic, seed 11):
 #   sift128_first.vec   first 6000 vectors of SIFT-128 train, in file order   (needs h5py + sift-128-euclidean.hdf5)
@@ -27,8 +27,10 @@ import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_OUT = '/home/saikumar/WORKDIR/rqg_data/pools'
-SIFT = '/home/saikumar/WORKDIR/rqg_data/sift-128-euclidean.hdf5'
+# Everything lives in randgen/rqg_data/ (git-ignored); VECTOR_DATA_DIR moves it elsewhere.
+DATA = os.environ.get('VECTOR_DATA_DIR', os.path.normpath(os.path.join(HERE, '..', '..', 'rqg_data')))
+DEFAULT_OUT = os.path.join(DATA, 'pools')
+SIFT = os.path.join(DATA, 'sift-128-euclidean.hdf5')
 
 
 def write_pool(path, rows, fmt='%.6g'):
@@ -42,7 +44,7 @@ def sift_pools(out, rng):
     try:
         import h5py
     except ImportError:
-        print('skip sift pools: h5py missing (set PYTHONPATH=/home/saikumar/WORKDIR/rqg_pylibs)')
+        print('skip sift pools: h5py missing (pip install h5py)')
         return
     if not os.path.exists(SIFT):
         print('skip sift pools: %s not found' % SIFT)

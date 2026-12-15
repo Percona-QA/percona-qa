@@ -20,8 +20,8 @@ $combinations = [
 		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_stream.yy --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_stream.sql --validators=VectorAnnEquivalence,VectorAnnErrorParity',
 		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_cosine.yy --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_cosine.sql --validators=CheckFieldValue,VectorAnnExplain,VectorAnnEquivalence,VectorAnnErrorParity,VectorHintHonoured',
 		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_params.yy --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_params.sql --validators=CheckFieldValue,VectorIndexParams,VectorAnnEquivalence,VectorAnnErrorParity',
-		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_sift.yy --skip-gendata --post-gendata-sql=/home/saikumar/WORKDIR/rqg_data/init_sift.sql --validators=CheckFieldValue,VectorAnnEquivalence,VectorAnnErrorParity',
-		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_minilm.yy --skip-gendata --post-gendata-sql=/home/saikumar/WORKDIR/rqg_data/init_minilm.sql --validators=CheckFieldValue,VectorAnnEquivalence,VectorAnnErrorParity',
+		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_sift.yy --skip-gendata --post-gendata-sql=rqg_data/init_sift.sql --validators=CheckFieldValue,VectorAnnEquivalence,VectorAnnErrorParity',
+		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_minilm.yy --skip-gendata --post-gendata-sql=rqg_data/init_minilm.sql --validators=CheckFieldValue,VectorAnnEquivalence,VectorAnnErrorParity',
 	],
 	[
 		'--threads=1',

@@ -27,7 +27,7 @@ use Test::More;
 
 my $dir = defined $ENV{VECTOR_GRAMMAR_DIR} ? $ENV{VECTOR_GRAMMAR_DIR} : 'conf/vector_index_hnsw';   # override only to run the test against old grammars as a control
 my @grammars = qw(vector_index_hnsw.yy mix_params.yy mix_cosine.yy mix_stream.yy mix_memory.yy mix_sift.yy mix_minilm.yy mix_shapes.yy vector_index_hnsw_hypergraph_compare.yy);
-my $pools = defined $ENV{VECTOR_POOL_DIR} ? $ENV{VECTOR_POOL_DIR} : '/home/saikumar/WORKDIR/rqg_data/pools';
+my $pools = defined $ENV{VECTOR_POOL_DIR} ? $ENV{VECTOR_POOL_DIR} : 'rqg_data/pools';
 my %needs_pools = (map { $_ => 1 } qw(mix_sift.yy mix_minilm.yy mix_cosine.yy));
 
 # --- 1. static ------------------------------------------------------------------------
