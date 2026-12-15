@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 Percona LLC. GPL-2, see the LICENSE file at the root of randgen/. -->
+
 # RQG Grammar Kit — HNSW Vector Index Fuzz/Crash and Replication Testing
 
 **New here? Start with [QUICKSTART.md](QUICKSTART.md)**: what the kit contains, how to run it, how to read the result.

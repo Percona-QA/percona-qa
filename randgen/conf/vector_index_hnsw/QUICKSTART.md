@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 Percona LLC. GPL-2, see the LICENSE file at the root of randgen/. -->
+
 # Testing the HNSW vector index with RQG: quick start
 
 This kit tests the HNSW vector index (`VECTOR KEY ... TYPE hnsw`) of Percona Server for MySQL with the Random Query

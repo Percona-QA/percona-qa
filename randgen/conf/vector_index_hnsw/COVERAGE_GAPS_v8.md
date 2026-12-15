@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 Percona LLC. GPL-2, see the LICENSE file at the root of randgen/. -->
+
 # HNSW line-coverage gaps on the v8-optimizer build: arm by arm
 
 266 executable lines in the nine vector files were not executed by mtr, RQG or pstress (old and new runs merged). This file lists each one, what triggers it, and the tool to use.
