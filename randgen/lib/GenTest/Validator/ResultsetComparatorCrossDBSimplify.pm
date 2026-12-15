@@ -2,6 +2,7 @@
 # Copyright (c) 2013, Monty Program Ab.
 # Use is subject to license terms.
 # Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
