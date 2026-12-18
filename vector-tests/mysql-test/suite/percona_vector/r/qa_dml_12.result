@@ -1,0 +1,105 @@
+#
+# DML-12 (v8): REPLACE and INSERT ... ON DUPLICATE KEY UPDATE.
+# Hitting the PK and another unique key, with good and short vectors.
+# Good: delete+insert / update, no stale ranking. Short: wrong-dimensions
+# error, row unchanged.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+u INT, UNIQUE KEY uu (u), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET u = id;
+# ---- REPLACE on the PK ----
+REPLACE INTO t1 VALUES (5, STRING_TO_VECTOR('[500,0,0,0]'), 5);
+affected rows: 2
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+# [5.3]: row 5 moved away; a stale node would win (0.3), row 6 (0.7) must.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+6
+# ---- REPLACE hitting the PK of one row and the unique key of another ----
+REPLACE INTO t1 VALUES (6, STRING_TO_VECTOR('[600,0,0,0]'), 7);
+affected rows: 3
+SELECT id, u FROM t1 WHERE id IN (6, 7) ORDER BY id;
+id	u
+6	7
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+8
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+6
+# ---- REPLACE with no conflict (plain insert) ----
+REPLACE INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'), 100);
+# ---- ODKU on the PK: vector changes ----
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[1,1,1,1]'), 8)
+ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[800,0,0,0]');
+affected rows: 2
+# ODKU with VALUES()/alias.
+INSERT INTO t1 VALUES (9, STRING_TO_VECTOR('[900,0,0,0]'), 9) AS n
+ON DUPLICATE KEY UPDATE v = n.v;
+affected rows: 2
+# ODKU on the unique key, non-vector column only.
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[1,1,1,1]'), 10)
+ON DUPLICATE KEY UPDATE u = 1010;
+affected rows: 2
+# ODKU that changes the PK.
+INSERT INTO t1 VALUES (11, STRING_TO_VECTOR('[1,1,1,1]'), 11)
+ON DUPLICATE KEY UPDATE id = 1100;
+affected rows: 2
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[800,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+8
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[900,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+9
+SELECT id, u FROM t1 WHERE id IN (10, 1000) ORDER BY id;
+id	u
+10	1010
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[11,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1100
+# No stale ranking: exact and ANN agree around every touched row.
+# k = 4: rows 3 and 13 tie for fifth place.
+ann_vs_exact q=[8,0,0,0] k=4 top1_match=1 ann=[4,10,12,1100] exact=[4,10,12,1100]
+# ---- short vectors: refused, row unchanged ----
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=44
+REPLACE INTO t1 VALUES (12, STRING_TO_VECTOR('[1,2]'), 12);
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+REPLACE INTO t1 VALUES (13, STRING_TO_VECTOR('[1,2]'), 14);
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+INSERT INTO t1 VALUES (15, STRING_TO_VECTOR('[1,1,1,1]'), 15)
+ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[1,2]');
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+INSERT INTO t1 VALUES (16, STRING_TO_VECTOR('[1,2]'), 16) AS n
+ON DUPLICATE KEY UPDATE v = n.v;
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+INSERT INTO t1 VALUES (5000, STRING_TO_VECTOR('[1,2]'), 5000)
+ON DUPLICATE KEY UPDATE u = 1;
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+SELECT id, u, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (12, 13, 14, 15, 16, 5000) ORDER BY id;
+id	u	VECTOR_TO_STRING(v)
+12	12	[1.20000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+13	13	[1.30000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+14	14	[1.40000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+15	15	[1.50000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+16	16	[1.60000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=55
+# REPLACE ... SELECT and INSERT IGNORE ... ODKU mixed batch.
+REPLACE INTO t1 SELECT id, STRING_TO_VECTOR(CONCAT('[', id + 0.25, ',0,0,0]')), u FROM t1 WHERE id BETWEEN 20 AND 25;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[22.25,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+22
+invariant_ok rows=30
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+6
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

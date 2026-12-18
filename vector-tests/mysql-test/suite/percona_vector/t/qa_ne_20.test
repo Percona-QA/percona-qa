@@ -1,0 +1,117 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # NE-20 (new): memory cap close to a realistic size (functional part).
+--echo # The plan sets the cap to 90 / 100 / 110 % of the spec-formula estimate
+--echo # for a 1M x 768 table and measures RSS: that is a performance run. Here
+--echo # the smallest cap that holds a 3000 x 64 graph is found by search, then
+--echo # 90 % is refused cleanly, 110 % works, and a mixed insert + ANN load at
+--echo # the cap gets clean refusals only (no partial graph, no corruption).
+--echo #
+--let $vq_inv_hide_rows = 1
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_dim = 64
+--let $vq_rows = 3000
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+ANALYZE TABLE t1;
+--echo # Search for the smallest cap that allows the cold load (to within 5 %).
+--let $vq_lo = 1024
+--let $vq_hi = 1073741824
+--disable_query_log
+while (`SELECT $vq_hi > $vq_lo * 1.05`)
+{
+  --let $vq_mid = `SELECT FLOOR(($vq_lo + $vq_hi) / 2)`
+  --source include/restart_mysqld_no_echo.inc
+  # The restart include turns the query log back on.
+  --disable_query_log
+  eval SET GLOBAL innodb_hnsw_max_memory = $vq_mid;
+  --error 0,ER_CAPACITY_EXCEEDED
+  SELECT id INTO @x FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 1;
+  if ($mysql_errno)
+  {
+    --let $vq_lo = $vq_mid
+  }
+  if (!$mysql_errno)
+  {
+    --let $vq_hi = $vq_mid
+  }
+}
+--enable_query_log
+--let $vq_need = $vq_hi
+--let $vq_per_node = `SELECT ROUND($vq_need / 3000)`
+--echo # bytes per node (not recorded, varies by build): see the checks below
+--let $vq_ok = `SELECT $vq_per_node BETWEEN 64 * 4 AND 64 * 4 + 16 * 2 * 8 * 8 + 4096`
+--echo # REVIEW: the bounds are loose (vector + neighbour lists + overhead).
+--echo per_node_estimate_plausible: $vq_ok
+--echo # 90 %: refused cleanly.
+--source include/restart_mysqld.inc
+--let $vq_cap = `SELECT FLOOR($vq_need * 0.9)`
+--disable_query_log
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+--replace_regex /capacity of [0-9]+ bytes/capacity of <N> bytes/
+--error ER_CAPACITY_EXCEEDED
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS after_refusal;
+--echo # 110 %: loads, then inserts are refused cleanly once the cap is hit.
+--let $vq_cap = `SELECT FLOOR($vq_need * 1.1)`
+--disable_query_log
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 1;
+--let $vq_i = 1
+--let $vq_ok_ins = 0
+--let $vq_refused = 0
+--disable_query_log
+while ($vq_i <= 2000)
+{
+  --error 0,ER_CAPACITY_EXCEEDED
+  eval INSERT INTO t1 VALUES (100000 + $vq_i, STRING_TO_VECTOR(CONCAT('[', $vq_i, '.5', REPEAT(',0', 63), ']')));
+  if ($mysql_errno)
+  {
+    --inc $vq_refused
+  }
+  if (!$mysql_errno)
+  {
+    --inc $vq_ok_ins
+  }
+  if (`SELECT $vq_i % 100 = 0`)
+  {
+    SELECT id INTO @x FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[5', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 1;
+  }
+  --inc $vq_i
+}
+--enable_query_log
+--echo # How many inserts fit under the 110 % cap varies from run to run (the
+--echo # graph's size depends on its random levels): only clean refusals are
+--echo # asserted; the counts go to var/log/qa_findability.log.
+--let $vq_ok = `SELECT $vq_refused > 0 OR $vq_ok_ins = 2000`
+--echo refusals_clean_or_all_fit: $vq_ok
+--exec echo "ne_20 inserts_ok=$vq_ok_ins refused=$vq_refused" >> $MYSQLTEST_VARDIR/log/qa_findability.log
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+DROP TABLE t1;

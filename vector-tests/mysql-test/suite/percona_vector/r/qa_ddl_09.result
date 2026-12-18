@@ -1,0 +1,187 @@
+#
+# DDL-09: tables that cannot be rebuilt in place.
+# A FULLTEXT index blocks an in-place rebuild, so the first ADD and the
+# last DROP (both rebuilds in v8) are refused INPLACE and run by COPY.
+# Adding or dropping a virtual column inside the last DROP's rebuild is
+# refused INPLACE too.
+#
+# ---- FULLTEXT: first ADD ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+d VARCHAR(20), FULLTEXT KEY fd (d));
+UPDATE t1 SET d = CONCAT('word', id);
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: InnoDB presently supports one FULLTEXT index creation at a time. Try ALGORITHM=COPY.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB presently supports one FULLTEXT index creation at a time. Try LOCK=SHARED.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+8
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+FTS_DOC_ID	4
+percona_vec_aux_id	5
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# FULLTEXT still works.
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('word7');
+id
+7
+# ---- FULLTEXT: replacing the vector index (not the last DROP) ----
+# Allowed INPLACE: no rebuild (the hidden column stays).
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# ---- FULLTEXT: last DROP ----
+ALTER TABLE t1 DROP KEY vk2, ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: InnoDB presently supports one FULLTEXT index creation at a time. Try ALGORITHM=COPY.
+ALTER TABLE t1 DROP KEY vk2;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+7
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+FTS_DOC_ID	4
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('word7');
+id
+7
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# ---- FULLTEXT and VECTOR in one CREATE, then both dropped ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+d VARCHAR(20), FULLTEXT KEY fd (d), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ALTER TABLE t1 DROP KEY fd, DROP KEY vk;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+DROP TABLE t1;
+# ---- virtual column dropped with the last DROP ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+c INT, g INT GENERATED ALWAYS AS (c + 1) VIRTUAL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET c = id;
+ALTER TABLE t1 DROP KEY vk, DROP COLUMN g, ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: INPLACE ADD or DROP of virtual columns cannot be combined with other ALTER TABLE actions. Try ALGORITHM=COPY.
+ALTER TABLE t1 DROP KEY vk, DROP COLUMN g, ALGORITHM=INPLACE, LOCK=NONE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: INPLACE ADD or DROP of virtual columns cannot be combined with other ALTER TABLE actions. Try ALGORITHM=COPY.
+ALTER TABLE t1 DROP KEY vk, DROP COLUMN g;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+SELECT COUNT(*), SUM(c) FROM t1;
+COUNT(*)	SUM(c)
+50	1275
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# ---- virtual column added with the last DROP ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET c = id;
+ALTER TABLE t1 DROP KEY vk, ADD COLUMN g INT GENERATED ALWAYS AS (c * 2) VIRTUAL,
+ADD KEY kg (g), ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: INPLACE ADD or DROP of virtual columns cannot be combined with other ALTER TABLE actions. Try ALGORITHM=COPY.
+ALTER TABLE t1 DROP KEY vk, ADD COLUMN g INT GENERATED ALWAYS AS (c * 2) VIRTUAL,
+ADD KEY kg (g);
+SELECT COUNT(*) FROM t1 WHERE g > 60;
+COUNT(*)
+20
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# ---- replacing the index while adding a virtual column: no rebuild ----
+# The hidden column stays, so INPLACE is allowed and labels are kept.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+DELETE FROM t1 WHERE id = 5;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=21 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8),
+ADD COLUMN g INT GENERATED ALWAYS AS (c + 1) VIRTUAL, ALGORITHM=INPLACE;
+affected rows: 0
+info: Records: 0  Duplicates: 0  Warnings: 0
+# Same label -> pk pairs as before; the counter moved only by the probe (+1).
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=20 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=22
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

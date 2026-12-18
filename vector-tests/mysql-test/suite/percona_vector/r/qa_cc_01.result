@@ -1,0 +1,102 @@
+#
+# CC-01: concurrent inserts of near (clustered) vectors.
+# 8, 16 and 32 sessions (64 in the stress runs), 20k+ rows in total:
+# every commit succeeds with zero deadlocks; one node per committed row.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE PROCEDURE ins(IN w INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE n INT DEFAULT 700;
+WHILE i < n DO
+INSERT INTO t1 VALUES (w * 100000 + i,
+STRING_TO_VECTOR(CONCAT('[', 10 + i / 10000, ',', 10 + w / 1000, ',10,10]')));
+SET i = i + 1;
+END WHILE;
+END|
+TRUNCATE TABLE t1;
+CALL ins(1);
+CALL ins(2);
+CALL ins(3);
+CALL ins(4);
+CALL ins(5);
+CALL ins(6);
+CALL ins(7);
+CALL ins(8);
+# 8 sessions
+SELECT COUNT(*) = 8 * 700 AS all_rows_committed FROM t1;
+all_rows_committed
+1
+invariant_ok rows=5600
+TRUNCATE TABLE t1;
+CALL ins(1);
+CALL ins(2);
+CALL ins(3);
+CALL ins(4);
+CALL ins(5);
+CALL ins(6);
+CALL ins(7);
+CALL ins(8);
+CALL ins(9);
+CALL ins(10);
+CALL ins(11);
+CALL ins(12);
+CALL ins(13);
+CALL ins(14);
+CALL ins(15);
+CALL ins(16);
+# 16 sessions
+SELECT COUNT(*) = 16 * 700 AS all_rows_committed FROM t1;
+all_rows_committed
+1
+invariant_ok rows=11200
+TRUNCATE TABLE t1;
+CALL ins(1);
+CALL ins(2);
+CALL ins(3);
+CALL ins(4);
+CALL ins(5);
+CALL ins(6);
+CALL ins(7);
+CALL ins(8);
+CALL ins(9);
+CALL ins(10);
+CALL ins(11);
+CALL ins(12);
+CALL ins(13);
+CALL ins(14);
+CALL ins(15);
+CALL ins(16);
+CALL ins(17);
+CALL ins(18);
+CALL ins(19);
+CALL ins(20);
+CALL ins(21);
+CALL ins(22);
+CALL ins(23);
+CALL ins(24);
+CALL ins(25);
+CALL ins(26);
+CALL ins(27);
+CALL ins(28);
+CALL ins(29);
+CALL ins(30);
+CALL ins(31);
+CALL ins(32);
+# 32 sessions
+SELECT COUNT(*) = 32 * 700 AS all_rows_committed FROM t1;
+all_rows_committed
+1
+invariant_ok rows=22400
+deadlocks: 0
+# Rows are findable: each worker's first row (expected 32).
+SELECT COUNT(*) AS found FROM t1 a
+WHERE a.id % 100000 = 0 AND a.id = (SELECT b.id FROM t1 b ORDER BY DISTANCE(b.v, a.v, 'EUCLIDEAN'), b.id LIMIT 1);
+found
+32
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=22400 distinct_ids=22400 distinct_base_pks=22400 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DROP PROCEDURE ins;
+DROP TABLE t1;

@@ -1,0 +1,104 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # NE-14: look-alike table names.
+--echo # percona_vec_hnsw_foo, a name with trailing characters after the second
+--echo # id, percona_vec_data: all allowed; only the exact 16-hex pattern
+--echo # (percona_vec_hnsw_<hex>_<hex>) is reserved. Any build.
+--echo #
+--let $vq_n = 12
+while ($vq_n)
+{
+  if ($vq_n == 12)
+  {
+    --let $vq_name = percona_vec_hnsw_foo
+  }
+  if ($vq_n == 11)
+  {
+    --let $vq_name = percona_vec_hnsw_0000000000000001_0000000000000002x
+  }
+  if ($vq_n == 10)
+  {
+    --let $vq_name = percona_vec_hnsw_0000000000000001_0000000000000002_3
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_name = percona_vec_data
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_name = percona_vec_hnsw_
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_name = percona_vec_hnsw_1
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_name = percona_vec_hnsw_1_
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_name = percona_vec_hnsw__1
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_name = percona_vec_hnsw_g_1
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_name = xpercona_vec_hnsw_1_2
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_name = percona_vec_ivf_1_2
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_name = percona_vec_hnsw_1-2
+  }
+  eval CREATE TABLE `$vq_name` (id INT PRIMARY KEY);
+  eval INSERT INTO `$vq_name` VALUES (1);
+  eval RENAME TABLE `$vq_name` TO `r_$vq_name`;
+  eval RENAME TABLE `r_$vq_name` TO `$vq_name`;
+  eval DROP TABLE `$vq_name`;
+  --dec $vq_n
+}
+--echo # Reserved (exact pattern, any hex length up to 16, both ids present).
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_1_2 (id INT PRIMARY KEY);
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_00000000000000ab_00000000000000cd (id INT PRIMARY KEY);
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_ffffffffffffffff_ffffffffffffffff (id INT PRIMARY KEY);
+--echo # REVIEW: 17 hex digits, upper-case hex.
+--error 0,ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_10000000000000000_1 (id INT PRIMARY KEY);
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE IF EXISTS percona_vec_hnsw_10000000000000000_1;
+--error 0,ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_AB_CD (id INT PRIMARY KEY);
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE IF EXISTS percona_vec_hnsw_AB_CD;
+--echo # Look-alikes in another schema and as a vector table.
+CREATE DATABASE db2;
+CREATE TABLE db2.percona_vec_hnsw_foo (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                                       VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO db2.percona_vec_hnsw_foo VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM db2.percona_vec_hnsw_foo ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SHOW TABLES FROM db2;
+DROP DATABASE db2;

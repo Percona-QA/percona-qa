@@ -1,0 +1,631 @@
+#
+# CR-20 (new): crash in the aux DD-drop window.
+# DROP INDEX with a crash between the aux tablespace drop (DDL-logged)
+# and its DD entry drop (not logged). Known gap (spec section 21): the DD
+# and the tablespace may disagree. No query that enumerates InnoDB tables
+# may crash. The actual behaviour is recorded.
+#
+# The window is reached with the InnoDB DDL-log crash points of the
+# statement (delete-space and drop logs), and simulated without a crash
+# by vec_aux_dd_drop_force_error.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_1';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_after_delete_space_log_1
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_2';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_after_delete_space_log_2
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_3';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_after_delete_space_log_3
+SET SESSION debug = '-d,ddl_log_crash_after_delete_space_log_3';
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_before_drop_log_1';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_before_drop_log_1
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_before_drop_log_2';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_before_drop_log_2
+SET SESSION debug = '-d,ddl_log_crash_before_drop_log_2';
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_drop_log_1';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_after_drop_log_1
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_drop_log_2';
+# ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8) at ddl_log_crash_after_drop_log_2
+SET SESSION debug = '-d,ddl_log_crash_after_drop_log_2';
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_1';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_delete_space_log_1
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_2';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_delete_space_log_2
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_3';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_delete_space_log_3
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_4';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_delete_space_log_4
+SET SESSION debug = '-d,ddl_log_crash_after_delete_space_log_4';
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_before_drop_log_1';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_before_drop_log_1
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_before_drop_log_2';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_before_drop_log_2
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_before_drop_log_3';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_before_drop_log_3
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_before_drop_log_4';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_before_drop_log_4
+SET SESSION debug = '-d,ddl_log_crash_before_drop_log_4';
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_drop_log_1';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_drop_log_1
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_drop_log_2';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_drop_log_2
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_drop_log_3';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_drop_log_3
+# Enumerations of InnoDB tables must not crash.
+SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SELECT * FROM information_schema.innodb_tablestats;
+SHOW TABLE STATUS FROM test;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+SET SESSION debug = '+d,ddl_log_crash_after_drop_log_4';
+# ALTER TABLE t1 DROP INDEX vk at ddl_log_crash_after_drop_log_4
+SET SESSION debug = '-d,ddl_log_crash_after_drop_log_4';
+DROP TABLE t1;
+# After DROP TABLE nothing may be left behind.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+# ---- DD drop failure without a crash ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SET SESSION debug = '+d,vec_aux_dd_drop_force_error';
+ALTER TABLE t1 DROP INDEX vk;
+SHOW WARNINGS;
+Level	Code	Message
+SET SESSION debug = '-d,vec_aux_dd_drop_force_error';
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT * FROM information_schema.tables;
+SELECT * FROM information_schema.innodb_tables;
+# restart
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+DROP TABLE t1;
+# REVIEW: whether the orphan DD entry is cleaned up by now.
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+#sql-<TMP>.ibd
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0

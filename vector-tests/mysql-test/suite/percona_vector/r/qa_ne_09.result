@@ -1,0 +1,50 @@
+#
+# NE-09: dimension 1.
+# A VECTOR(1) index works; ANN equals the exact ordering.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(1) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 5;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[250.4]'),'EUCLIDEAN') limit 5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 5;
+id
+250
+251
+249
+252
+248
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 5;
+id
+250
+251
+249
+252
+248
+# Full ordering agrees for LIMIT 50 at several points.
+ordering_mismatches: 0
+# Negative values, updates, the wrong dimension.
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[-5]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-4]'), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+UPDATE t1 SET v = STRING_TO_VECTOR('[1000]') WHERE id = 3;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[999]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1,2]'));
+Got one of the listed errors
+# got: ER_DATA_TOO_LONG (1406)
+invariant_ok rows=501
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 3;
+id
+250
+251
+249
+DROP TABLE t1;

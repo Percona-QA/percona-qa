@@ -1,0 +1,73 @@
+#
+# DDL-11: LOCK= on ALTERs of a table with a vector index.
+# LOCK=NONE is refused while a vector index exists (the aux is written
+# outside the row log); LOCK=SHARED/EXCLUSIVE/DEFAULT work. The last DROP
+# is an ordinary rebuild and may run with LOCK=NONE.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+KEY kc (c), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# Refused with LOCK=NONE.
+ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=INPLACE, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 ADD COLUMN d INT, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 DROP KEY kc, ADD KEY kc2 (c), LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 FORCE, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 ENGINE=InnoDB, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+CREATE INDEX kc3 ON t1 (c, id) LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+# COPY never takes LOCK=NONE.
+ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=COPY, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.
+# Accepted with the other lock levels.
+ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=INPLACE, LOCK=SHARED;
+ALTER TABLE t1 DROP COLUMN d, ALGORITHM=INPLACE, LOCK=EXCLUSIVE;
+ALTER TABLE t1 ADD COLUMN d INT, LOCK=DEFAULT;
+ALTER TABLE t1 DROP COLUMN d, ALGORITHM=COPY, LOCK=SHARED;
+CREATE INDEX kc3 ON t1 (c, id) LOCK=SHARED;
+DROP INDEX kc3 ON t1 LOCK=EXCLUSIVE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=101
+# REVIEW: OPTIMIZE TABLE maps to a rebuild; record what it reports.
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# The last DROP may run online.
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=NONE;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# The table is ordinary again: LOCK=NONE works for other changes.
+ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t1 DROP COLUMN d, ALGORITHM=INPLACE, LOCK=NONE;
+# The first ADD is a rebuild that writes the aux: not online.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8) LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: InnoDB does not support LOCK=NONE on a table with a vector index. Try LOCK=SHARED.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), LOCK=SHARED;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

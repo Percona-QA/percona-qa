@@ -1,0 +1,93 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-13: undo / purge interaction.
+--echo # A long-running REPEATABLE READ reader; many updates and deletes; purge
+--echo # runs; crash; restart. The reader sees pre-delete rows until it ends.
+--echo # After restart purged rows are never returned.
+--echo #
+# qa_cr_13-master.opt (a default value) gives this test a server of its own:
+# on a shared server earlier tests left over 1M transactions for purge, and
+# wait_innodb_all_purged.inc timed out (9.7, 3 Nov).
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 500
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--connect (reader, localhost, root,,)
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t1;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--connection default
+DELETE FROM t1 WHERE id BETWEEN 90 AND 110;
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 10000, ',0,0,0]')) WHERE id BETWEEN 200 AND 300;
+UPDATE t1 SET id = id + 5000 WHERE id BETWEEN 400 AND 420;
+--echo # Purge cannot remove what the reader still needs.
+SET GLOBAL innodb_purge_run_now = ON;
+--connection reader
+--echo # The reader's snapshot: deleted rows are still visible to it by PK...
+SELECT COUNT(*) FROM t1 WHERE id BETWEEN 90 AND 110;
+--echo # ... and through the index (spec section 16: every returned row is
+--echo # visible to the snapshot; with DELETE only, the set does not change).
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # REVIEW: after UPDATEs a pre-existing row may drop out for this
+--echo # snapshot (spec section 16); record the result.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[410,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+COMMIT;
+--disconnect reader
+--connection default
+SET GLOBAL innodb_purge_run_now = ON;
+--source include/wait_innodb_all_purged.inc
+--echo # Purged: never returned.
+--echo # LIMIT 2: rows 88 and 112 tie for third place.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # Crash with a fresh reader open and new deletes pending purge.
+--connect (reader, localhost, root,,)
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t1;
+--connection default
+DELETE FROM t1 WHERE id BETWEEN 1 AND 50;
+SET GLOBAL innodb_purge_stop_now = ON;
+UPDATE t1 SET v = STRING_TO_VECTOR('[-1,-1,-1,-1]') WHERE id = 60;
+--source include/kill_and_restart_mysqld.inc
+--disconnect reader
+--connection default
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # LIMIT 2: rows 88 and 112 tie for third place.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1,-1,-1,-1]'), 'EUCLIDEAN') LIMIT 1;
+SET GLOBAL innodb_purge_run_now = ON;
+--source include/wait_innodb_all_purged.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--echo # v8: purge frees old versions of aux rows (NE-13); the aux verify stays clean.
+--source ../include/qa_verify.inc
+CHECK TABLE t1;
+DROP TABLE t1;

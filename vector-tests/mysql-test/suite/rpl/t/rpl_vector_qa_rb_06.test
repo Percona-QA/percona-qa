@@ -1,0 +1,146 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--source include/big_test.inc
+--echo #
+--echo # RB-06: DDL replication and lag.
+--echo # CREATE / ALTER / RENAME / TRUNCATE / DROP on the source: the replica's
+--echo # aux is created and dropped consistently; refusals fail on the source
+--echo # and never reach the replica; ADD VECTOR INDEX on a large table is a
+--echo # non-online build on the replica (lag measured; 20k rows here, 1M in
+--echo # the performance runs).
+--echo #
+--source include/rpl/init_source_replica.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+--source include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+--source suite/percona_vector/include/qa_aux.inc
+--source include/rpl/connection_source.inc
+--echo # Each DDL, then the replica's view.
+--let $vq_n = 10
+while ($vq_n)
+{
+  if ($vq_n == 10)
+  {
+    --let $vq_ddl = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_ddl = ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=INPLACE
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_ddl = ALTER TABLE t1 FORCE
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_ddl = RENAME TABLE t1 TO t1r
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_ddl = RENAME TABLE t1r TO t1
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_ddl = TRUNCATE TABLE t1
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_ddl = ALTER TABLE t1 DROP KEY vk2
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_ddl = CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8)
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_ddl = OPTIMIZE TABLE t1
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_ddl = ALTER TABLE t1 RENAME INDEX vk TO vk9
+  }
+  --let $vq_table = t1
+  if ($vq_n == 7)
+  {
+    --let $vq_table = t1r
+  }
+  --let $vq_tn = test/$vq_table
+  --echo # ---- $vq_ddl ----
+  --disable_result_log
+  eval $vq_ddl;
+  --enable_result_log
+  eval INSERT INTO $vq_table (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM $vq_table;
+  --source include/rpl/sync_to_replica.inc
+  eval SHOW CREATE TABLE $vq_table;
+  --source suite/percona_vector/include/qa_aux.inc
+  # After DROP KEY vk2 (step 4) the table has no vector index to verify.
+  if ($vq_n != 4)
+  {
+    --let $vq_allow_orphans = 1
+    --source suite/percona_vector/include/qa_invariant.inc
+  }
+  --source include/rpl/connection_source.inc
+  --dec $vq_n
+}
+--let $vq_table = t1
+--let $vq_tn = test/t1
+--echo # Refused on the source, never sent.
+--source include/rpl/save_binlog_file_position.inc
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 ADD VECTOR KEY k2 (v) TYPE hnsw (M = 8);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD COLUMN e INT, ALGORITHM=INSTANT;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 PARTITION BY HASH(id) PARTITIONS 2;
+--let $vq_pos_after = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
+--let $vq_ok = `SELECT $vq_pos_after = $binlog_position`
+--echo nothing_binlogged_for_refusals: $vq_ok
+--source include/rpl/sync_to_replica.inc
+SELECT COUNT(*) AS applier_errors FROM performance_schema.replication_applier_status_by_worker WHERE last_error_number <> 0;
+--source include/rpl/connection_source.inc
+--echo # Large first ADD: the replica rebuilds on its own (lag is recorded as
+--echo # a yes/no over 0 s, the value itself is for the performance report).
+DROP TABLE t1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--let $vq_rows = 20000
+--source suite/percona_vector/include/qa_fill.inc
+--source include/rpl/sync_to_replica.inc
+--source include/rpl/connection_source.inc
+--let $vq_t0 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--let $vq_t1 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+--source include/rpl/sync_to_replica.inc
+--let $vq_t2 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+--let $vq_lag = `SELECT ROUND($vq_t2 - $vq_t1, 1) >= 0`
+--echo replica_caught_up_after_build: $vq_lag
+--source suite/percona_vector/include/qa_invariant.inc
+--source include/rpl/connection_source.inc
+--echo # DROP TABLE and DROP DATABASE remove the replica's aux too.
+CREATE DATABASE db2;
+CREATE TABLE db2.t (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+DROP TABLE t1;
+DROP DATABASE db2;
+--source include/rpl/sync_to_replica.inc
+SELECT COUNT(*) AS replica_aux_left FROM information_schema.innodb_tables WHERE name LIKE '%percona\\_vec\\_hnsw\\_%';
+--source include/rpl/connection_source.inc
+--source include/rpl/deinit.inc

@@ -1,0 +1,93 @@
+#
+# DDL-24: the reserved hidden column name percona_vec_aux_id.
+# A user column may not take it, on any table (with or without a vector
+# index), in any letter case, by CREATE, ADD, CHANGE or RENAME COLUMN.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+percona_vec_aux_id BIGINT, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, percona_vec_aux_id BIGINT);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, PERCONA_VEC_AUX_ID INT);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, `Percona_Vec_Aux_Id` INT);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TABLE t1 (percona_vec_aux_id BIGINT UNSIGNED PRIMARY KEY);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY,
+percona_vec_aux_id INT GENERATED ALWAYS AS (id + 1) VIRTUAL);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TABLE t1 AS SELECT 1 AS id, 2 AS percona_vec_aux_id;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+CREATE TEMPORARY TABLE t1 (id INT PRIMARY KEY, percona_vec_aux_id INT);
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+# Look-alikes are fine.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+percona_vec_aux_id2 INT, percona_vec_aux INT, vec_aux_id INT,
+VECTOR KEY vk (v) TYPE hnsw);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `percona_vec_aux_id2` int DEFAULT NULL,
+  `percona_vec_aux` int DEFAULT NULL,
+  `vec_aux_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# ALTER paths, with the vector index present.
+ALTER TABLE t1 ADD COLUMN percona_vec_aux_id INT;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+ALTER TABLE t1 ADD COLUMN Percona_Vec_Aux_Id INT, ALGORITHM=COPY;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+ALTER TABLE t1 CHANGE vec_aux_id percona_vec_aux_id INT;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+ALTER TABLE t1 RENAME COLUMN vec_aux_id TO percona_vec_aux_id;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+ALTER TABLE t1 RENAME COLUMN vec_aux_id TO PERCONA_VEC_AUX_ID, ALGORITHM=INPLACE;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+# The hidden column itself cannot be addressed.
+ALTER TABLE t1 DROP COLUMN percona_vec_aux_id;
+Got one of the listed errors
+# got: ER_CANT_DROP_FIELD_OR_KEY (1091)
+ALTER TABLE t1 RENAME COLUMN percona_vec_aux_id TO x;
+Got one of the listed errors
+# got: ER_BAD_FIELD_ERROR (1054)
+ALTER TABLE t1 MODIFY percona_vec_aux_id INT;
+Got one of the listed errors
+# got: ER_BAD_FIELD_ERROR (1054)
+ALTER TABLE t1 ADD KEY k (percona_vec_aux_id);
+Got one of the listed errors
+# got: ER_KEY_COLUMN_DOES_NOT_EXITS (1072)
+SELECT percona_vec_aux_id FROM t1;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'field list'
+INSERT INTO t1 (id, v, percona_vec_aux_id) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 5);
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'field list'
+UPDATE t1 SET percona_vec_aux_id = 5;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'field list'
+# SELECT * never shows it.
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SELECT * FROM t1;
+id	v	percona_vec_aux_id2	percona_vec_aux	vec_aux_id
+1	0x0000803F000000000000000000000000	NULL	NULL	NULL
+# ALTER paths after the last DROP (no hidden column any more): still reserved.
+ALTER TABLE t1 DROP KEY vk;
+ALTER TABLE t1 ADD COLUMN percona_vec_aux_id INT;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+ALTER TABLE t1 RENAME COLUMN vec_aux_id TO percona_vec_aux_id;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+DROP TABLE t1;
+# On a plain table.
+CREATE TABLE t2 (id INT PRIMARY KEY, c INT);
+ALTER TABLE t2 ADD COLUMN percona_vec_aux_id INT;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+ALTER TABLE t2 CHANGE c percona_vec_aux_id INT;
+ERROR 42000: Incorrect column name 'percona_vec_aux_id'
+# REVIEW: views and derived tables are not stored tables.
+CREATE VIEW v2 AS SELECT id AS percona_vec_aux_id FROM t2;
+# got:  (0)
+DROP VIEW IF EXISTS v2;
+SELECT percona_vec_aux_id FROM (SELECT id AS percona_vec_aux_id FROM t2) dt;
+percona_vec_aux_id
+DROP TABLE t2;

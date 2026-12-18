@@ -1,0 +1,166 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # DDL-28: the last DROP runs online.
+--echo # It is a rebuild without the hidden column, so DML during it reaches
+--echo # the new table through the row log. INSERT, UPDATE (vector and non-
+--echo # vector column) and DELETE are applied; the table gets a new id.
+--echo #
+--source include/count_sessions.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 1000
+--source ../include/qa_fill.inc
+UPDATE t1 SET c = id;
+--source ../include/qa_ncols.inc
+--let $vq_tid_before = `SELECT table_id FROM information_schema.innodb_tables WHERE name = 'test/t1'`
+
+--connect (con1, localhost, root,,)
+SET DEBUG_SYNC = 'row_log_table_apply1_before SIGNAL rebuilt WAIT_FOR dml_done';
+--send ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=NONE
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR rebuilt TIMEOUT 60';
+--echo # Concurrent DML while the rebuild is in progress.
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1001,0,0,0]'), 1001),
+                      (1002, STRING_TO_VECTOR('[1002,0,0,0]'), 1002);
+UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 2;
+UPDATE t1 SET c = -1 WHERE id BETWEEN 10 AND 19;
+UPDATE t1 SET id = 2000 WHERE id = 3;
+DELETE FROM t1 WHERE id BETWEEN 100 AND 149;
+BEGIN;
+INSERT INTO t1 VALUES (1003, STRING_TO_VECTOR('[1003,0,0,0]'), 1003);
+ROLLBACK;
+--echo # Vector queries still use the old index while it is being dropped.
+--echo # Row 2 now holds [5000,0,0,0], so the nearest row is 2.
+--echo # Returned 1002 on vector-mvp and in 6 of 8 runs on 9.7 (see
+--echo # qa_repro_far_point).
+--echo # The control at the end runs the same DML with no DDL in progress.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001.2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET DEBUG_SYNC = 'now SIGNAL dml_done';
+--connection con1
+--reap
+SET DEBUG_SYNC = 'RESET';
+--disconnect con1
+--connection default
+--source include/wait_until_count_sessions.inc
+
+--let $vq_tid_after = `SELECT table_id FROM information_schema.innodb_tables WHERE name = 'test/t1'`
+if ($vq_tid_before == $vq_tid_after)
+{
+  --echo ERROR: the last DROP did not rebuild
+}
+--source ../include/qa_ncols.inc
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+SELECT COUNT(*), SUM(c), MAX(id) FROM t1;
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (2, 3, 1001, 1002, 1003, 2000) ORDER BY id;
+SELECT COUNT(*) FROM t1 WHERE c = -1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+CHECK TABLE t1;
+
+--echo # Re-adding the index covers every row with fresh labels.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT COUNT(*) + 1 AS expected_next_label FROM t1;
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+--echo # Expected 2; the re-added index returned 1002 in 7 of 8 runs (row 2
+--echo # unreachable after ALTER ... ADD, qa_repro_far_point).
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # ---- a concurrent ALTER / DDL waits for the online DROP ----
+--connect (con1, localhost, root,,)
+SET DEBUG_SYNC = 'row_log_table_apply1_before SIGNAL rebuilt WAIT_FOR go';
+--send ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=NONE
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR rebuilt TIMEOUT 60';
+--connect (con2, localhost, root,,)
+--send ALTER TABLE t1 ADD COLUMN d INT
+--connection default
+let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for table metadata lock' AND info = 'ALTER TABLE t1 ADD COLUMN d INT';
+--source include/wait_condition.inc
+SET DEBUG_SYNC = 'now SIGNAL go';
+--connection con1
+--reap
+SET DEBUG_SYNC = 'RESET';
+--disconnect con1
+--connection con2
+--reap
+--disconnect con2
+--connection default
+--source include/wait_until_count_sessions.inc
+SHOW CREATE TABLE t1;
+--source ../include/qa_ncols.inc
+
+--echo # ---- the online DROP killed half way leaves the index intact ----
+ALTER TABLE t1 DROP COLUMN d;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_next_id.inc
+--connect (con1, localhost, root,,)
+--let $vq_con1_id = `SELECT CONNECTION_ID()`
+SET DEBUG_SYNC = 'row_log_table_apply1_before SIGNAL rebuilt WAIT_FOR never_comes';
+--send ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=NONE
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR rebuilt TIMEOUT 60';
+INSERT INTO t1 VALUES (3000, STRING_TO_VECTOR('[3000,0,0,0]'), 3000);
+--echo # A vector UPDATE during the DROP that is then rolled back: the index
+--echo # survives, so it must still have the new vector.
+UPDATE t1 SET v = STRING_TO_VECTOR('[7000,0,0,0]') WHERE id = 4;
+--replace_result $vq_con1_id <CON1>
+eval KILL QUERY $vq_con1_id;
+--connection con1
+--error ER_QUERY_INTERRUPTED
+--reap
+SET DEBUG_SYNC = 'RESET';
+--disconnect con1
+--connection default
+--source include/wait_until_count_sessions.inc
+SHOW CREATE TABLE t1;
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Expected 4. If the UPDATE was lost by the index this is permanent:
+--echo # the DROP did not happen, so nothing rebuilds the graph.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- control: the same DML with no DDL running ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 1000
+--source ../include/qa_fill.inc
+UPDATE t1 SET c = id;
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1001,0,0,0]'), 1001),
+                      (1002, STRING_TO_VECTOR('[1002,0,0,0]'), 1002);
+UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 2;
+--echo # Expected 2. If this also returns 1002 the miss above is an HNSW
+--echo # recall effect of this data set, not the online DROP.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t1;

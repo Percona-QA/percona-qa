@@ -1,0 +1,244 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # PS-11618 verification: COSINE metric for HNSW indexes. Complements the
+--echo # developer's cosine test (DDL, plans, zero vectors on INSERT/UPDATE/
+--echo # ALTER, NULL and zero query vectors, restart) with:
+--echo #   (1) graph quality at scale: 600 rows of 8-d vectors in every
+--echo #       direction - recall@10 against the exact path, every row top-1
+--echo #       for its own vector, rows returned in ascending distance;
+--echo #   (2) scale invariance: the same directions stored at other lengths
+--echo #       give the same neighbours;
+--echo #   (3) extreme magnitudes: in qa_repro_cosine_norm (open bug);
+--echo #   (4) zero vectors on the other write paths: multi-row INSERT,
+--echo #       INSERT ... SELECT, REPLACE, ON DUPLICATE KEY UPDATE, IGNORE,
+--echo #       LOAD DATA, a trigger, a multi-row UPDATE, inside a transaction;
+--echo #   (5) the metric argument: case, VECTOR_DISTANCE, a variable;
+--echo #       EUCLIDEAN_SQUARED on an euclidean index;
+--echo #   (6) kill -9 with an open transaction, then the checks of (1).
+--echo # Plans are read after ANALYZE TABLE (see PS-11839).
+--echo #
+--disable_query_log
+call mtr.add_suppression("has a vector value its vector index cannot use");
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_find_metric = COSINE
+# 8-d vectors in every direction: row n has components sin/cos of n.
+--let $vq_cols = WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 600), g AS (SELECT n, ROUND(SIN(n * 1.31 + 0.17), 4) c1, ROUND(SIN(n * 0.77 + 1.3), 4) c2, ROUND(COS(n * 2.03 + 0.4), 4) c3, ROUND(SIN(n * 0.53 + 2.1), 4) c4, ROUND(COS(n * 1.11 + 0.9), 4) c5, ROUND(SIN(n * 1.93 + 3.3), 4) c6, ROUND(COS(n * 0.29 + 1.7), 4) c7, ROUND(SIN(n * 2.71 + 0.6), 4) c8 FROM s)
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16, metric = cosine));
+eval INSERT INTO t1 $vq_cols SELECT n, STRING_TO_VECTOR(CONCAT('[', c1, ',', c2, ',', c3, ',', c4, ',', c5, ',', c6, ',', c7, ',', c8, ']')) FROM g;
+--echo # t2: the same directions, each row scaled by (n % 7 + 1) * 25.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16, metric = cosine));
+eval INSERT INTO t2 $vq_cols SELECT n, STRING_TO_VECTOR(CONCAT('[', c1 * (n % 7 + 1) * 25, ',', c2 * (n % 7 + 1) * 25, ',', c3 * (n % 7 + 1) * 25, ',', c4 * (n % 7 + 1) * 25, ',', c5 * (n % 7 + 1) * 25, ',', c6 * (n % 7 + 1) * 25, ',', c7 * (n % 7 + 1) * 25, ',', c8 * (n % 7 + 1) * 25, ']')) FROM g;
+--disable_result_log
+ANALYZE TABLE t1, t2;
+--enable_result_log
+
+DELIMITER |;
+CREATE PROCEDURE vq_cos_ascending(IN k INT, OUT n INT, OUT bad INT)
+BEGIN
+  DECLARE done INT DEFAULT 0;
+  DECLARE d, prev DOUBLE DEFAULT NULL;
+  DECLARE c CURSOR FOR
+    SELECT DISTANCE(v, @q, 'COSINE') FROM t1 FORCE INDEX (vk)
+     ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT k;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  SET n = 0, bad = 0;
+  OPEN c;
+  rd: LOOP
+    FETCH c INTO d;
+    IF done THEN LEAVE rd; END IF;
+    SET n = n + 1;
+    IF prev IS NOT NULL AND d < prev - 1e-9 THEN SET bad = bad + 1; END IF;
+    SET prev = d;
+  END LOOP;
+  CLOSE c;
+END|
+DELIMITER ;|
+
+--echo # ==== (1) graph quality at scale ====
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'COSINE') LIMIT 10", type, 1)
+--echo plan of a COSINE LIMIT 10 query: $vq_p
+--source ../include/qa_ps11618_quality.inc
+--source ../include/qa_invariant.inc
+--disable_query_log
+--source ../include/qa_all_findable.inc
+--disable_query_log
+--let $vq_d = `SELECT MAX(DISTANCE(v, v, 'COSINE')) < 1e-5 FROM t1`
+--echo distance of every row to itself is 0: $vq_d
+--let $vq_d = `SELECT MIN(DISTANCE(v, STRING_TO_VECTOR('[1,-1,1,-1,1,-1,1,-1]'), 'COSINE')) >= -1e-6 AND MAX(DISTANCE(v, STRING_TO_VECTOR('[1,-1,1,-1,1,-1,1,-1]'), 'COSINE')) <= 2 + 1e-6 FROM t1`
+--echo every distance is within [0, 2]: $vq_d
+
+--echo # ==== (2) scale invariance ====
+--let $vq_j = 1
+--let $vq_ov = 0
+while ($vq_j <= 20)
+{
+  eval SET @q = STRING_TO_VECTOR(CONCAT('[', SIN($vq_j * 3.7), ',', COS($vq_j * 1.9), ',', SIN($vq_j * 0.6 + 1), ',', COS($vq_j * 2.3), ',', SIN($vq_j * 1.4 + 2), ',', COS($vq_j * 0.8 + 3), ',', SIN($vq_j * 2.9), ',', COS($vq_j * 1.2 + 1), ']'));
+  --let $vq_o = `SELECT COUNT(*) FROM (SELECT id FROM t2 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT 10) a JOIN (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT 10) e USING (id)`
+  --let $vq_ov = `SELECT $vq_ov + $vq_o`
+  --inc $vq_j
+}
+--let $vq_ok = `SELECT $vq_ov >= 190`
+--echo scaled rows (t2, index) vs unit rows (t1, exact), top-10 overlap >= 95%: $vq_ok
+--exec echo "qa_ps11618 scaled overlap=$vq_ov/200" >> $MYSQLTEST_VARDIR/log/qa_findability.log
+SET @q = STRING_TO_VECTOR('[1,0.5,0,0,0,0,0,0.25]');
+--let $vq_a = `SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT 5) d`
+SET @q = STRING_TO_VECTOR('[1000,500,0,0,0,0,0,250]');
+--let $vq_b = `SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT 5) d`
+SET @q = STRING_TO_VECTOR('[0.001,0.0005,0,0,0,0,0,0.00025]');
+--let $vq_c = `SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT 5) d`
+--let $vq_ok = `SELECT '$vq_a' = '$vq_b' AND '$vq_a' = '$vq_c'`
+--echo query vector scaled by 1000 and by 0.001, same top-5: $vq_ok
+
+--echo # ==== (3) extreme magnitudes: see qa_repro_cosine_norm ====
+
+--echo # ==== (4) zero vectors on the other write paths ====
+--enable_query_log
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(2) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4, metric = cosine));
+INSERT INTO t5 VALUES (1, STRING_TO_VECTOR('[1,0]'));
+--echo # Negative zero is zero.
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t5 VALUES (2, STRING_TO_VECTOR('[-0,0]'));
+--echo # A multi-row INSERT is refused as a whole.
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t5 VALUES (2, STRING_TO_VECTOR('[1,1]')), (3, STRING_TO_VECTOR('[0,0]'));
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, s VARCHAR(20));
+INSERT INTO src VALUES (4, '[1,2]'), (5, '[0,0]');
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t5 SELECT id, STRING_TO_VECTOR(s) FROM src;
+--error ER_VECTOR_INDEX_WRONG_VALUE
+REPLACE INTO t5 VALUES (1, STRING_TO_VECTOR('[0,0]'));
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t5 VALUES (1, STRING_TO_VECTOR('[2,0]')) ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[0,0]');
+--echo # REVIEW: IGNORE may turn the refusal into a warning and skip the row.
+--disable_warnings
+--error 0,ER_VECTOR_INDEX_WRONG_VALUE
+INSERT IGNORE INTO t5 VALUES (6, STRING_TO_VECTOR('[0,0]'));
+--echo # got: $mysql_errname
+--error 0,ER_VECTOR_INDEX_WRONG_VALUE
+UPDATE IGNORE t5 SET v = STRING_TO_VECTOR('[0,0]') WHERE id = 1;
+--echo # got: $mysql_errname
+--enable_warnings
+--write_file $MYSQLTEST_VARDIR/tmp/qa_ps11618.txt
+7	[1,3]
+8	[0,0]
+EOF
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--error ER_VECTOR_INDEX_WRONG_VALUE
+eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/qa_ps11618.txt' INTO TABLE t5 (id, @s) SET v = STRING_TO_VECTOR(@s);
+--remove_file $MYSQLTEST_VARDIR/tmp/qa_ps11618.txt
+CREATE TRIGGER t5_bi BEFORE INSERT ON t5 FOR EACH ROW
+  SET NEW.v = IF(NEW.id = 9, STRING_TO_VECTOR('[0,0]'), NEW.v);
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t5 VALUES (9, STRING_TO_VECTOR('[1,1]'));
+DROP TRIGGER t5_bi;
+INSERT INTO t5 VALUES (10, STRING_TO_VECTOR('[0,1]'));
+--error ER_VECTOR_INDEX_WRONG_VALUE
+UPDATE t5 SET v = STRING_TO_VECTOR('[0,0]') WHERE id IN (1, 10);
+--echo # A refused statement inside a transaction keeps the transaction.
+BEGIN;
+INSERT INTO t5 VALUES (11, STRING_TO_VECTOR('[1,2]'));
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t5 VALUES (12, STRING_TO_VECTOR('[0,0]'));
+COMMIT;
+SELECT id FROM t5 ORDER BY id;
+SELECT COUNT(*) AS zero_vectors_stored FROM t5 WHERE DISTANCE(v, STRING_TO_VECTOR('[0,0]'), 'EUCLIDEAN') = 0;
+--disable_query_log
+--let $vq_tn = test/t5
+--let $vq_table = t5
+# The refused multi-row statements leave a node for their first row.
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--disable_query_log
+DROP TABLE t5, src;
+
+--echo # ==== (5) the metric argument ====
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'cosine') LIMIT 10", type, 1)
+--echo metric 'cosine' (lower case): $vq_p
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'COSINE') LIMIT 10", type, 1)
+--echo VECTOR_DISTANCE(..., 'COSINE'): $vq_p
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'EUCLIDEAN_SQUARED') LIMIT 10", type, 1)
+--echo EUCLIDEAN_SQUARED on the cosine index: $vq_p
+--echo # REVIEW: a metric in a variable is not a constant: refused, or no index.
+SET @m = 'COSINE';
+--disable_result_log
+--error 0,ER_WRONG_ARGUMENTS,ER_WRONG_PARAMETERS_TO_NATIVE_FCT,ER_WRONG_VALUE_FOR_TYPE
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), @m) LIMIT 10;
+--enable_result_log
+--let $vq_got = $mysql_errname
+if ($vq_got)
+{
+  --echo metric from a variable: refused ($vq_got)
+}
+if (!$vq_got)
+{
+  --let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), @m) LIMIT 10", type, 1)
+  --let $vq_r = `SELECT GROUP_CONCAT(id ORDER BY id) = (SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'COSINE') LIMIT 10) e) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), @m) LIMIT 10) d`
+  --echo metric from a variable: plan $vq_p, rows equal the exact COSINE top-10: $vq_r
+}
+CREATE TABLE t7 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+INSERT INTO t7 SELECT * FROM t1;
+--disable_result_log
+ANALYZE TABLE t7;
+--enable_result_log
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t7 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'EUCLIDEAN_SQUARED') LIMIT 10", type, 1)
+--let $vq_p2 = query_get_value("EXPLAIN SELECT id FROM t7 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0,0,0,0,1]'), 'COSINE') LIMIT 10", type, 1)
+--echo euclidean index: EUCLIDEAN_SQUARED $vq_p, COSINE $vq_p2
+DROP TABLE t7;
+
+--echo # ==== (6) kill -9 with an open transaction ====
+--connect (con1, localhost, root,, test)
+BEGIN;
+eval INSERT INTO t1 $vq_cols SELECT n + 1000, STRING_TO_VECTOR(CONCAT('[', c2, ',', c1, ',', c4, ',', c3, ',', c6, ',', c5, ',', c8, ',', c7, ']')) FROM g WHERE n <= 20;
+--connection default
+INSERT INTO t1 VALUES (2000, STRING_TO_VECTOR('[0.3,-0.2,0.9,0.1,-0.5,0.4,0.2,-0.7]'));
+--source include/kill_and_restart_mysqld.inc
+--disconnect con1
+--connection default
+--disable_query_log
+--let $vq_c = `SELECT COUNT(*) FROM t1`
+--echo rows after restart (600 + 1 committed, 20 rolled back): $vq_c
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--disable_query_log
+--source ../include/qa_all_findable.inc
+--disable_query_log
+--disable_result_log
+ANALYZE TABLE t1;
+--enable_result_log
+--source ../include/qa_ps11618_quality.inc
+--error ER_VECTOR_INDEX_WRONG_VALUE
+INSERT INTO t1 VALUES (2001, STRING_TO_VECTOR('[0,0,0,0,0,0,0,0]'));
+--echo zero vector after restart: refused
+
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_ps11618
+--let $assert_select = Assertion failure|Failed to open vector runtime|[Nn]a[Nn] distance
+--let $assert_count = 0
+--let $assert_text = No assertion or vector runtime error
+--source include/assert_grep.inc
+DROP PROCEDURE vq_cos_ascending;
+DROP TABLE t1, t2;
+--enable_query_log

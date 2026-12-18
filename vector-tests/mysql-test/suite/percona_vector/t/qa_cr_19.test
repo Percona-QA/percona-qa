@@ -1,0 +1,64 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CR-19: downgrade (MTR part).
+--echo # Starting the base binary on this datadir is outside MTR (one binary
+--echo # per run; see README for the manual procedure). This test checks what
+--echo # the downgrade path relies on: after the last DROP INDEX (v8) a table
+--echo # carries no hidden column, no aux table, no aux tablespace and no
+--echo # vector metadata in its DD entry, so an older server should open it.
+--echo # With the index present the DD entry does carry vector metadata, which
+--echo # an older server must refuse with a clear error (manual check).
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--echo # With the index: vector metadata in the DD entry (values masked).
+SET SESSION debug = '+d,skip_dd_table_access_check';
+--replace_regex /=[0-9]+;/=#;/
+SELECT t.name, t.se_private_data FROM mysql.tables t JOIN mysql.schemata s ON s.id = t.schema_id
+ WHERE s.name = 'test' AND t.name = 't1';
+--replace_regex /=[0-9]+;/=#;/
+SELECT i.name, i.type, i.se_private_data, i.options FROM mysql.indexes i
+  JOIN mysql.tables t ON t.id = i.table_id JOIN mysql.schemata s ON s.id = t.schema_id
+ WHERE s.name = 'test' AND t.name = 't1' ORDER BY i.ordinal_position;
+SET SESSION debug = '-d,skip_dd_table_access_check';
+--source ../include/qa_hidden_col.inc
+ALTER TABLE t1 DROP INDEX vk;
+--echo # After the last DROP: nothing vector-specific remains.
+SET SESSION debug = '+d,skip_dd_table_access_check';
+--replace_regex /=[0-9]+;/=#;/
+SELECT t.name, t.se_private_data FROM mysql.tables t JOIN mysql.schemata s ON s.id = t.schema_id
+ WHERE s.name = 'test' AND t.name = 't1';
+--replace_regex /=[0-9]+;/=#;/
+SELECT i.name, i.type, i.options FROM mysql.indexes i
+  JOIN mysql.tables t ON t.id = i.table_id JOIN mysql.schemata s ON s.id = t.schema_id
+ WHERE s.name = 'test' AND t.name = 't1' ORDER BY i.ordinal_position;
+SET SESSION debug = '-d,skip_dd_table_access_check';
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_ncols.inc
+--source ../include/qa_no_leftovers.inc
+SELECT name FROM information_schema.innodb_tablespaces WHERE name LIKE 'test/%' ORDER BY name;
+--echo # The table looks like one created without an index.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+SELECT name, n_cols, flag, row_format FROM information_schema.innodb_tables
+ WHERE name IN ('test/t1', 'test/t2') ORDER BY name;
+DROP TABLE t1, t2;

@@ -1,0 +1,68 @@
+#
+# RB-21 (new): a rebuild that fits on the source but not on the replica.
+# Each server checks a rebuild against its own innodb_hnsw_max_memory
+# and its own loaded graph (NE-22). Both servers get the same limit,
+# 1.5 L (L = the graph's memory); the source has just restarted (graph
+# not loaded, a rebuild needs about 1 L), the replica serves searches
+# (graph loaded, a rebuild needs about 2 L). 200 vector UPDATEs before
+# leave dead nodes (PS-11823), so a rebuild shows as nodes = rows.
+#   (A) OPTIMIZE TABLE: OK on the source; on the replica the refusal is
+#       only a result row, so replication carries on, but the replica
+#       keeps the old graph (dead nodes and all) without any error;
+#   (B) ALTER TABLE ... FORCE: OK on the source; the replica's applier
+#       stops with ER_CAPACITY_EXCEEDED (3170), table unchanged; after
+#       raising the limit and restarting the applier the replica converges.
+# REVIEW (A): a silent skip on the replica. If the replica stops instead,
+# the sync after OPTIMIZE times out.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 0.5, REPEAT(',0', 63), ']')) WHERE id <= 200;
+include/rpl/sync_to_replica.inc
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-003170");
+call mtr.add_suppression("Memory capacity of [0-9]+ bytes for 'innodb_hnsw_max_memory' exceeded");
+call mtr.add_suppression("The replica coordinator and worker threads are stopped");
+call mtr.add_suppression("Worker .* failed executing transaction");
+call mtr.add_suppression("Replica I/O for channel '': .*");
+call mtr.add_suppression("Error reconnecting to source");
+replica: graph loaded, dead nodes from the UPDATEs present: 1
+# The source restarts, so its graph is not loaded. The receiver is
+# stopped meanwhile (a debug source takes longer than its 10 retries).
+include/rpl/stop_receiver.inc
+include/rpl/restart_server.inc [server_number=1]
+[connection slave]
+include/rpl/start_receiver.inc
+[connection master]
+source: graph not loaded: 1
+# ==== (A) OPTIMIZE TABLE ====
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+include/rpl/sync_to_replica.inc
+replica: applier still running: Yes
+replica: old graph still loaded: 1
+replica: same nodes as before OPTIMIZE (not rebuilt): 1
+# ==== (B) ALTER TABLE ... FORCE ====
+[connection master]
+ALTER TABLE t1 FORCE;
+[connection slave]
+include/rpl/wait_for_applier_error.inc [errno=3170, 3030]
+replica: table not rebuilt: 1
+# Raise the limit on the replica and restart the applier.
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+include/rpl/start_applier.inc
+[connection master]
+include/rpl/sync_to_replica.inc
+invariant_ok rows=2000
+include/diff_tables.inc [master:t1, slave:t1]
+[connection master]
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+invariant_ok rows=2000
+DROP TABLE t1;
+include/rpl/deinit.inc

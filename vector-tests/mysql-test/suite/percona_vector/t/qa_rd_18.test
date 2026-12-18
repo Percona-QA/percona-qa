@@ -1,0 +1,83 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-18 (v8): NULL or non-finite query vector.
+--echo # NULL (literal, user variable, statement parameter): exact path
+--echo # (type=ALL), COUNT of the result = LIMIT n (v7 returned 0 through the
+--echo # index). NaN/Inf bytes: ER_DATA_OUT_OF_RANGE, no assertion or crash.
+--echo # Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 5;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 5) d;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(NULL, v, 'EUCLIDEAN') LIMIT 5) d;
+SET @q = NULL;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5) d;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @undefined_var, 'EUCLIDEAN') LIMIT 5) d;
+PREPARE s FROM 'SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 5) d';
+EXECUTE s USING @q;
+SET @q = STRING_TO_VECTOR('[3,0,0,0]');
+EXECUTE s USING @q;
+SET @q = NULL;
+EXECUTE s USING @q;
+DEALLOCATE PREPARE s;
+--echo # NULL from a function/subquery.
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, (SELECT NULL), 'EUCLIDEAN') LIMIT 5) d;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(NULL), 'EUCLIDEAN') LIMIT 5) d;
+--echo # NULL query + WHERE.
+SELECT COUNT(*) FROM (SELECT id FROM t1 WHERE id > 10 ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 50) d;
+
+--echo # ---- non-finite query vectors ----
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+--error ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+--error ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+--echo # +Inf and -Inf in different positions.
+--error ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'000000000000807F0000000000000000', 'EUCLIDEAN') LIMIT 1;
+--error ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'000000000000000000000000000080FF', 'EUCLIDEAN') LIMIT 1;
+--echo # Huge but finite components (overflow to Inf inside the distance).
+--error 0,ER_DATA_OUT_OF_RANGE
+--echo # Every distance is Inf here, so which row comes back is arbitrary.
+--replace_column 1 <ID>
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3e38,3e38,3e38,3e38]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # Wrong-length binary as the query vector.
+--echo # BUG PS-11580: a 1-d query vector returns a row through the index.
+--error 0,ER_DATA_OUT_OF_RANGE,ER_WRONG_ARGUMENTS,ER_INCORRECT_TYPE
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000803F', 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_DATA_OUT_OF_RANGE,ER_WRONG_ARGUMENTS,ER_INCORRECT_TYPE
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000803F00', 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+SET @q = X'0000C07F000000000000000000000000';
+--error ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
+--echo # The server is fine and the index answers.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t1;

@@ -1,0 +1,74 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-20 (PS-11618): a zero vector reaches a cosine index on the replica.
+--echo # The source's index is euclidean, so it stores [0,0]; the replica's copy
+--echo # has a cosine index, which refuses it. The applier must stop with
+--echo # ER_VECTOR_INDEX_WRONG_VALUE (HA_ERR_VECTOR_WRONG_VALUE in the row
+--echo # event), leave no partial row, and converge once the event is skipped.
+--echo # Both INSERT and UPDATE are checked.
+--echo #
+--source include/rpl/init_source_replica.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(2) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0]')), (2, STRING_TO_VECTOR('[0,1]'));
+--source include/rpl/sync_to_replica.inc
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-007043");
+call mtr.add_suppression("Replica: Column 'v' has a vector value its vector index cannot use");
+call mtr.add_suppression("The replica coordinator and worker threads are stopped");
+call mtr.add_suppression("Worker .* failed executing transaction");
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 4, metric = cosine);
+
+--echo # ---- INSERT of a zero vector ----
+--source include/rpl/connection_source.inc
+INSERT INTO t1 VALUES (3, STRING_TO_VECTOR('[0,0]'));
+INSERT INTO t1 VALUES (4, STRING_TO_VECTOR('[1,1]'));
+--source include/rpl/connection_replica.inc
+--let $slave_sql_errno = 7043, 1030
+--source include/rpl/wait_for_applier_error.inc
+--echo # No partial row on the replica.
+SELECT id FROM t1 ORDER BY id;
+--source suite/percona_vector/include/qa_rpl_skip_failed.inc
+--source include/rpl/connection_source.inc
+--source include/rpl/sync_to_replica.inc
+SELECT id FROM t1 ORDER BY id;
+
+--echo # ---- UPDATE to a zero vector ----
+--source include/rpl/connection_source.inc
+UPDATE t1 SET v = STRING_TO_VECTOR('[0,0]') WHERE id = 4;
+INSERT INTO t1 VALUES (5, STRING_TO_VECTOR('[2,1]'));
+--source include/rpl/connection_replica.inc
+--let $slave_sql_errno = 7043, 1030
+--source include/rpl/wait_for_applier_error.inc
+--echo # Row 4 keeps its vector on the replica.
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,1]'), 'COSINE') < 1e-6 AS unchanged FROM t1 WHERE id = 4;
+--source suite/percona_vector/include/qa_rpl_skip_failed.inc
+--source include/rpl/connection_source.inc
+--source include/rpl/sync_to_replica.inc
+SELECT id FROM t1 ORDER BY id;
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_allow_orphans = 1
+--source suite/percona_vector/include/qa_invariant.inc
+--let $vq_find_metric = COSINE
+--source suite/percona_vector/include/qa_all_findable.inc
+
+--source include/rpl/connection_source.inc
+DROP TABLE t1;
+--source include/rpl/deinit.inc

@@ -1,0 +1,128 @@
+#
+# CR-08: the label counter does not rewind.
+# Insert, kill -9, insert more; repeat (50 in the plan; 20 here, big-test
+# runs can raise the variable vq_loops). vec_aux_verify shows no duplicate ids and
+# post-recovery inserts behave normally.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (1 * 100 + 50, STRING_TO_VECTOR('[0,1,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (2 * 100 + 50, STRING_TO_VECTOR('[0,2,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (3 * 100 + 50, STRING_TO_VECTOR('[0,3,0,0]'));
+ROLLBACK;
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (4 * 100 + 50, STRING_TO_VECTOR('[0,4,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (5 * 100 + 50, STRING_TO_VECTOR('[0,5,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (6 * 100 + 50, STRING_TO_VECTOR('[0,6,0,0]'));
+ROLLBACK;
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (7 * 100 + 50, STRING_TO_VECTOR('[0,7,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (8 * 100 + 50, STRING_TO_VECTOR('[0,8,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (9 * 100 + 50, STRING_TO_VECTOR('[0,9,0,0]'));
+ROLLBACK;
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (10 * 100 + 50, STRING_TO_VECTOR('[0,10,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (11 * 100 + 50, STRING_TO_VECTOR('[0,11,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (12 * 100 + 50, STRING_TO_VECTOR('[0,12,0,0]'));
+ROLLBACK;
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (13 * 100 + 50, STRING_TO_VECTOR('[0,13,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (14 * 100 + 50, STRING_TO_VECTOR('[0,14,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (15 * 100 + 50, STRING_TO_VECTOR('[0,15,0,0]'));
+ROLLBACK;
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (16 * 100 + 50, STRING_TO_VECTOR('[0,16,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (17 * 100 + 50, STRING_TO_VECTOR('[0,17,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (18 * 100 + 50, STRING_TO_VECTOR('[0,18,0,0]'));
+ROLLBACK;
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (19 * 100 + 50, STRING_TO_VECTOR('[0,19,0,0]'));
+ROLLBACK;
+# Kill and restart
+# A rolled-back insert consumes labels that only the counter knows.
+BEGIN;
+INSERT INTO t1 VALUES (20 * 100 + 50, STRING_TO_VECTOR('[0,20,0,0]'));
+ROLLBACK;
+# Kill and restart
+counter_rewinds_over_20 kills: 0
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=120 distinct_ids=120 distinct_base_pks=120 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+invariant_ok rows=100
+# Post-recovery inserts behave normally and are found.
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,1,1,1]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,1,1,1]'), 'EUCLIDEAN') LIMIT 1;
+id
+1
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=121 distinct_ids=121 distinct_base_pks=121 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+DROP TABLE t1;

@@ -1,0 +1,48 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CC-06: READ UNCOMMITTED.
+--echo # A writer inserts without committing; the reader queries. Dirty rows are
+--echo # returned, as for any table (spec section 16). No crash, no duplicates.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--connect (writer, localhost, root,,)
+BEGIN;
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[25.01,0,0,0]') WHERE id = 40;
+--connection default
+SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT COUNT(*), COUNT(DISTINCT id) FROM
+  (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d;
+--connection writer
+ROLLBACK;
+--connection default
+--echo # After the rollback the dirty rows are gone.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+--disconnect writer
+DROP TABLE t1;

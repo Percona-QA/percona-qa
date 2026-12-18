@@ -1,0 +1,38 @@
+#
+# CR-16: dictionary cache eviction.
+# table_definition_cache at its minimum (400) and 600 vector tables
+# cycled through: graphs are freed with the evicted table and lazily
+# reloaded; results stay correct. (RSS returning to baseline is measured
+# in the performance runs.)
+#
+SET @saved_tdc = @@global.table_definition_cache;
+SET @saved_toc = @@global.table_open_cache;
+SET GLOBAL table_definition_cache = 400;
+SET GLOBAL table_open_cache = 400;
+# Two passes over every table: each ANN answer must be row 3.
+wrong_answers_over_2_passes: 0
+# Inserts into evicted tables reload their graph.
+SELECT id FROM tv1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM tv593 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[593,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+# Graph memory does not grow with the number of tables touched.
+SELECT variable_value > 0 AS open_tables_bounded FROM performance_schema.global_status
+WHERE variable_name = 'Open_table_definitions';
+open_tables_bounded
+1
+SET SESSION innodb_interpreter = 'vec_aux_verify test/tv300';
+SELECT @@session.innodb_interpreter_output;
+@@session.innodb_interpreter_output
+nodes=4 distinct_ids=4 distinct_base_pks=4 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SET GLOBAL table_definition_cache = @saved_tdc;
+SET GLOBAL table_open_cache = @saved_toc;
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0

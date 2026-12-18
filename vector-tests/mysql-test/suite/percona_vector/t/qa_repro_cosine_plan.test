@@ -1,0 +1,107 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # Repro (qa_ps11617, run 21 Oct): right after a same-name DROP + ADD of
+--echo # a vector index with new parameters (rebuilt in place since PS-11617),
+--echo # an ANN query with LIMIT 3 on 100 rows gets a full scan (ALL) until
+--echo # ANALYZE TABLE, FLUSH TABLES or a restart. The in-place same-name
+--echo # rebuild leaves the optimizer with the persisted row count, and the
+--echo # ordered vector path needs LIMIT < that count (the cause of PS-11839).
+--echo # A new-name ADD and ALGORITHM=COPY refresh the count and are fine.
+--echo # innodb_stats_auto_recalc is off so the persisted count stays at its
+--echo # CREATE TABLE value. Expected everywhere: plan=vector_ann.
+--echo #
+--disable_query_log
+SET @saved_recalc = @@global.innodb_stats_auto_recalc;
+SET GLOBAL innodb_stats_auto_recalc = OFF;
+--let $vq_ddl_t1 = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 12))
+--let $vq_fill = INSERT INTO t1 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100) SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',', (n * 7) % 11 + 1, ',', (n * 3) % 13 + 1, ',1]')) FROM s
+
+--echo # ==== (A) same-name switch to cosine, then step by step ====
+eval $vq_ddl_t1;
+eval $vq_fill;
+--let $vq_metric = EUCLIDEAN
+--let $vq_tag = A0 before, euclidean index
+--source ../include/qa_cp_state.inc
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, metric = cosine);
+--let $vq_metric = COSINE
+--let $vq_tag = A1 right after the ALTER
+--source ../include/qa_cp_state.inc
+--let $vq_tag = A2 again
+--source ../include/qa_cp_state.inc
+--disable_result_log
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') LIMIT 1;
+--enable_result_log
+--let $vq_tag = A3 after one COSINE ANN query (LIMIT 1)
+--source ../include/qa_cp_state.inc
+--disable_result_log
+ANALYZE TABLE t1;
+--enable_result_log
+--let $vq_tag = A4 after ANALYZE TABLE
+--source ../include/qa_cp_state.inc
+DROP TABLE t1;
+
+--echo # ==== (B) same-name M change, euclidean (the path (f) took) ====
+eval $vq_ddl_t1;
+eval $vq_fill;
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 16);
+--let $vq_metric = EUCLIDEAN
+--let $vq_tag = B1 right after the ALTER
+--source ../include/qa_cp_state.inc
+--disable_result_log
+ANALYZE TABLE t1;
+--enable_result_log
+--let $vq_tag = B2 after ANALYZE TABLE
+--source ../include/qa_cp_state.inc
+DROP TABLE t1;
+
+--echo # ==== (C) the same switch with ALGORITHM=COPY ====
+eval $vq_ddl_t1;
+eval $vq_fill;
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, metric = cosine), ALGORITHM=COPY;
+--let $vq_metric = COSINE
+--let $vq_tag = C1 right after the ALTER
+--source ../include/qa_cp_state.inc
+DROP TABLE t1;
+
+--echo # ==== (D) the same index in two statements (DROP, then ADD) ====
+eval $vq_ddl_t1;
+eval $vq_fill;
+ALTER TABLE t1 DROP KEY vk;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, metric = cosine);
+--let $vq_metric = COSINE
+--let $vq_tag = D1 right after ADD
+--source ../include/qa_cp_state.inc
+DROP TABLE t1;
+
+--echo # ==== (E) table created with metric = cosine, no ANALYZE ====
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 12, metric = cosine));
+eval $vq_fill;
+--let $vq_metric = COSINE
+--let $vq_tag = E1 right after the INSERT
+--source ../include/qa_cp_state.inc
+DROP TABLE t1;
+
+--echo # ==== (F) euclidean table: a full fill, then the plan (baseline) ====
+eval $vq_ddl_t1;
+eval $vq_fill;
+--let $vq_metric = EUCLIDEAN
+--let $vq_tag = F1 right after the INSERT
+--source ../include/qa_cp_state.inc
+DROP TABLE t1;
+SET GLOBAL innodb_stats_auto_recalc = @saved_recalc;
+--enable_query_log

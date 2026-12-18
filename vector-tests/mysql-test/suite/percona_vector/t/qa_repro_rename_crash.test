@@ -1,0 +1,144 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # Repro (PS-11784 through a crash): RENAME TABLE of a vector table to
+--echo # another schema, crashed at the InnoDB DDL-log rename steps (every
+--echo # occurrence: _1 is the base table, _2 the aux). qa_cr_22 (9.7, 10 Nov)
+--echo # found the aux .ibd already moved to db2/ while the recovered
+--echo # dictionary still has test.t1 with its vector index and the aux
+--echo # tablespace under test/: "Tablespace ... is missing!" and "Scanned file
+--echo # .../db2/percona_vec_hnsw_... cannot be opened because it is not in a
+--echo # sub-directory named for the schema".
+--echo # Expected after every crash: the RENAME is rolled back or completed as
+--echo # a whole (1 vector key, 1 aux in the dictionary, its file at the path the
+--echo # dictionary names, no new missing-tablespace message) and a vector
+--echo # search on the table returns row 7. A crashed search is PS-11784.
+--echo # REVIEW: at the aux step (_2) startup still logs two missing-tablespace
+--echo # messages before the rollback moves the file back (9.7, 10 Nov: the
+--echo # index then works). They are recorded below; fewer is better.
+--echo #
+--disable_query_log
+call mtr.add_suppression("percona_vec_hnsw_");
+call mtr.add_suppression("Tablespace .* is missing");
+call mtr.add_suppression("not in a sub-directory named for the schema");
+call mtr.add_suppression("Operating system error number 2 in a file operation");
+call mtr.add_suppression("Cannot open datafile");
+call mtr.add_suppression("Could not find a valid tablespace file");
+call mtr.add_suppression("Ignoring tablespace .* because it could not be opened");
+CREATE DATABASE db2;
+--source ../include/qa_cr22_state.inc
+--let $vq_missing_seen = $vq_missing_total
+--let $vq_point_n = 4
+while ($vq_point_n)
+{
+  --let $vq_point = ddl_log_crash_before_rename_space_log
+  if ($vq_point_n == 3)
+  {
+    --let $vq_point = ddl_log_crash_after_rename_space_log
+  }
+  if ($vq_point_n == 2)
+  {
+    --let $vq_point = ddl_log_crash_before_rename_table_log
+  }
+  if ($vq_point_n == 1)
+  {
+    --let $vq_point = ddl_log_crash_after_rename_table_log
+  }
+  --let $vq_count = 1
+  --let $vq_did_crash = 1
+  while ($vq_did_crash)
+  {
+    CREATE TABLE test.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                          VECTOR KEY vk (v) TYPE hnsw (M = 8));
+    INSERT INTO test.t1 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 30)
+      SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')) FROM s;
+    --let $vq_dbug = `SELECT CONCAT('$vq_point', '_', $vq_count)`
+    SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+    eval SET SESSION debug = '+d,$vq_dbug';
+    --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+    --error 0,CR_SERVER_LOST
+    RENAME TABLE test.t1 TO db2.t1;
+    --let $vq_did_crash = 0
+    if ($mysql_errno == 2013)
+    {
+      --let $vq_did_crash = 1
+      --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      --source include/wait_until_connected_again.inc
+      --disable_query_log
+      --source ../include/qa_cr22_state.inc
+      --let $vq_missing_new = `SELECT $vq_missing_total - $vq_missing_seen`
+      --let $vq_missing_seen = $vq_missing_total
+      --let $vq_where = `SELECT IFNULL((SELECT table_schema FROM information_schema.statistics WHERE table_schema IN ('test', 'db2') AND index_name = 'vk' LIMIT 1), 'none')`
+      --echo crash at $vq_dbug: table in $vq_where; vector keys $vq_keys, aux in dictionary $vq_auxdd, aux file at its dictionary path $vq_auxpath, new missing-tablespace messages $vq_missing_new
+      if ($vq_where != none)
+      {
+        --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+        SET @vq_ann = 'error';
+        --error 0,CR_SERVER_LOST,ER_INDEX_CORRUPT,ER_INNODB_INDEX_CORRUPT,ER_TABLESPACE_MISSING
+        eval SELECT id INTO @vq_ann FROM $vq_where.t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+        --let $vq_errno = $mysql_errno
+        if ($vq_errno == 2013)
+        {
+          --echo   search [7]: the server crashed (PS-11784)
+          --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+          --source include/wait_until_connected_again.inc
+          --disable_query_log
+        }
+        if ($vq_errno != 2013)
+        {
+          --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+          --let $vq_ann = `SELECT @vq_ann`
+          --echo   search [7]: $vq_ann
+        }
+      }
+    }
+    if (!$vq_did_crash)
+    {
+      --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      eval SET SESSION debug = '-d,$vq_dbug';
+    }
+    --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+    --disable_warnings
+    --error 0,CR_SERVER_LOST
+    DROP TABLE IF EXISTS test.t1, db2.t1;
+    --let $vq_drop_errno = $mysql_errno
+    --enable_warnings
+    if ($vq_drop_errno == 2013)
+    {
+      --echo   cleanup DROP TABLE crashed
+      --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      --source include/wait_until_connected_again.inc
+      --disable_query_log
+    }
+    if ($vq_drop_errno != 2013)
+    {
+      --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+    }
+    --inc $vq_count
+    if ($vq_count > 6)
+    {
+      --let $vq_did_crash = 0
+    }
+  }
+  --dec $vq_point_n
+}
+DROP DATABASE db2;
+--enable_query_log
+--let $vq_tn = test/t1
+--source ../include/qa_no_leftovers.inc

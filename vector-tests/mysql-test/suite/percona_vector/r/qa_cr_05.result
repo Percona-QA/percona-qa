@@ -1,0 +1,64 @@
+#
+# CR-05: crash after the aux sub-transactions commit, before the user
+# COMMIT. Hold the user transaction open, kill -9. The base row is rolled
+# back; aux rows remain as orphans; the row is never returned (F4).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+BEGIN;
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25.5,0,0,0]')), (1001, STRING_TO_VECTOR('[1001,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[7777,0,0,0]') WHERE id = 7;
+UPDATE t1 SET id = 5000 WHERE id = 8;
+DELETE FROM t1 WHERE id = 9;
+# Uncommitted work is visible inside the transaction.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+# The aux sub-transactions are already committed (and redo-logged).
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=54 distinct_ids=54 distinct_base_pks=53 dup_ids=0 dup_base_pks=1 labels_contiguous_from_1=1
+SET GLOBAL innodb_log_checkpoint_now = ON;
+# Kill and restart
+# Every change of the open transaction is gone.
+SELECT id FROM t1 WHERE id IN (7, 8, 9, 1000, 1001, 5000) ORDER BY id;
+id
+7
+8
+9
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+25
+26
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7777,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[8,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+8
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+9
+# Orphan nodes remain in the aux (nodes > rows).
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=54 distinct_ids=54 distinct_base_pks=53 dup_ids=0 dup_base_pks=1 labels_contiguous_from_1=1
+invariant_ok rows=50
+# Exact scan agrees.
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+25
+26
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

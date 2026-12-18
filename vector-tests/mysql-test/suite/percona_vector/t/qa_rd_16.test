@@ -1,0 +1,42 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-16: COSINE with a zero-length vector.
+--echo # DISTANCE([0,0,0,0], v, 'COSINE') in SELECT and ORDER BY: SQL NULL,
+--echo # exact path, no error or crash. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]')),
+                      (3, STRING_TO_VECTOR('[0,0,0,0]')), (4, STRING_TO_VECTOR('[1,1,0,0]'));
+--let $vq_table = t1
+--let $vq_start = 10
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+SELECT id, DISTANCE(STRING_TO_VECTOR('[0,0,0,0]'), v, 'COSINE') AS d FROM t1 WHERE id <= 4 ORDER BY id;
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'COSINE') AS d FROM t1 WHERE id <= 4 ORDER BY id;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(STRING_TO_VECTOR('[0,0,0,0]'), v, 'COSINE') LIMIT 3;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(STRING_TO_VECTOR('[0,0,0,0]'), v, 'COSINE') LIMIT 3) d;
+--echo # NULLs sort first in ascending order.
+SELECT id FROM t1 WHERE id <= 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'COSINE'), id;
+--echo # EUCLIDEAN from the zero vector uses the index and is well defined.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # DOT and COSINE on the stored zero vector.
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'DOT') AS dot, DISTANCE(v, v, 'COSINE') AS self_cos FROM t1 WHERE id = 3;
+DROP TABLE t1;

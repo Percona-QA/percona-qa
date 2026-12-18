@@ -1,0 +1,92 @@
+#
+# NE-22 (new): a rebuild under innodb_hnsw_max_memory.
+# OPTIMIZE TABLE / ALTER TABLE ... FORCE / a vector index replace build the
+# new graph while the old one is still in memory, so for a while they need
+# up to twice the graph's memory (developer note, 5 Nov).
+# Before each statement the old graph is loaded completely (an index scan
+# through every node); L = the graph memory then in use
+# (Innodb_hnsw_memory_used).
+#   (a) cap = 1.5 L: each rebuild is refused with ER_CAPACITY_EXCEEDED;
+#       table and index unchanged;
+#   (b) cap = 2.5 L: each rebuild succeeds;
+#   (c) right after a restart (old graph not loaded), cap = 1.5 L: REVIEW,
+#       record whether OPTIMIZE succeeds.
+# Memory before, after and at each step goes to var/log/qa_ne22_memory.log.
+# qa_ne_22-master.opt gives the test a fresh server.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+ANALYZE TABLE t1;
+# ==== (a) cap = 1.5 L: every rebuild is refused ====
+# OPTIMIZE TABLE t1
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	error	Memory capacity of <CAP> bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+test.t1	optimize	status	Operation failed
+Warnings:
+Error	3170	Memory capacity of <CAP> bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 FORCE
+ALTER TABLE t1 FORCE;
+Got one of the listed errors
+refused with ER_CAPACITY_EXCEEDED: 1
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 ENGINE = InnoDB
+ALTER TABLE t1 ENGINE = InnoDB;
+Got one of the listed errors
+refused with ER_CAPACITY_EXCEEDED: 1
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16);
+Got one of the listed errors
+refused with ER_CAPACITY_EXCEEDED: 1
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12)
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12);
+Got one of the listed errors
+refused with ER_CAPACITY_EXCEEDED: 1
+vector index now: vk
+table data unchanged: 1
+# ==== (b) cap = 2.5 L: every rebuild succeeds ====
+# OPTIMIZE TABLE t1
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 FORCE
+ALTER TABLE t1 FORCE;
+refused with ER_CAPACITY_EXCEEDED: 0
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 ENGINE = InnoDB
+ALTER TABLE t1 ENGINE = InnoDB;
+refused with ER_CAPACITY_EXCEEDED: 0
+vector index now: vk
+table data unchanged: 1
+# ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16);
+refused with ER_CAPACITY_EXCEEDED: 0
+vector index now: vk2
+table data unchanged: 1
+# ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12)
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12);
+refused with ER_CAPACITY_EXCEEDED: 0
+vector index now: vk
+table data unchanged: 1
+invariant_ok rows=3000
+# ==== (c) right after a restart, cap = 1.5 L (old graph not loaded) ====
+# restart
+# REVIEW: record whether this succeeds.
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+invariant_ok rows=3000
+DROP TABLE t1;

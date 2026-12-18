@@ -1,0 +1,366 @@
+#
+# DDL-17: a vector index beside FULLTEXT, SPATIAL and secondary indexes.
+#
+# ---- FULLTEXT + VECTOR: both hidden columns coexist ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+d VARCHAR(40), FULLTEXT KEY fd (d),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET d = CONCAT('doc', id, ' common');
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+FTS_DOC_ID	4
+percona_vec_aux_id	5
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+8
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+SELECT COUNT(*) FROM t1 WHERE MATCH(d) AGAINST ('common');
+COUNT(*)
+100
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('doc42');
+id
+42
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# Drop FULLTEXT first, then VECTOR; then the reverse order.
+ALTER TABLE t1 DROP KEY fd;
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+percona_vec_aux_id	4
+FTS_DOC_ID	7
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+ALTER TABLE t1 DROP KEY vk;
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+DROP TABLE t1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+d VARCHAR(40), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET d = CONCAT('doc', id, ' common');
+ALTER TABLE t1 ADD FULLTEXT KEY fd (d);
+Warnings:
+Warning	124	InnoDB rebuilding table to add column FTS_DOC_ID
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+FTS_DOC_ID	4
+percona_vec_aux_id	5
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=101 max_id=100
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+id=51 base_pk=51 nb=<NB>
+id=52 base_pk=52 nb=<NB>
+id=53 base_pk=53 nb=<NB>
+id=54 base_pk=54 nb=<NB>
+id=55 base_pk=55 nb=<NB>
+id=56 base_pk=56 nb=<NB>
+id=57 base_pk=57 nb=<NB>
+id=58 base_pk=58 nb=<NB>
+id=59 base_pk=59 nb=<NB>
+id=60 base_pk=60 nb=<NB>
+id=61 base_pk=61 nb=<NB>
+id=62 base_pk=62 nb=<NB>
+id=63 base_pk=63 nb=<NB>
+id=64 base_pk=64 nb=<NB>
+id=65 base_pk=65 nb=<NB>
+id=66 base_pk=66 nb=<NB>
+id=67 base_pk=67 nb=<NB>
+id=68 base_pk=68 nb=<NB>
+id=69 base_pk=69 nb=<NB>
+id=70 base_pk=70 nb=<NB>
+id=71 base_pk=71 nb=<NB>
+id=72 base_pk=72 nb=<NB>
+id=73 base_pk=73 nb=<NB>
+id=74 base_pk=74 nb=<NB>
+id=75 base_pk=75 nb=<NB>
+id=76 base_pk=76 nb=<NB>
+id=77 base_pk=77 nb=<NB>
+id=78 base_pk=78 nb=<NB>
+id=79 base_pk=79 nb=<NB>
+id=80 base_pk=80 nb=<NB>
+id=81 base_pk=81 nb=<NB>
+id=82 base_pk=82 nb=<NB>
+id=83 base_pk=83 nb=<NB>
+id=84 base_pk=84 nb=<NB>
+id=85 base_pk=85 nb=<NB>
+id=86 base_pk=86 nb=<NB>
+id=87 base_pk=87 nb=<NB>
+id=88 base_pk=88 nb=<NB>
+id=89 base_pk=89 nb=<NB>
+id=90 base_pk=90 nb=<NB>
+id=91 base_pk=91 nb=<NB>
+id=92 base_pk=92 nb=<NB>
+id=93 base_pk=93 nb=<NB>
+id=94 base_pk=94 nb=<NB>
+id=95 base_pk=95 nb=<NB>
+id=96 base_pk=96 nb=<NB>
+id=97 base_pk=97 nb=<NB>
+id=98 base_pk=98 nb=<NB>
+id=99 base_pk=99 nb=<NB>
+id=100 base_pk=100 nb=<NB>
+
+ALTER TABLE t1 DROP KEY vk;
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+FTS_DOC_ID	4
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('doc42');
+id
+42
+# restart
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('doc42');
+id
+42
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# ---- SPATIAL + VECTOR ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+p POINT NOT NULL SRID 0, SPATIAL KEY sp (p),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), ST_SRID(POINT(n, n), 0) FROM seq;
+SELECT COUNT(*) FROM t1 WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'), p);
+COUNT(*)
+9
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# A surviving SPATIAL index makes the last DROP refuse LOCK=NONE.
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: Do not support online operation on table with GIS index. Try LOCK=SHARED.
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=SHARED;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+ALTER TABLE t1 DROP KEY sp;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# ---- secondary indexes + VECTOR ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+c INT, s VARCHAR(20), KEY kc (c), UNIQUE KEY us (s),
+KEY kcs (c, s), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET c = id % 10, s = CONCAT('s', id);
+SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c = 3;
+COUNT(*)
+10
+SELECT id FROM t1 WHERE s = 's77';
+id
+77
+# Vector query with a filter on an indexed column.
+SELECT id FROM t1 WHERE c = 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+33
+ALTER TABLE t1 DROP KEY kc, ADD KEY kc2 (c), ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=101 max_id=100
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+id=51 base_pk=51 nb=<NB>
+id=52 base_pk=52 nb=<NB>
+id=53 base_pk=53 nb=<NB>
+id=54 base_pk=54 nb=<NB>
+id=55 base_pk=55 nb=<NB>
+id=56 base_pk=56 nb=<NB>
+id=57 base_pk=57 nb=<NB>
+id=58 base_pk=58 nb=<NB>
+id=59 base_pk=59 nb=<NB>
+id=60 base_pk=60 nb=<NB>
+id=61 base_pk=61 nb=<NB>
+id=62 base_pk=62 nb=<NB>
+id=63 base_pk=63 nb=<NB>
+id=64 base_pk=64 nb=<NB>
+id=65 base_pk=65 nb=<NB>
+id=66 base_pk=66 nb=<NB>
+id=67 base_pk=67 nb=<NB>
+id=68 base_pk=68 nb=<NB>
+id=69 base_pk=69 nb=<NB>
+id=70 base_pk=70 nb=<NB>
+id=71 base_pk=71 nb=<NB>
+id=72 base_pk=72 nb=<NB>
+id=73 base_pk=73 nb=<NB>
+id=74 base_pk=74 nb=<NB>
+id=75 base_pk=75 nb=<NB>
+id=76 base_pk=76 nb=<NB>
+id=77 base_pk=77 nb=<NB>
+id=78 base_pk=78 nb=<NB>
+id=79 base_pk=79 nb=<NB>
+id=80 base_pk=80 nb=<NB>
+id=81 base_pk=81 nb=<NB>
+id=82 base_pk=82 nb=<NB>
+id=83 base_pk=83 nb=<NB>
+id=84 base_pk=84 nb=<NB>
+id=85 base_pk=85 nb=<NB>
+id=86 base_pk=86 nb=<NB>
+id=87 base_pk=87 nb=<NB>
+id=88 base_pk=88 nb=<NB>
+id=89 base_pk=89 nb=<NB>
+id=90 base_pk=90 nb=<NB>
+id=91 base_pk=91 nb=<NB>
+id=92 base_pk=92 nb=<NB>
+id=93 base_pk=93 nb=<NB>
+id=94 base_pk=94 nb=<NB>
+id=95 base_pk=95 nb=<NB>
+id=96 base_pk=96 nb=<NB>
+id=97 base_pk=97 nb=<NB>
+id=98 base_pk=98 nb=<NB>
+id=99 base_pk=99 nb=<NB>
+id=100 base_pk=100 nb=<NB>
+
+ALTER TABLE t1 DROP KEY us, DROP KEY kcs;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

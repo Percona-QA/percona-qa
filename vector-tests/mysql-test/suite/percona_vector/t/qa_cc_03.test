@@ -1,0 +1,99 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # CC-03: searches during inserts.
+--echo # 8 readers + 8 writers (16 + 16 for 10 minutes in the stress runs):
+--echo # no crash; readers never see uncommitted rows; order stays ascending.
+--echo # Writers commit rows with v[3] = 0 and roll back rows with v[3] = 999;
+--echo # a reader that ever returns a v[3] = 999 row saw uncommitted data.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE findings (w INT, queries INT, dirty INT, order_violations INT, short_results INT);
+--let $vq_rows = 2000
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+DELIMITER |;
+CREATE PROCEDURE worker(IN w INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE done INT DEFAULT 0;
+  DECLARE d DOUBLE;
+  DECLARE marker DOUBLE;
+  DECLARE prev DOUBLE;
+  DECLARE nq INT DEFAULT 0;
+  DECLARE dirty INT DEFAULT 0;
+  DECLARE bad INT DEFAULT 0;
+  DECLARE shortr INT DEFAULT 0;
+  DECLARE n INT;
+  DECLARE c CURSOR FOR
+    SELECT DISTANCE(v, @vq_q, 'EUCLIDEAN'), ABS(DISTANCE(v, STRING_TO_VECTOR('[0,0,0,1]'), 'DOT'))
+      FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  IF w % 2 = 0 THEN
+    WHILE i < 400 DO
+      INSERT INTO t1 VALUES (100000 * w + i, STRING_TO_VECTOR(CONCAT('[', 500 + (i % 50) + w / 100, ',', i, ',0,0]')));
+      START TRANSACTION;
+      INSERT INTO t1 VALUES (100000 * w + 50000 + i, STRING_TO_VECTOR(CONCAT('[', 500 + (i % 50), ',', i, ',0,999]')));
+      DO SLEEP(0);
+      ROLLBACK;
+      SET i = i + 1;
+    END WHILE;
+  ELSE
+    WHILE i < 400 DO
+      SET @vq_q = STRING_TO_VECTOR(CONCAT('[', 500 + (i % 50), ',', i, ',0,500]'));
+      SET done = 0, prev = NULL, n = 0;
+      OPEN c;
+      rd: LOOP
+        FETCH c INTO d, marker;
+        IF done THEN LEAVE rd; END IF;
+        SET n = n + 1;
+        IF marker > 998 THEN SET dirty = dirty + 1; END IF;
+        IF prev IS NOT NULL AND d < prev THEN SET bad = bad + 1; END IF;
+        SET prev = d;
+      END LOOP;
+      CLOSE c;
+      IF n < 10 THEN SET shortr = shortr + 1; END IF;
+      SET nq = nq + 1, i = i + 1;
+    END WHILE;
+    INSERT INTO findings VALUES (w, nq, dirty, bad, shortr);
+  END IF;
+END|
+DELIMITER ;|
+--echo # The readers' cursor query uses a user variable: record its plan.
+SET @vq_q = STRING_TO_VECTOR('[510,5,0,500]');
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+# short_results: 174 of 3200 on 22 Oct (0 on other runs); see
+# qa_repro_short_uncommitted.
+--let $vq_par_n = 16
+--let $vq_par_call = CALL worker
+--source ../include/qa_parallel.inc
+SELECT COUNT(*) AS readers, SUM(queries) AS queries, SUM(dirty) AS dirty_rows_seen,
+       SUM(order_violations) AS order_violations, SUM(short_results) AS short_results
+  FROM findings;
+--echo # No rolled-back row is in the table; committed rows all have nodes.
+SELECT COUNT(*) AS rolled_back_rows_present FROM t1 WHERE id % 100000 >= 50000;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_verify.inc
+DROP PROCEDURE worker;
+DROP TABLE t1, findings;

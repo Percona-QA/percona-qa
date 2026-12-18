@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-12: crash during a rebuild that keeps the index (OPTIMIZE, FORCE).
+--echo # Killed mid-copy and at every DDL-log step: the original table and aux
+--echo # are intact, labels unchanged.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, pad CHAR(100) DEFAULT 'x',
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 3000
+--source ../include/qa_fill.inc
+DELETE FROM t1 WHERE id % 7 = 0;
+--source ../include/qa_dump.inc
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+
+--let $vq_stmt = OPTIMIZE TABLE t1
+--let $vq_sync = innodb_inplace_alter_table_enter
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--let $vq_sync = alter_table_inplace_after_lock_downgrade
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--let $vq_stmt = ALTER TABLE t1 FORCE, ALGORITHM=INPLACE
+--let $vq_sync = innodb_after_inplace_alter_table
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--let $vq_stmt = ALTER TABLE t1 FORCE, ALGORITHM=COPY
+--let $vq_sync = alter_table_copy_after_lock_upgrade
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--echo # Labels unchanged by the crashed rebuilds.
+--source ../include/qa_dump.inc
+--source ../include/qa_self_top1.inc
+--let $vq_checksum =
+DROP TABLE t1;
+
+--echo # ---- every InnoDB DDL-log crash point ----
+let $table_name = t1;
+let $create_statement = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+let $insert_statement = INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')), (3, STRING_TO_VECTOR('[3,0,0,0]'));
+let $test_free = 1;
+let $test_delete = 1;
+let $test_rename = 1;
+let $test_drop = 1;
+let $crash_statement = OPTIMIZE TABLE t1;
+--source ../mysql-test/suite/innodb/include/ddl_crash_statement.inc
+--source ../include/qa_no_leftovers.inc
+let $crash_statement = ALTER TABLE t1 FORCE, ALGORITHM=COPY;
+--source ../mysql-test/suite/innodb/include/ddl_crash_statement.inc
+--source ../include/qa_no_leftovers.inc
+SET GLOBAL innodb_ddl_log_crash_reset_debug = OFF;

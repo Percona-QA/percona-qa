@@ -1,0 +1,202 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # NE-25 (new): queries during an online rebuild under innodb_hnsw_max_memory.
+--echo # A rebuild that starts with the old graph not loaded needs about one
+--echo # graph (L), so 1.4 L is enough (NE-22). But searches still run on the
+--echo # old index while the ALTER runs, and they load it.
+--echo #   (1) which lock levels ALTER TABLE ... FORCE accepts on a table with a
+--echo #       vector index: LOCK=NONE is refused (9.7.2-2), LOCK=SHARED works,
+--echo #       so a rebuild blocks writes but not searches; a successful rebuild
+--echo #       leaves the graph not loaded;
+--echo #   (2) control: not loaded, limit 1.4 L, no queries: succeeds;
+--echo #   (3) not loaded, limit 1.4 L, the ALTER parked before its build while
+--echo #       a search loads the old graph: the build now needs about 2 L and
+--echo #       is refused with ER_CAPACITY_EXCEEDED, table unchanged;
+--echo #   (4) LOCK=NONE only: not loaded, limit 1.4 L, the ALTER parked after
+--echo #       its build (before the row log is applied) while a search loads
+--echo #       the old graph. REVIEW: record whether the search or the ALTER is
+--echo #       refused (expected: both succeed).
+--echo # Memory at each point goes to var/log/qa_ne25_memory.log.
+--echo #
+--source include/count_sessions.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_log = $MYSQLTEST_VARDIR/log/qa_ne25_memory.log
+--let $vq_mem_q = SELECT IFNULL((SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_hnsw_memory_used'), -1)
+--let $vq_m0 = `$vq_mem_q`
+if ($vq_m0 == -1)
+{
+  --skip Needs the status variable Innodb_hnsw_memory_used
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_dim = 64
+--let $vq_rows = 2000
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--let $vq_warm = SELECT COUNT(*) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1000', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 2000) x
+--disable_query_log
+--disable_result_log
+eval $vq_warm;
+--enable_result_log
+--let $vq_l = `SELECT ($vq_mem_q) - $vq_m0`
+--let $vq_cap = `SELECT $vq_m0 + FLOOR($vq_l * 1.4)`
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--exec echo "qa_ne_25: L $vq_l, limit 1.4 L = $vq_cap" >> $vq_log
+--enable_query_log
+
+--echo # ==== (1) lock levels for ALTER TABLE ... FORCE ====
+--let $vq_lock = NONE
+--disable_result_log
+--error 0,ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=NONE;
+--enable_result_log
+--let $vq_err = $mysql_errname
+--let $vq_msg = query_get_value(SHOW WARNINGS, Message, 1)
+--exec echo "qa_ne_25 (1) LOCK=NONE: [$vq_err] $vq_msg" >> $vq_log
+--let $vq_ok = `SELECT '$vq_err' = ''`
+--echo LOCK=NONE accepted: $vq_ok
+if (!$vq_ok)
+{
+  --let $vq_lock = SHARED
+  --disable_result_log
+  --error 0,ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,ER_ALTER_OPERATION_NOT_SUPPORTED
+  ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=SHARED;
+  --enable_result_log
+  --let $vq_err = $mysql_errname
+  --let $vq_ok = `SELECT '$vq_err' = ''`
+  --echo LOCK=SHARED accepted: $vq_ok
+  if (!$vq_ok)
+  {
+    --let $vq_lock = EXCLUSIVE
+  }
+}
+--disable_query_log
+--exec echo "qa_ne_25 (1) lock level used below: $vq_lock" >> $vq_log
+--let $vq_ok = `SELECT ($vq_mem_q) = $vq_m0`
+--echo graph not loaded after the rebuild: $vq_ok
+--enable_query_log
+
+--echo # ==== (2) not loaded, limit 1.4 L, no queries ====
+--disable_query_log
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--disable_result_log
+--error 0,ER_CAPACITY_EXCEEDED
+eval ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=$vq_lock;
+--enable_result_log
+--let $vq_err = $mysql_errname
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+--echo ALTER TABLE t1 FORCE: $vq_res
+--enable_query_log
+
+if ($vq_lock == EXCLUSIVE)
+{
+  --echo # REVIEW: only LOCK=EXCLUSIVE is accepted, so no search can run
+  --echo # during the rebuild and (3) and (4) do not apply.
+}
+if ($vq_lock != EXCLUSIVE)
+{
+  --echo # ==== (3) the ALTER parked before its build, a search loads the old graph ====
+  --disable_query_log
+  --let $vq_before = `$vq_mem_q`
+  eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+  --connect (con1, localhost, root,,)
+  SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL parked WAIT_FOR go';
+  --send_eval ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=$vq_lock
+  --connection default
+  SET DEBUG_SYNC = 'now WAIT_FOR parked TIMEOUT 60';
+  --disable_result_log
+  eval $vq_warm;
+  --enable_result_log
+  --let $vq_mid = `$vq_mem_q`
+  --let $vq_ok = `SELECT $vq_mid - $vq_before >= 0.9 * $vq_l`
+  --echo the search loaded the old graph: $vq_ok
+  SET DEBUG_SYNC = 'now SIGNAL go';
+  --connection con1
+  --disable_result_log
+  --error 0,ER_CAPACITY_EXCEEDED
+  --reap
+  --enable_result_log
+  --let $vq_err = $mysql_errname
+  SET DEBUG_SYNC = 'RESET';
+  --disconnect con1
+  --connection default
+  --source include/wait_until_count_sessions.inc
+  --disable_query_log
+  --let $vq_after = `$vq_mem_q`
+  SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+  --let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+  --echo ALTER TABLE t1 FORCE: $vq_res
+  --let $vq_same = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+  --let $vq_ok = `SELECT '$vq_same' = '$vq_checksum'`
+  --echo table data unchanged: $vq_ok
+  --exec echo "qa_ne_25 (3) before $vq_before, after the search $vq_mid, limit $vq_cap: result $vq_res, memory after $vq_after" >> $vq_log
+  --enable_query_log
+}
+
+if ($vq_lock != NONE)
+{
+  --echo # (4) needs LOCK=NONE (a row log): not run.
+}
+if ($vq_lock == NONE)
+{
+  --echo # ==== (4) the ALTER parked after its build, a search loads the old graph ====
+  --disable_query_log
+  # A rebuild at the default limit first, so that the old graph is not loaded.
+  ALTER TABLE t1 FORCE;
+  --let $vq_before = `$vq_mem_q`
+  eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+  --connect (con1, localhost, root,,)
+  SET DEBUG_SYNC = 'row_log_table_apply1_before SIGNAL built WAIT_FOR go';
+  --send_eval ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=NONE
+  --connection default
+  SET DEBUG_SYNC = 'now WAIT_FOR built TIMEOUT 60';
+  --let $vq_built = `$vq_mem_q`
+  --disable_result_log
+  --error 0,ER_CAPACITY_EXCEEDED
+  eval $vq_warm;
+  --enable_result_log
+  --let $vq_qerr = $mysql_errname
+  --let $vq_mid = `$vq_mem_q`
+  --let $vq_res = `SELECT IF('$vq_qerr' = '', 'ok', '$vq_qerr')`
+  --echo search during the ALTER: $vq_res
+  SET DEBUG_SYNC = 'now SIGNAL go';
+  --connection con1
+  --disable_result_log
+  --error 0,ER_CAPACITY_EXCEEDED
+  --reap
+  --enable_result_log
+  --let $vq_err = $mysql_errname
+  SET DEBUG_SYNC = 'RESET';
+  --disconnect con1
+  --connection default
+  --source include/wait_until_count_sessions.inc
+  --disable_query_log
+  --let $vq_after = `$vq_mem_q`
+  SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+  --let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+  --echo ALTER TABLE t1 FORCE: $vq_res
+  --exec echo "qa_ne_25 (4) before $vq_before, at the pause (new graph built) $vq_built, after the search $vq_mid [$vq_qerr], limit $vq_cap: ALTER $vq_res, memory after $vq_after" >> $vq_log
+  --enable_query_log
+}
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+DROP TABLE t1;

@@ -1,0 +1,129 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-19 (vector-mvp): wrong-dimension rows on every write path.
+--echo # vector-mvp dropped v8's server-side check (handler::ha_write_row /
+--echo # ha_update_row, PS-11578 commit 4d0ea68). Only InnoDB checks now, after
+--echo # the base row is written, and rolls that row back. Every statement
+--echo # below must fail with ER_VECTOR_INDEX_WRONG_DIMENSIONS and leave no row
+--echo # behind; afterwards every committed row must still be findable through
+--echo # the index (no base row without a node). Label gaps are allowed.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, u INT,
+                 UNIQUE KEY uk (u), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+UPDATE t1 SET u = id;
+--source ../include/qa_next_id.inc
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+
+--echo # ---- multi-row INSERT, bad row in the middle ----
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[101,0,0,0]')),
+                              (102, STRING_TO_VECTOR('[1,2,3]')),
+                              (103, STRING_TO_VECTOR('[103,0,0,0]'));
+SELECT COUNT(*) AS leftover FROM t1 WHERE id > 100;
+
+--echo # ---- INSERT IGNORE (the error is not ignorable) ----
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT IGNORE INTO t1 (id, v) VALUES (104, STRING_TO_VECTOR('[104,0,0,0]')),
+                                     (105, STRING_TO_VECTOR('[1,2]'));
+SELECT COUNT(*) AS leftover FROM t1 WHERE id > 100;
+
+--echo # ---- INSERT ... SELECT from a table without the index ----
+--echo # REVIEW: src has no vector index, so it may hold a short value
+--echo # (PS-11578). If src refuses it, the column rule has changed.
+INSERT INTO src VALUES (106, STRING_TO_VECTOR('[106,0,0,0]'));
+--error 0,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_DATA_INCOMPATIBLE_WITH_VECTOR,ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO src VALUES (107, STRING_TO_VECTOR('[1,2,3]'));
+--echo # got: $mysql_errname ($mysql_errno)
+--let $vq_src_short = `SELECT COUNT(*) FROM src WHERE id = 107`
+if ($vq_src_short)
+{
+  --error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+  INSERT INTO t1 (id, v) SELECT id, v FROM src;
+  SELECT COUNT(*) AS leftover FROM t1 WHERE id > 100;
+
+  --echo # ---- LOAD DATA ----
+  --let $vq_csv = $MYSQLTEST_VARDIR/tmp/qa_dml_19.csv
+  --remove_files_wildcard $MYSQLTEST_VARDIR/tmp qa_dml_19.csv
+  --replace_result $vq_csv <CSV>
+  eval SELECT id, HEX(v) FROM src ORDER BY id INTO OUTFILE '$vq_csv';
+  --replace_result $vq_csv <CSV>
+  --error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+  eval LOAD DATA INFILE '$vq_csv' INTO TABLE t1 (id, @h) SET v = UNHEX(@h);
+  SELECT COUNT(*) AS leftover FROM t1 WHERE id > 100;
+  --remove_file $vq_csv
+
+  --echo # ---- REPLACE ... SELECT over an existing PK ----
+  UPDATE src SET id = 7 WHERE id = 107;
+  --error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+  REPLACE INTO t1 (id, v) SELECT id, v FROM src WHERE id = 7;
+  SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id = 7;
+
+  --echo # ---- ALTER ... ALGORITHM=COPY into a vector-indexed table ----
+  --error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+  ALTER TABLE src ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+  --echo # INPLACE build of the same:
+  --error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_NOT_KEYFILE,ER_INDEX_CORRUPT
+  ALTER TABLE src ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+  --echo # got: $mysql_errname ($mysql_errno)
+  SHOW CREATE TABLE src;
+}
+
+--echo # ---- REPLACE with a literal ----
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+REPLACE INTO t1 (id, v) VALUES (8, STRING_TO_VECTOR('[1,2,3]'));
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id = 8;
+--echo # REPLACE that deletes a row through the unique key, with a short vector.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+REPLACE INTO t1 (id, v, u) VALUES (108, STRING_TO_VECTOR('[1,2]'), 9);
+SELECT id, u FROM t1 WHERE u = 9 OR id = 108;
+
+--echo # ---- INSERT ... ON DUPLICATE KEY UPDATE ----
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 (id, v) VALUES (10, STRING_TO_VECTOR('[10,0,0,0]'))
+  ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[1,2,3]');
+SHOW WARNINGS;
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 (id, v) VALUES (109, STRING_TO_VECTOR('[1,2,3]'))
+  ON DUPLICATE KEY UPDATE v = VALUES(v);
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (10, 109) ORDER BY id;
+
+--echo # ---- multi-table UPDATE ----
+CREATE TABLE m (id BIGINT UNSIGNED PRIMARY KEY, w VARCHAR(40));
+INSERT INTO m VALUES (11, '[1,2,3]'), (12, '[1200,0,0,0]');
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+UPDATE t1 JOIN m USING (id) SET t1.v = STRING_TO_VECTOR(m.w);
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (11, 12) ORDER BY id;
+
+--echo # ---- every committed row still has its node ----
+SELECT COUNT(*) AS short_rows FROM t1 WHERE VECTOR_DIM(v) <> 4;
+SELECT COUNT(*) AS rows_total FROM t1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_all_findable.inc
+--echo # Labels used up by the refused statements (REVIEW: v8 refused them
+--echo # before InnoDB, so fewer labels were consumed).
+--source ../include/qa_next_id.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_all_findable.inc
+CHECK TABLE t1;
+DROP TABLE t1, src, m;

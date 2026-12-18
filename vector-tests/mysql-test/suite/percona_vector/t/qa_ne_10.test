@@ -1,0 +1,86 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # NE-10: duplicate vectors.
+--echo # 10k identical vectors: inserts succeed; ANN returns LIMIT rows at
+--echo # distance 0 with no infinite loop; tie order is not asserted.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--disable_query_log
+SET SESSION cte_max_recursion_depth = 20000;
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 10000)
+  SELECT n, STRING_TO_VECTOR('[1,2,3,4]') FROM s;
+--enable_query_log
+ANALYZE TABLE t1;
+--source ../include/qa_invariant.inc
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 10;
+SELECT COUNT(*), COUNT(DISTINCT id), MAX(d) FROM
+  (SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') AS d FROM t1
+    ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 10) x;
+SELECT COUNT(*), COUNT(DISTINCT id) FROM
+  (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 1000) x;
+--echo # A query vector away from the cluster.
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 10) x;
+--echo # A distinct row among the duplicates is found.
+INSERT INTO t1 VALUES (20000, STRING_TO_VECTOR('[1,2,3,5]'));
+--echo # Row 20000 is the only one at distance 0; every duplicate is at 1.
+--echo # Before the PS-11780 fix the distinct row was missed (6 Oct, b210a17:
+--echo # 427; 13 Oct: 1040). Fixed in 9.7.4-4 (13 Nov). Checked at three
+--echo # ef_search values.
+SELECT id AS exact_top1 FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,5]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_ef_n = 3
+while ($vq_ef_n)
+{
+  if ($vq_ef_n == 3)
+  {
+    --let $vq_ef = 40
+  }
+  if ($vq_ef_n == 2)
+  {
+    --let $vq_ef = 400
+  }
+  if ($vq_ef_n == 1)
+  {
+    --let $vq_ef = 4000
+  }
+  eval SET SESSION innodb_hnsw_ef_search = $vq_ef;
+  --let $vq_got = `SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,5]'), 'EUCLIDEAN') LIMIT 1`
+  --let $vq_ok = `SELECT '$vq_got' = '20000'`
+  --echo ef_search=$vq_ef distinct_row_found: $vq_ok
+  --dec $vq_ef_n
+}
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+--echo # Updates and deletes among duplicates.
+UPDATE t1 SET v = STRING_TO_VECTOR('[9,9,9,9]') WHERE id <= 100;
+DELETE FROM t1 WHERE id BETWEEN 101 AND 5000;
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,9,9,9]'), 'EUCLIDEAN') LIMIT 100) x;
+SELECT MIN(id) >= 5001 AS none_deleted_returned FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 50) x;
+--echo # Cold load and a rebuild over duplicates.
+--source include/restart_mysqld.inc
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 10) x;
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8);
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 10) x;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+DROP TABLE t1;

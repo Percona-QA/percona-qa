@@ -1,0 +1,29 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+# Tests that fail on purpose (open bug) or need something mtr cannot
+# provide. run_vector_qa.sh skips them unless --all is given.
+# Format: <test name>  # reason. Remove a line once its bug is fixed.
+qa_repro_cosine_plan   # PS-11839: stale n_rows after a same-name in-place rebuild -> full scan
+qa_cr_21               # PS-11784: missing aux .ibd hits a debug assertion
+qa_ne_19               # PS-11787: orphan aux cleanup
+qa_ne_04               # 50k-row unlimited-memory load: hours on a debug build, run on a release build
+qa_repro_far_point     # PS-11828 / PS-11888 (still fails on 9.7.4-4, 13 Nov): a far row inserted before its neighbours is missed by every build (one thread, COPY, parallel)
+qa_ddl_28              # PS-11888: row 2 at [5000] missed by the re-added index (7 of 8 runs) and the old index during the online DROP (6 of 8)
+qa_repro_import_no_cfg # PS-12165: refused IMPORT without .cfg, then SHOW CREATE TABLE from another connection crashes (no result recorded)
+qa_measure_purge_backlog  # measurement, about 15 min: purge history per vector UPDATE (numbers in var/log/qa_purge_backlog.log); run on demand
+# Removed 13 Nov after 9.7.4-4 (PS-11780 fix) passed them: qa_repro_short_uncommitted,
+# qa_cc_03 (PS-11780); qa_dml_16, qa_repro_unreachable (PS-11828's DML-16 case).

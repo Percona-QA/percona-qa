@@ -1,0 +1,76 @@
+#
+# RD-04 (disputed): selective WHERE.
+# WHERE cat = rare (1% of rows) ORDER BY DISTANCE LIMIT 10 with
+# ef_search 40, 400, 4000. Distances ascending, no invisible rows; the
+# number of rows returned per ef is recorded (post-filtering may return
+# fewer than LIMIT). Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, cat INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+Warnings:
+Note	1305	PROCEDURE test.vq_check_ascending does not exist
+Warnings:
+Note	1305	PROCEDURE test.vq_fill_random does not exist
+CALL vq_fill_random(5000, 4, 7);
+UPDATE t1 SET cat = IF(id % 100 = 0, 1, 0);
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SET @vq_q = STRING_TO_VECTOR('[50,50,50,50]');
+EXPLAIN SELECT id FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	Using where
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`cat` = 1) order by distance(`test`.`t1`.`v`,(@`vq_q`),'EUCLIDEAN') limit 10
+# Exact answer for reference.
+SELECT COUNT(*) AS rare_rows FROM t1 WHERE cat = 1;
+rare_rows
+50
+CREATE TABLE exact_ids AS
+SELECT id FROM t1 IGNORE INDEX (vk) WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+SET SESSION innodb_hnsw_ef_search = 40;
+# ef_search = 40
+# REVIEW: rows_returned per ef (spec: 10; design: may be fewer).
+SELECT COUNT(*) AS rows_returned,
+SUM(cat <> 1) AS wrong_category,
+SUM(id IN (SELECT id FROM exact_ids)) >= 5 AS matching_exact_at_least_5
+FROM (SELECT id, cat FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+rows_returned	wrong_category	matching_exact_at_least_5
+10	0	1
+# Ascending order check on the filtered query.
+order_violations: 0
+SET SESSION innodb_hnsw_ef_search = 400;
+# ef_search = 400
+# REVIEW: rows_returned per ef (spec: 10; design: may be fewer).
+SELECT COUNT(*) AS rows_returned,
+SUM(cat <> 1) AS wrong_category,
+SUM(id IN (SELECT id FROM exact_ids)) >= 5 AS matching_exact_at_least_5
+FROM (SELECT id, cat FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+rows_returned	wrong_category	matching_exact_at_least_5
+10	0	1
+# Ascending order check on the filtered query.
+order_violations: 0
+SET SESSION innodb_hnsw_ef_search = 4000;
+# ef_search = 4000
+# REVIEW: rows_returned per ef (spec: 10; design: may be fewer).
+SELECT COUNT(*) AS rows_returned,
+SUM(cat <> 1) AS wrong_category,
+SUM(id IN (SELECT id FROM exact_ids)) >= 5 AS matching_exact_at_least_5
+FROM (SELECT id, cat FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+rows_returned	wrong_category	matching_exact_at_least_5
+10	0	1
+# Ascending order check on the filtered query.
+order_violations: 0
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+# A filter that matches nothing, and one that matches everything.
+SELECT COUNT(*) FROM (SELECT id FROM t1 WHERE cat = 99 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT id FROM t1 WHERE cat IN (0, 1) ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+COUNT(*)
+10
+# A filter on the PK range.
+SELECT COUNT(*), SUM(id > 4990) FROM (SELECT id FROM t1 WHERE id > 4990 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)	SUM(id > 4990)
+5	5
+DROP TABLE t1, exact_ids;

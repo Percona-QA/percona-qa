@@ -1,0 +1,84 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-18 (v8): IGNORE and non-strict mode.
+--echo # A short row fails the whole statement even with IGNORE (not
+--echo # ignorable). A non-strict empty/NULL value is refused, never stored
+--echo # without a node. A duplicate key alone is skipped as usual.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+
+--echo # INSERT IGNORE of 5 rows, one short: nothing inserted.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT IGNORE INTO t1 VALUES (101, STRING_TO_VECTOR('[101,0,0,0]')),
+                             (102, STRING_TO_VECTOR('[102,0,0,0]')),
+                             (103, STRING_TO_VECTOR('[1,2,3]')),
+                             (104, STRING_TO_VECTOR('[104,0,0,0]')),
+                             (105, STRING_TO_VECTOR('[105,0,0,0]'));
+SELECT COUNT(*) FROM t1 WHERE id > 100;
+--echo # UPDATE IGNORE with a short value.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+UPDATE IGNORE t1 SET v = STRING_TO_VECTOR('[1,2]') WHERE id = 3;
+--echo # INSERT IGNORE with only a duplicate key: skipped with a warning.
+INSERT IGNORE INTO t1 VALUES (1, STRING_TO_VECTOR('[9,9,9,9]')),
+                             (106, STRING_TO_VECTOR('[106,0,0,0]'));
+SHOW WARNINGS;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[106,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Non-strict sql_mode.
+SET SESSION sql_mode = '';
+--echo # Missing value (column default would be empty).
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_NO_DEFAULT_FOR_FIELD
+INSERT INTO t1 (id) VALUES (107);
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # NULL into NOT NULL (non-strict would store the implicit default).
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_BAD_NULL_ERROR
+INSERT INTO t1 VALUES (108, NULL);
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_BAD_NULL_ERROR
+UPDATE t1 SET v = NULL WHERE id = 4;
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # Too long: truncated in non-strict mode? It must not be stored short.
+--error 0,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_DATA_TOO_LONG
+INSERT INTO t1 VALUES (109, STRING_TO_VECTOR('[1,2,3,4,5]'));
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW WARNINGS;
+SELECT id, VECTOR_DIM(v) FROM t1 WHERE id = 109;
+--echo # Multi-row non-strict insert with one NULL.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_BAD_NULL_ERROR
+INSERT INTO t1 VALUES (110, STRING_TO_VECTOR('[110,0,0,0]')), (111, NULL);
+--echo # got: $mysql_errname ($mysql_errno)
+SET SESSION sql_mode = DEFAULT;
+--echo # INSERT IGNORE with NULL (strict mode, IGNORE downgrades NULL errors).
+--error 0,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_BAD_NULL_ERROR
+INSERT IGNORE INTO t1 VALUES (112, NULL);
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW WARNINGS;
+--echo # Nothing short was stored, and no row lacks its node.
+SELECT COUNT(*) AS short_rows FROM t1 WHERE VECTOR_DIM(v) <> 4;
+SELECT id FROM t1 WHERE id BETWEEN 101 AND 112 ORDER BY id;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+DROP TABLE t1;

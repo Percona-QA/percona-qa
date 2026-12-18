@@ -1,0 +1,109 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # NE-17: character sets and SQL modes around STRING_TO_VECTOR.
+--echo # Odd spacing and formatting parse or are refused consistently; strict
+--echo # vs non-strict mode: parse errors in strict mode, no silent truncation
+--echo # into an indexed column in either. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--echo # Accepted spellings.
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,2,3,4]'));
+--echo # REVIEW: whitespace, exponent and explicit plus sign.
+--error 0,ER_TO_VECTOR_CONVERSION
+INSERT INTO t1 VALUES (2, STRING_TO_VECTOR(' [ 1 , 2 , 3 , 5 ] '));
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_TO_VECTOR_CONVERSION
+INSERT INTO t1 VALUES (3, STRING_TO_VECTOR('[1e0,2.0,+3,4E0]'));
+--echo # got: $mysql_errname ($mysql_errno)
+INSERT INTO t1 VALUES (4, STRING_TO_VECTOR('[-1,-2,-3,-4]'));
+INSERT INTO t1 VALUES (5, STRING_TO_VECTOR(_utf8mb4'[1,2,3,6]'));
+INSERT INTO t1 VALUES (6, STRING_TO_VECTOR(_latin1'[1,2,3,7]'));
+INSERT INTO t1 VALUES (7, STRING_TO_VECTOR(CONVERT('[1,2,3,8]' USING utf16)));
+--error 0,ER_TO_VECTOR_CONVERSION
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[.5,0.5,5.,0]'));
+--echo # got: $mysql_errname ($mysql_errno)
+SELECT id, VECTOR_TO_STRING(v) FROM t1 ORDER BY id;
+--echo # Refused spellings (each with the conversion error, in any sql_mode).
+--let $vq_mode_n = 2
+while ($vq_mode_n)
+{
+  if ($vq_mode_n == 2)
+  {
+    SET SESSION sql_mode = DEFAULT;
+  }
+  if ($vq_mode_n == 1)
+  {
+    SET SESSION sql_mode = '';
+  }
+  SELECT @@session.sql_mode;
+  --error ER_TO_VECTOR_CONVERSION
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('1,2,3,4'));
+  --error ER_TO_VECTOR_CONVERSION
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,4'));
+  --error ER_TO_VECTOR_CONVERSION
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1;2;3;4]'));
+  --error ER_TO_VECTOR_CONVERSION
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,,4]'));
+  --error ER_TO_VECTOR_CONVERSION
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[a,b,c,d]'));
+  --echo # REVIEW: [1,2,3,4,]
+  --error 0,ER_TO_VECTOR_CONVERSION,ER_DATA_OUT_OF_RANGE
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,4,]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  DELETE FROM t1 WHERE id = 100;
+  --echo # REVIEW: [1,2,3,nan]
+  --error 0,ER_TO_VECTOR_CONVERSION,ER_DATA_OUT_OF_RANGE
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,nan]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  DELETE FROM t1 WHERE id = 100;
+  --echo # REVIEW: [1,2,3,inf]
+  --error 0,ER_TO_VECTOR_CONVERSION,ER_DATA_OUT_OF_RANGE
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,inf]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  DELETE FROM t1 WHERE id = 100;
+  --echo # REVIEW: [0x10,2,3,4]
+  --error 0,ER_TO_VECTOR_CONVERSION,ER_DATA_OUT_OF_RANGE
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[0x10,2,3,4]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  DELETE FROM t1 WHERE id = 100;
+  --echo # A plain string (not a vector) into the VECTOR column.
+  --error ER_DATA_INCOMPATIBLE_WITH_VECTOR,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,ER_DATA_TOO_LONG
+  INSERT INTO t1 VALUES (100, 'abcdefghijklmnop');
+  --echo # got: $mysql_errname ($mysql_errno)
+  --error ER_DATA_INCOMPATIBLE_WITH_VECTOR,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,ER_DATA_TOO_LONG
+  INSERT INTO t1 VALUES (100, 12345);
+  --echo # got: $mysql_errname ($mysql_errno)
+  --echo # Too many dimensions: not truncated into the column.
+  --error ER_DATA_TOO_LONG,ER_VECTOR_INDEX_WRONG_DIMENSIONS
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,4,5]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  SELECT COUNT(*) AS inserted_100 FROM t1 WHERE id = 100;
+  --dec $vq_mode_n
+}
+SET SESSION sql_mode = DEFAULT;
+--echo # Query vectors in other character sets use the index and agree.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_latin1'[1,2,3,7]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(_latin1'[1,2,3,7]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONVERT('[1,2,3,8]' USING utf16)), 'EUCLIDEAN') LIMIT 1;
+--echo # Connection character set changes do not affect stored vectors.
+SET NAMES latin1;
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id = 3;
+SET NAMES utf8mb4;
+DROP TABLE t1;

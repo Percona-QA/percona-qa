@@ -1,0 +1,42 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-08: UPDATE of a non-indexed column.
+--echo # No new label, no aux writes.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 d VARCHAR(100), j JSON, b BLOB, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+UPDATE t1 SET c = id * 2;
+UPDATE t1 SET d = REPEAT('x', id) WHERE id % 2 = 0;
+UPDATE t1 SET j = JSON_OBJECT('k', id), b = REPEAT('b', 10000) WHERE id <= 10;
+UPDATE t1 SET c = c + 1, d = NULL;
+--echo # Setting v to its own value in a multi-column UPDATE: see DML-09.
+--echo # Nothing in the graph changed.
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+SELECT id, c FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source include/restart_mysqld.inc
+--source ../include/qa_dump.inc
+DROP TABLE t1;

@@ -1,0 +1,79 @@
+#
+# DML-18 (v8): IGNORE and non-strict mode.
+# A short row fails the whole statement even with IGNORE (not
+# ignorable). A non-strict empty/NULL value is refused, never stored
+# without a node. A duplicate key alone is skipped as usual.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# INSERT IGNORE of 5 rows, one short: nothing inserted.
+INSERT IGNORE INTO t1 VALUES (101, STRING_TO_VECTOR('[101,0,0,0]')),
+(102, STRING_TO_VECTOR('[102,0,0,0]')),
+(103, STRING_TO_VECTOR('[1,2,3]')),
+(104, STRING_TO_VECTOR('[104,0,0,0]')),
+(105, STRING_TO_VECTOR('[105,0,0,0]'));
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+SELECT COUNT(*) FROM t1 WHERE id > 100;
+COUNT(*)
+0
+# UPDATE IGNORE with a short value.
+UPDATE IGNORE t1 SET v = STRING_TO_VECTOR('[1,2]') WHERE id = 3;
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+# INSERT IGNORE with only a duplicate key: skipped with a warning.
+INSERT IGNORE INTO t1 VALUES (1, STRING_TO_VECTOR('[9,9,9,9]')),
+(106, STRING_TO_VECTOR('[106,0,0,0]'));
+Warnings:
+Warning	1062	Duplicate entry '1' for key 't1.PRIMARY'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1062	Duplicate entry '1' for key 't1.PRIMARY'
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+id
+9
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[106,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+106
+# Non-strict sql_mode.
+SET SESSION sql_mode = '';
+# Missing value (column default would be empty).
+INSERT INTO t1 (id) VALUES (107);
+Got one of the listed errors
+# got: ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040)
+# NULL into NOT NULL (non-strict would store the implicit default).
+INSERT INTO t1 VALUES (108, NULL);
+Got one of the listed errors
+# got: ER_BAD_NULL_ERROR (1048)
+UPDATE t1 SET v = NULL WHERE id = 4;
+Got one of the listed errors
+# got: ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040)
+# Too long: truncated in non-strict mode? It must not be stored short.
+INSERT INTO t1 VALUES (109, STRING_TO_VECTOR('[1,2,3,4,5]'));
+# got: ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1406	Data too long for column 'v' at row 1
+Error	7040	Column 'v' has a vector without the 4 dimensions its vector index needs.
+SELECT id, VECTOR_DIM(v) FROM t1 WHERE id = 109;
+id	VECTOR_DIM(v)
+# Multi-row non-strict insert with one NULL.
+INSERT INTO t1 VALUES (110, STRING_TO_VECTOR('[110,0,0,0]')), (111, NULL);
+Got one of the listed errors
+# got: ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040)
+SET SESSION sql_mode = DEFAULT;
+# INSERT IGNORE with NULL (strict mode, IGNORE downgrades NULL errors).
+INSERT IGNORE INTO t1 VALUES (112, NULL);
+# got: ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1048	Column 'v' cannot be null
+Error	7040	Column 'v' has a vector without the 4 dimensions its vector index needs.
+# Nothing short was stored, and no row lacks its node.
+SELECT COUNT(*) AS short_rows FROM t1 WHERE VECTOR_DIM(v) <> 4;
+short_rows
+0
+SELECT id FROM t1 WHERE id BETWEEN 101 AND 112 ORDER BY id;
+id
+106
+invariant_ok rows=21
+self_top1_within_tolerance: 1
+DROP TABLE t1;

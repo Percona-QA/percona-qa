@@ -1,0 +1,55 @@
+#
+# PS-11751 verification: VIRTUAL generated columns read through the HNSW
+# index (vector_ann) are computed for every row. Before the fix the scan
+# skipped update_generated_read_fields(): every row showed the value left
+# in the record buffer, and WHERE on a virtual column filtered on it.
+# Complements the developer's index_virtual test with: several virtual
+# column types (arithmetic, chained, string, JSON, TEXT length, NULL),
+# a functional index (hidden virtual column), batch refills, restart,
+# prepared statements, a stored-procedure cursor, INSERT ... SELECT and
+# FOR UPDATE. Every check compares a virtual column with its expression
+# recomputed from the base columns of the same row, so the result does
+# not depend on which rows the approximate search returns.
+# Expected everywhere: mismatches 0, checks 1.
+#
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# ---- the plan is the vector index scan ----
+plan: vector_ann vk
+plan_with_where_on_g: vector_ann
+plan_with_functional_index_predicate: vector_ann
+# ---- (1) select list, row by row (no derived table) ----
+g_ok	g2_ok	gs_ok	gj_ok	gt_ok	gn_ok	s_ok
+1	1	1	1	1	1	1
+1	1	1	1	1	1	1
+1	1	1	1	1	1	1
+# ---- (2) all columns through a derived table ----
+mismatches_limit_10: 0
+# ---- (3) the RD-14 symptom: no repeated stale value ----
+distinct_g_per_row_after_priming: 1
+# ---- (4) WHERE on virtual columns ----
+where [g > 60]: rows_returned 1, rows_violating 0, mismatches 0
+where [gj = 't1']: rows_returned 1, rows_violating 0, mismatches 0
+where [gn IS NULL]: rows_returned 1, rows_violating 0, mismatches 0
+where [id * 5 > 150]: rows_returned 1, rows_violating 0, mismatches 0
+# ---- (5) many batches: ef_search = 1, LIMIT 45 ----
+mismatches_limit_45_ef_1: 0
+at_least_40_rows: 1
+# ---- (6) FOR UPDATE ----
+g_ok	gs_ok	gn_ok
+1	1	1
+1	1	1
+1	1	1
+# ---- (7) INSERT ... SELECT copies computed values ----
+insert_select_rows: 6 mismatches_vs_pk: 0
+# ---- (8) prepared statement, executed twice ----
+ok
+1
+ok
+1
+# ---- (9) stored procedure with a cursor over the ANN rows ----
+cursor_rows	cursor_mismatches
+6	0
+# ---- (10) after a restart (graph loaded from the aux) ----
+# restart
+mismatches_after_restart: 0

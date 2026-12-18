@@ -1,0 +1,41 @@
+#
+# RB-02: base-table convergence.
+# Mixed DML; CHECKSUM TABLE, diff_tables and exact-path results agree on
+# source and replica. The physical aux files differ, which is expected.
+# (pt-table-checksum is run outside MTR.)
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL, c INT, s VARCHAR(20),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Warnings:
+Note	1305	PROCEDURE test.vq_check_ascending does not exist
+Warnings:
+Note	1305	PROCEDURE test.vq_fill_random does not exist
+CALL vq_fill_random(1000, 8, 31);
+UPDATE t1 SET c = id % 10, s = CONCAT('s', id);
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', c, ',1,2,3,4,5,6,7]')) WHERE id % 13 = 0;
+UPDATE t1 SET id = id + 10000 WHERE id % 17 = 0;
+DELETE FROM t1 WHERE id % 19 = 0;
+REPLACE INTO t1 VALUES (5, STRING_TO_VECTOR('[9,9,9,9,9,9,9,9]'), 0, 'r');
+INSERT INTO t1 VALUES (6, STRING_TO_VECTOR('[8,8,8,8,8,8,8,8]'), 0, 'o') ON DUPLICATE KEY UPDATE v = VALUES(v);
+Warnings:
+Warning	1287	'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+BEGIN;
+INSERT INTO t1 VALUES (50000, STRING_TO_VECTOR('[1,1,1,1,1,1,1,1]'), 0, 'x');
+ROLLBACK;
+include/rpl/sync_to_replica.inc
+include/diff_tables.inc [master:t1, slave:t1]
+[connection master]
+[connection slave]
+checksum_equal: 1
+exact_path_equal: 1
+invariant_ok rows=948
+# Aux sizes may differ (each side builds its own graph).
+[connection master]
+invariant_ok rows=948
+DROP TABLE t1;
+include/rpl/deinit.inc

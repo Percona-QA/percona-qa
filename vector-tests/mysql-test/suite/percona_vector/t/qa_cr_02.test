@@ -1,0 +1,95 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-02: crash in the middle of an insert's graph write.
+--echo # The user transaction never committed: the base row is absent after
+--echo # recovery; any orphan node is harmless; committed rows never go missing.
+--echo #
+--echo # Crash point: 'vec_id_record_committed' (the label is assigned and
+--echo # logged, the node row is not yet written). The exact window of the plan
+--echo # (after the node row commits, before the neighbour updates) needs a
+--echo # sync point inside vec0dml.cc that the branch does not have yet; set
+--echo # the variable vq_crash_point to it once added (see README, hooks requested).
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+if (!$vq_crash_point)
+{
+  --let $vq_crash_point = vec_id_record_committed
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+--source ../include/qa_next_id.inc
+--let $vq_label_before = query_get_value(SELECT @@session.innodb_interpreter_output AS o, o, 1)
+--connect (con1, localhost, root,,)
+eval SET DEBUG_SYNC = '$vq_crash_point SIGNAL at_crash WAIT_FOR never_comes';
+--send INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25.5,0,0,0]'))
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+--source include/kill_and_restart_mysqld.inc
+--connection con1
+--error 2013,2006
+--reap
+--disconnect con1
+--connection default
+SELECT COUNT(*) FROM t1 WHERE id = 1000;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # All 50 committed rows are findable; no NODE_LOST.
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--echo # The counter did not go back below the labels in use before the crash.
+--disable_query_log
+eval SET SESSION innodb_interpreter = 'vec_next_id $vq_tn';
+--let $vq_label_after = query_get_value(SELECT @@session.innodb_interpreter_output AS o, o, 1)
+# The probe before the crash used label N and the crashed insert N+1; no
+# node was written for either, so a counter that goes back to N is harmless
+# (seen on vector-mvp and 9.7: whether the counter's redo reached disk
+# before the kill is timing). Below N would reuse a label a node may have.
+--let $vq_ok = `SELECT SUBSTRING_INDEX('$vq_label_after', '=', -1) + 0 >= SUBSTRING_INDEX('$vq_label_before', '=', -1) + 0`
+--echo next label not below the labels in use before the crash: $vq_ok
+if (!$vq_ok)
+{
+  --echo # before the crash: $vq_label_before, after recovery: $vq_label_after
+}
+--enable_query_log
+--echo # Inserts after recovery work.
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25.5,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # The same crash during an UPDATE of the vector.
+--connect (con1, localhost, root,,)
+eval SET DEBUG_SYNC = '$vq_crash_point SIGNAL at_crash WAIT_FOR never_comes';
+--send UPDATE t1 SET v = STRING_TO_VECTOR('[9999,0,0,0]') WHERE id = 10
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+--source include/kill_and_restart_mysqld.inc
+--connection con1
+--error 2013,2006
+--reap
+--disconnect con1
+--connection default
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id = 10;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9999,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_invariant.inc
+CHECK TABLE t1;
+DROP TABLE t1;

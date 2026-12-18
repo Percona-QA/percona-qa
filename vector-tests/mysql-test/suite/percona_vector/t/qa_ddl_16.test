@@ -1,0 +1,95 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-16: other index types on a VECTOR column, index type names, and
+--echo # redefining the vector index in place.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+
+--echo # A VECTOR column cannot be a B-tree, UNIQUE, FULLTEXT or SPATIAL key part.
+--error ER_NON_SCALAR_USED_AS_KEY
+ALTER TABLE t1 ADD INDEX kv (v);
+--error ER_NON_SCALAR_USED_AS_KEY
+ALTER TABLE t1 ADD UNIQUE KEY uv (v);
+--error ER_NON_SCALAR_USED_AS_KEY
+CREATE INDEX kv ON t1 (v);
+--error ER_NON_SCALAR_USED_AS_KEY,ER_BAD_FT_COLUMN
+ALTER TABLE t1 ADD FULLTEXT KEY fv (v);
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_NON_SCALAR_USED_AS_KEY,ER_SPATIAL_MUST_HAVE_GEOM_COL,ER_WRONG_ARGUMENTS
+ALTER TABLE t1 ADD SPATIAL KEY sv (v);
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_NON_SCALAR_USED_AS_KEY
+ALTER TABLE t1 ADD INDEX kv (id, v);
+--error ER_NON_SCALAR_USED_AS_KEY,ER_WRONG_SUB_KEY
+ALTER TABLE t1 ADD INDEX kv (v(4));
+--echo # got: $mysql_errname ($mysql_errno)
+
+--echo # Unknown index types.
+--error ER_INDEX_TYPE_NOT_SUPPORTED,ER_PARSE_ERROR
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE no_such_type;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_INDEX_TYPE_NOT_SUPPORTED,ER_PARSE_ERROR
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE ivfflat;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_INDEX_TYPE_NOT_SUPPORTED,ER_PARSE_ERROR
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE btree;
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # The type name is case-insensitive.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE HNSW (M = 8);
+SHOW CREATE TABLE t1;
+--source ../include/qa_verify.inc
+
+--echo # Same name, new M in one statement: expected to rebuild the index with
+--echo # M = 4, keeping the hidden column and the labels.
+--echo # Fixed by PS-11617 (8437132): the index is rebuilt with M = 4.
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 4);
+SHOW CREATE TABLE t1;
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--echo # A B-tree on another column next to the vector index is fine.
+ALTER TABLE t1 ADD COLUMN c INT, ADD INDEX kc (c);
+UPDATE t1 SET c = id % 5;
+SELECT COUNT(*) FROM t1 WHERE c = 3;
+--source ../include/qa_verify.inc
+--echo # RENAME INDEX on the vector index.
+ALTER TABLE t1 RENAME INDEX vk TO vk_new;
+SHOW CREATE TABLE t1;
+--source ../include/qa_dump.inc
+--source ../include/qa_self_top1.inc
+--echo # ALTER INDEX ... INVISIBLE on the vector index.
+--error 0,ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 ALTER INDEX vk_new INVISIBLE;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE t1;
+--let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1
+--source ../include/qa_explain.inc
+--error 0,ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 ALTER INDEX vk_new VISIBLE;
+--echo # got: $mysql_errname ($mysql_errno)
+CHECK TABLE t1;
+DROP TABLE t1;

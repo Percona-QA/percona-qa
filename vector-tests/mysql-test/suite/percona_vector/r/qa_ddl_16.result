@@ -1,0 +1,219 @@
+#
+# DDL-16: other index types on a VECTOR column, index type names, and
+# redefining the vector index in place.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+# A VECTOR column cannot be a B-tree, UNIQUE, FULLTEXT or SPATIAL key part.
+ALTER TABLE t1 ADD INDEX kv (v);
+ERROR HY000: Non-scalar (e.g., vector) column 'v' cannot be used as key.
+ALTER TABLE t1 ADD UNIQUE KEY uv (v);
+ERROR HY000: Non-scalar (e.g., vector) column 'v' cannot be used as key.
+CREATE INDEX kv ON t1 (v);
+ERROR HY000: Non-scalar (e.g., vector) column 'v' cannot be used as key.
+ALTER TABLE t1 ADD FULLTEXT KEY fv (v);
+Got one of the listed errors
+# got: ER_NON_SCALAR_USED_AS_KEY (6134)
+ALTER TABLE t1 ADD SPATIAL KEY sv (v);
+Got one of the listed errors
+# got: ER_NON_SCALAR_USED_AS_KEY (6134)
+ALTER TABLE t1 ADD INDEX kv (id, v);
+ERROR HY000: Non-scalar (e.g., vector) column 'v' cannot be used as key.
+ALTER TABLE t1 ADD INDEX kv (v(4));
+Got one of the listed errors
+# got: ER_NON_SCALAR_USED_AS_KEY (6134)
+# Unknown index types.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE no_such_type;
+Got one of the listed errors
+# got: ER_INDEX_TYPE_NOT_SUPPORTED (7036)
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE ivfflat;
+Got one of the listed errors
+# got: ER_INDEX_TYPE_NOT_SUPPORTED (7036)
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE btree;
+Got one of the listed errors
+# got: ER_PARSE_ERROR (1064)
+# The type name is case-insensitive.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE HNSW (M = 8);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `HNSW` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=30 distinct_ids=30 distinct_base_pks=30 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Same name, new M in one statement: expected to rebuild the index with
+# M = 4, keeping the hidden column and the labels.
+# Fixed by PS-11617 (8437132): the index is rebuilt with M = 4.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=31 max_id=30
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=31
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 4);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=4, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=31 max_id=30
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=32
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=30 distinct_ids=30 distinct_base_pks=30 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# A B-tree on another column next to the vector index is fine.
+ALTER TABLE t1 ADD COLUMN c INT, ADD INDEX kc (c);
+UPDATE t1 SET c = id % 5;
+SELECT COUNT(*) FROM t1 WHERE c = 3;
+COUNT(*)
+6
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=30 distinct_ids=30 distinct_base_pks=30 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# RENAME INDEX on the vector index.
+ALTER TABLE t1 RENAME INDEX vk TO vk_new;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk_new` (`v`) USING `hnsw` (`M`=4, `ef_construction`=200, `metric`=`euclidean`),
+  KEY `kc` (`c`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=31 max_id=30
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+
+self_top1_within_tolerance: 1
+# ALTER INDEX ... INVISIBLE on the vector index.
+ALTER TABLE t1 ALTER INDEX vk_new INVISIBLE;
+# got: ER_NOT_SUPPORTED_YET (1235)
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk_new` (`v`) USING `hnsw` (`M`=4, `ef_construction`=200, `metric`=`euclidean`),
+  KEY `kc` (`c`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk_new	vk_new	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[3,0,0,0]'),'EUCLIDEAN') limit 1
+ALTER TABLE t1 ALTER INDEX vk_new VISIBLE;
+# got:  (0)
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

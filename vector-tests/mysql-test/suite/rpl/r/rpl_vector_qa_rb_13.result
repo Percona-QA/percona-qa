@@ -1,0 +1,60 @@
+#
+# RB-13 (vector-mvp): the replica rejects a short vector the source stored.
+# The source's table has no vector index, so VECTOR(4) NOT NULL may hold
+# a 3-d value there (PS-11578). The replica's copy has a vector index
+# added on the replica only. vector-mvp checks dimensions in InnoDB only,
+# so the row event reaches InnoDB on the replica and must be refused:
+# the applier stops with the wrong-dimensions error and leaves no
+# partial row; once the event is skipped the replica converges.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+include/rpl/sync_to_replica.inc
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-007040");
+call mtr.add_suppression("Replica: Column 'v' has a vector without the 4 dimensions its vector index needs");
+call mtr.add_suppression("The replica coordinator and worker threads are stopped");
+call mtr.add_suppression("Worker .* failed executing transaction");
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+[connection master]
+# REVIEW: if the source refuses the short value, PS-11578 is fixed at
+# column level and this case cannot happen any more.
+INSERT INTO t1 VALUES (3, STRING_TO_VECTOR('[1,2,3]'));
+# got:  (0)
+INSERT INTO t1 VALUES (4, STRING_TO_VECTOR('[4,0,0,0]'));
+[connection slave]
+include/rpl/wait_for_applier_error.inc [errno=7040, 1030, 3030]
+# No partial row on the replica.
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+invariant_ok rows=2
+# Skip the failed transaction and carry on.
+include/rpl/stop_receiver.inc
+# The failed transaction is skipped.
+include/rpl/start_replica.inc
+[connection master]
+include/rpl/sync_to_replica.inc
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+4
+invariant_ok rows=3
+unfindable_rows_within_tolerance: 1
+[connection master]
+DROP TABLE t1;
+include/rpl/deinit.inc

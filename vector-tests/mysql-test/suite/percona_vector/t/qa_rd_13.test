@@ -1,0 +1,80 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # RD-13: prepared-statement re-execution.
+--echo # Prepare the ANN query and execute it 100 times with DML in between.
+--echo # The plan stays vector_ann; results reflect the latest data.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+PREPARE s FROM 'SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(''[1000,0,0,0]''), ''EUCLIDEAN'') LIMIT 1';
+PREPARE e FROM 'EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(''[1000,0,0,0]''), ''EUCLIDEAN'') LIMIT 1';
+PREPARE p FROM 'SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 1';
+--let $vq_i = 1
+--let $vq_bad = 0
+--disable_query_log
+--disable_result_log
+while ($vq_i <= 100)
+{
+  eval INSERT INTO t1 VALUES (1000 + $vq_i, STRING_TO_VECTOR(CONCAT('[', 1000 - $vq_i, ',0,0,0]')));
+  --let $vq_got = `EXECUTE s`
+  --let $vq_want = `SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1`
+  if ($vq_got != $vq_want)
+  {
+    --inc $vq_bad
+  }
+  eval SET @q = STRING_TO_VECTOR('[$vq_i,0,0,0]');
+  --let $vq_got = `EXECUTE p USING @q`
+  if ($vq_got != $vq_i)
+  {
+    --inc $vq_bad
+  }
+  if ($vq_i == 50)
+  {
+    UPDATE t1 SET v = STRING_TO_VECTOR('[999.9,0,0,0]') WHERE id = 1;
+    DELETE FROM t1 WHERE id = 25;
+  }
+  --inc $vq_i
+}
+--enable_result_log
+--enable_query_log
+--echo mismatches_over_200_executions: $vq_bad
+--replace_column 10 # 11 #
+EXECUTE e;
+--echo # After a DDL the statement is re-prepared transparently.
+ALTER TABLE t1 ADD COLUMN c INT;
+EXECUTE s;
+--replace_column 10 # 11 #
+EXECUTE e;
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8);
+EXECUTE s;
+--replace_column 10 # 11 #
+EXECUTE e;
+--echo # After the index is dropped the same statement runs on the exact path.
+ALTER TABLE t1 DROP KEY vk2;
+EXECUTE s;
+--replace_column 10 # 11 #
+EXECUTE e;
+DEALLOCATE PREPARE s;
+DEALLOCATE PREPARE e;
+DEALLOCATE PREPARE p;
+DROP TABLE t1;

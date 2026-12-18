@@ -1,0 +1,80 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-10: crash during an INPLACE (re-)add of the vector index.
+--echo # Killed during the clustered scan, after the index build (the end of
+--echo # build aux walk), and at every InnoDB DDL-log step. The ALTER is rolled
+--echo # back, no aux is left, and labels are unchanged.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+--echo # ---- first ADD (a rebuild in v8), killed at sync points ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--let $vq_rows = 2000
+--source ../include/qa_fill.inc
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_stmt = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE
+--let $vq_sync = innodb_inplace_alter_table_enter
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--source ../include/qa_ncols.inc
+--let $vq_sync = alter_table_inplace_after_lock_downgrade
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--let $vq_sync = inplace_after_index_build
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--let $vq_sync = innodb_after_inplace_alter_table
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--source ../include/qa_ncols.inc
+
+--echo # ---- replacing an existing index: old labels survive the crash ----
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+DELETE FROM t1 WHERE id % 100 = 0;
+--echo # The ADD built in parallel, so which row got which label varies from
+--echo # run to run; only whether the crash keeps the pairs is recorded.
+--let $vq_dump_prev =
+--source ../include/qa_dump_same.inc
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_stmt = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE
+--let $vq_sync = inplace_after_index_build
+--source ../include/qa_kill_at_sync.inc
+--source ../include/qa_crash_ddl_check.inc
+--echo # Same label -> pk pairs as before the crash.
+--source ../include/qa_dump_same.inc
+--source ../include/qa_self_top1.inc
+--let $vq_checksum =
+DROP TABLE t1;
+
+--echo # ---- every InnoDB DDL-log crash point of the first ADD ----
+let $table_name = t1;
+let $create_statement = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+let $insert_statement = INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')), (3, STRING_TO_VECTOR('[3,0,0,0]'));
+let $test_free = 1;
+let $test_delete = 1;
+let $test_rename = 1;
+let $test_drop = 1;
+let $crash_statement = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+--source ../mysql-test/suite/innodb/include/ddl_crash_statement.inc
+--source ../include/qa_no_leftovers.inc
+SET GLOBAL innodb_ddl_log_crash_reset_debug = OFF;

@@ -1,0 +1,133 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-15: direct access to the aux table.
+--echo # SELECT / INSERT / UPDATE / DELETE / DROP / ALTER / TRUNCATE / RENAME /
+--echo # LOCK / HANDLER / CHECK / ANALYZE / OPTIMIZE on the aux table by name:
+--echo # refused or not found; SQL cannot corrupt the aux.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_dump.inc
+--let $vq_aux = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+--let $vq_n = 16
+while ($vq_n)
+{
+  if ($vq_n == 16)
+  {
+    --let $vq_stmt = SELECT * FROM `$vq_aux`
+  }
+  if ($vq_n == 15)
+  {
+    --let $vq_stmt = SELECT COUNT(*) FROM test.`$vq_aux`
+  }
+  if ($vq_n == 14)
+  {
+    --let $vq_stmt = INSERT INTO `$vq_aux` VALUES (1, 2, 3, 4, 5)
+  }
+  if ($vq_n == 13)
+  {
+    --let $vq_stmt = UPDATE `$vq_aux` SET id = 0
+  }
+  if ($vq_n == 12)
+  {
+    --let $vq_stmt = DELETE FROM `$vq_aux`
+  }
+  if ($vq_n == 11)
+  {
+    --let $vq_stmt = DROP TABLE `$vq_aux`
+  }
+  if ($vq_n == 10)
+  {
+    --let $vq_stmt = ALTER TABLE `$vq_aux` ADD COLUMN x INT
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_stmt = TRUNCATE TABLE `$vq_aux`
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_stmt = RENAME TABLE `$vq_aux` TO stolen
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_stmt = LOCK TABLES `$vq_aux` WRITE
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_stmt = HANDLER `$vq_aux` OPEN
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_stmt = CREATE TABLE copy_aux AS SELECT * FROM `$vq_aux`
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_stmt = CREATE TABLE like_aux LIKE `$vq_aux`
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_stmt = CREATE VIEW v_aux AS SELECT * FROM `$vq_aux`
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_stmt = ALTER TABLE `$vq_aux` DISCARD TABLESPACE
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_stmt = FLUSH TABLES `$vq_aux` FOR EXPORT
+  }
+  --replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+  --error ER_NO_SUCH_TABLE,ER_WRONG_TABLE_NAME,ER_BAD_TABLE_ERROR,ER_UNKNOWN_TABLE
+  eval $vq_stmt;
+  --echo # got: $mysql_errname ($mysql_errno)
+  --dec $vq_n
+}
+UNLOCK TABLES;
+--echo # Admin statements report "doesn't exist" rather than acting on it.
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+eval CHECK TABLE `$vq_aux`;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+eval ANALYZE TABLE `$vq_aux`;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+eval OPTIMIZE TABLE `$vq_aux`;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+eval REPAIR TABLE `$vq_aux`;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+--error ER_NO_SUCH_TABLE
+eval SHOW CREATE TABLE `$vq_aux`;
+--echo # Not listed anywhere user-facing.
+SHOW TABLES;
+--replace_column 5 # 6 # 7 # 8 # 9 # 10 # 12 # 13 #
+SHOW TABLE STATUS;
+SELECT COUNT(*) FROM information_schema.tables WHERE table_name LIKE 'percona\\_vec\\_hnsw\\_%';
+SELECT COUNT(*) FROM information_schema.columns WHERE table_name LIKE 'percona\\_vec\\_hnsw\\_%';
+--echo # Prepared statements and a stored procedure cannot reach it either.
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+--error ER_NO_SUCH_TABLE,ER_WRONG_TABLE_NAME,ER_BAD_TABLE_ERROR,ER_UNKNOWN_TABLE
+eval PREPARE s FROM 'DELETE FROM `$vq_aux`';
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # The graph is unchanged.
+--source ../include/qa_dump.inc
+--source ../include/qa_self_top1.inc
+DROP TABLE t1;
+--source ../include/qa_no_leftovers.inc

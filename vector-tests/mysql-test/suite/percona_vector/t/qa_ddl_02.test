@@ -1,0 +1,152 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-02: M boundaries (2..200 inclusive, integer literal) on every DDL
+--echo # path: CREATE TABLE, first ADD (rebuild), ADD after the last DROP,
+--echo # CREATE VECTOR INDEX, and ALTER combined with other changes.
+--echo #
+--let $vq_tn = test/t0
+--let $vq_table = t0
+
+--echo # === CREATE TABLE ===
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 2));
+SHOW CREATE TABLE tm;
+DROP TABLE tm;
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 200));
+SHOW CREATE TABLE tm;
+DROP TABLE tm;
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 25));
+DROP TABLE tm;
+--echo # Omitted: default 25 (SHOW CREATE prints no options - see bug on defaults).
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw);
+SHOW CREATE TABLE tm;
+DROP TABLE tm;
+
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 0));
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 1));
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 201));
+--echo # Values that would wrap if M were narrowed to 8 or 16 bits
+--echo # (272 = 256 + 16, 65552 = 65536 + 16): must be refused, not read as 16.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 272));
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 65552));
+--echo # The grammar takes only a NUM token (vector_index_param: ident EQ NUM),
+--echo # i.e. an integer up to 2147483647. The largest NUM reaches the range
+--echo # check; anything longer is a LONG_NUM and a syntax error.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 2147483647));
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 2147483648));
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 99999999999));
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 0x10));
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = abc));
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 6.0));
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = "6"));
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = '6'));
+--echo # A negative literal is '-' NUM, which the grammar does not take.
+--error ER_PARSE_ERROR
+CREATE TABLE tm (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = -1));
+
+--echo # === The same bounds through the other DDL paths ===
+CREATE TABLE t0 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t0 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]')),
+                      (3, STRING_TO_VECTOR('[0,0,1,0]')), (4, STRING_TO_VECTOR('[0,0,0,1]'));
+let $t0_create = query_get_value(SHOW CREATE TABLE t0, Create Table, 1);
+
+--echo # Steps 1-3: first ADD (an in-place rebuild in v8).
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 0);
+--echo # A refused first ADD must not leave the hidden column behind (5 = no column).
+--source ../include/qa_ncols.inc
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 201);
+--source ../include/qa_ncols.inc
+--source ../include/qa_aux.inc
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 2);
+SHOW CREATE TABLE t0;
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--let $vq_query = SELECT id FROM t0 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1
+--source ../include/qa_explain.inc
+SELECT id FROM t0 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Step 4: this is the last vector index, so the drop removes the column.
+ALTER TABLE t0 DROP INDEX vk;
+--source ../include/qa_ncols.inc
+
+--echo # Steps 5-7: first ADD again, explicitly in place.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 0), ALGORITHM=INPLACE;
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 201), ALGORITHM=INPLACE;
+--source ../include/qa_ncols.inc
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 2), ALGORITHM=INPLACE;
+--source ../include/qa_verify.inc
+ALTER TABLE t0 DROP INDEX vk;
+
+--echo # Steps 8-10: CREATE VECTOR INDEX.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (M = 0);
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (M = 201);
+--source ../include/qa_ncols.inc
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (M = 2);
+SHOW CREATE TABLE t0;
+--source ../include/qa_verify.inc
+
+--echo # Step 11: an invalid M fails the whole statement; nothing else is applied.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+ALTER TABLE t0 DROP INDEX vk, ADD COLUMN c INT, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 201);
+SHOW CREATE TABLE t0;
+
+--echo # M = 2 is the smallest graph the class allows; it must still work at size.
+TRUNCATE TABLE t0;
+--let $vq_rows = 1000
+--source ../include/qa_fill.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+DROP TABLE t0;

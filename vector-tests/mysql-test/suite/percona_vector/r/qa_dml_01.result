@@ -1,0 +1,54 @@
+#
+# DML-01: single insert into an empty index.
+# Aux gets the node row and record 0; the label is non-zero; ANN returns it.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=0 distinct_ids=0 distinct_base_pks=0 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=1
+INSERT INTO t1 VALUES (7, STRING_TO_VECTOR('[1,2,3,4]'));
+# One node, label 1 (non-zero), record 0 names it as the entry point.
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=1 distinct_ids=1 distinct_base_pks=1 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=2 max_id=2
+id=0 level=# base_pk=2 nb=#
+id=2 level=# base_pk=7 nb=#
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=3
+# ANN returns the row (LIMIT must be below the row estimate for the
+# vector path, so the plan is recorded, not asserted, on one row).
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	vk	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,2,3,4]'),'EUCLIDEAN') limit 1
+SELECT id, VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 1;
+id	VECTOR_TO_STRING(v)
+7	[1.00000e+00,2.00000e+00,3.00000e+00,4.00000e+00]
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+# Survives a restart (cold load of a one-node graph).
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=1 distinct_ids=1 distinct_base_pks=1 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+# Autocommit off, explicit COMMIT.
+SET autocommit = 0;
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[5,5,5,5]'));
+COMMIT;
+SET autocommit = 1;
+invariant_ok rows=2
+DROP TABLE t1;

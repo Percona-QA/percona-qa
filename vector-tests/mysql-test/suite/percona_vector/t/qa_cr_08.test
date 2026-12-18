@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-08: the label counter does not rewind.
+--echo # Insert, kill -9, insert more; repeat (50 in the plan; 20 here, big-test
+--echo # runs can raise the variable vq_loops). vec_aux_verify shows no duplicate ids and
+--echo # post-recovery inserts behave normally.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+if (!$vq_loops)
+{
+  --let $vq_loops = 20
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_i = 1
+--let $vq_last = 0
+--let $vq_rewinds = 0
+while ($vq_i <= $vq_loops)
+{
+  --disable_query_log
+  --let $vq_start = `SELECT $vq_i * 100`
+  --let $vq_rows = 5
+  --source ../include/qa_fill.inc
+  --echo # A rolled-back insert consumes labels that only the counter knows.
+  BEGIN;
+  eval INSERT INTO t1 VALUES ($vq_i * 100 + 50, STRING_TO_VECTOR('[0,$vq_i,0,0]'));
+  ROLLBACK;
+  if (`SELECT $vq_i % 3 = 0`)
+  {
+    SET GLOBAL innodb_log_checkpoint_now = ON;
+  }
+  --enable_query_log
+  --source include/kill_and_restart_mysqld.inc
+  --disable_query_log
+  SET SESSION innodb_interpreter = 'vec_next_id test/t1';
+  --let $vq_now = `SELECT CAST(SUBSTRING_INDEX(@@session.innodb_interpreter_output, '=', -1) AS UNSIGNED)`
+  if (`SELECT $vq_now <= $vq_last`)
+  {
+    --inc $vq_rewinds
+  }
+  --let $vq_last = $vq_now
+  --enable_query_log
+  --inc $vq_i
+}
+--echo counter_rewinds_over_$vq_loops kills: $vq_rewinds
+--source ../include/qa_verify.inc
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--echo # Post-recovery inserts behave normally and are found.
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,1,1,1]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,1,1,1]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_verify.inc
+DROP TABLE t1;

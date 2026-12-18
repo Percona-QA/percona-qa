@@ -1,0 +1,131 @@
+#
+# RB-18: the replica's vector index differs from the source's.
+# Row events carry only base-table columns, so the replica may index
+# the same table differently:
+#   (a) replica index with another M (and another name, PS-11617);
+#   (b) no vector index on the replica at all;
+#   (c) a vector index on the replica only (the source has none).
+# Source DML (insert, vector update, PK change, delete, REPLACE) must
+# apply cleanly; the replica's graph follows its own definition.
+# A source DDL that names the source's index (DROP INDEX vk) stops the
+# applier on (a) - expected; recorded and skipped.
+# The replica-side ALTERs run with sql_log_bin = 0.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+[connection slave]
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-001091");
+call mtr.add_suppression("Replica: Can't DROP .*; check that column/key exists");
+call mtr.add_suppression("The replica coordinator and worker threads are stopped");
+call mtr.add_suppression("Worker .* failed executing transaction");
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-007040");
+[connection master]
+CREATE TABLE ta (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE tb (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE tc (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT);
+include/rpl/sync_to_replica.inc
+SET SESSION sql_log_bin = 0;
+ALTER TABLE ta DROP INDEX vk, ADD VECTOR INDEX vk_r (v) TYPE hnsw (M = 32);
+ALTER TABLE tb DROP INDEX vk;
+ALTER TABLE tc ADD VECTOR INDEX vk_r (v) TYPE hnsw (M = 4);
+SET SESSION sql_log_bin = 1;
+SHOW CREATE TABLE ta;
+Table	Create Table
+ta	CREATE TABLE `ta` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk_r` (`v`) USING `hnsw` (`M`=32, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW CREATE TABLE tb;
+Table	Create Table
+tb	CREATE TABLE `tb` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW CREATE TABLE tc;
+Table	Create Table
+tc	CREATE TABLE `tc` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk_r` (`v`) USING `hnsw` (`M`=4, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+[connection master]
+UPDATE ta SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id % 10 = 0;
+UPDATE ta SET c = -c WHERE id % 3 = 0;
+UPDATE ta SET id = id + 5000 WHERE id BETWEEN 1 AND 5;
+DELETE FROM ta WHERE id % 7 = 0;
+REPLACE INTO ta VALUES (11, STRING_TO_VECTOR('[2011,0,0,0]'), 0);
+UPDATE tb SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id % 10 = 0;
+UPDATE tb SET c = -c WHERE id % 3 = 0;
+UPDATE tb SET id = id + 5000 WHERE id BETWEEN 1 AND 5;
+DELETE FROM tb WHERE id % 7 = 0;
+REPLACE INTO tb VALUES (11, STRING_TO_VECTOR('[2011,0,0,0]'), 0);
+UPDATE tc SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id % 10 = 0;
+UPDATE tc SET c = -c WHERE id % 3 = 0;
+UPDATE tc SET id = id + 5000 WHERE id BETWEEN 1 AND 5;
+DELETE FROM tc WHERE id % 7 = 0;
+REPLACE INTO tc VALUES (11, STRING_TO_VECTOR('[2011,0,0,0]'), 0);
+include/rpl/sync_to_replica.inc
+# Base tables identical; each replica graph matches its own definition.
+include/diff_tables.inc [master:ta, slave:ta]
+include/diff_tables.inc [master:tb, slave:tb]
+include/diff_tables.inc [master:tc, slave:tc]
+# (a) ta, M = 32 on the replica:
+invariant_ok rows=257
+unfindable_rows_within_tolerance: 1
+SET SESSION innodb_interpreter = 'vec_runtime_info test/ta';
+SELECT @@session.innodb_interpreter_output AS replica_ta_runtime;
+replica_ta_runtime
+dims=4 M=32 ef_construction=200 loaded=1 corrupted=0
+# (b) tb, no index on the replica: no aux, exact path only.
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_tables
+2
+EXPLAIN SELECT id FROM tb ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	tb	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`tb`.`id` AS `id` from `test`.`tb` order by distance(`test`.`tb`.`v`,to_vector('[50,0,0,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM tb ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+51
+# (c) tc, index on the replica only:
+invariant_ok rows=257
+unfindable_rows_within_tolerance: 1
+# ---- a source DDL that names the source's index ----
+[connection master]
+ALTER TABLE ta DROP INDEX vk;
+[connection slave]
+include/rpl/wait_for_applier_error.inc [errno=1091, 7040]
+include/rpl/stop_receiver.inc
+# The failed transaction is skipped.
+include/rpl/start_replica.inc
+[connection master]
+INSERT INTO ta VALUES (9000, STRING_TO_VECTOR('[9000,0,0,0]'), 0);
+include/rpl/sync_to_replica.inc
+# The replica keeps its own index and keeps indexing.
+SHOW CREATE TABLE ta;
+Table	Create Table
+ta	CREATE TABLE `ta` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk_r` (`v`) USING `hnsw` (`M`=32, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+unfindable_rows_within_tolerance: 1
+[connection master]
+DROP TABLE ta, tb, tc;
+include/rpl/deinit.inc

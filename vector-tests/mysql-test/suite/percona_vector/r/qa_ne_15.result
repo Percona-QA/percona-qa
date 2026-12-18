@@ -1,0 +1,153 @@
+#
+# NE-15: direct access to the aux table.
+# SELECT / INSERT / UPDATE / DELETE / DROP / ALTER / TRUNCATE / RENAME /
+# LOCK / HANDLER / CHECK / ANALYZE / OPTIMIZE on the aux table by name:
+# refused or not found; SQL cannot corrupt the aux.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=21 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+SELECT * FROM `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+SELECT COUNT(*) FROM test.`percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+INSERT INTO `percona_vec_hnsw_<AUX>` VALUES (1, 2, 3, 4, 5);
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+UPDATE `percona_vec_hnsw_<AUX>` SET id = 0;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+DELETE FROM `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+DROP TABLE `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+ALTER TABLE `percona_vec_hnsw_<AUX>` ADD COLUMN x INT;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+TRUNCATE TABLE `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+RENAME TABLE `percona_vec_hnsw_<AUX>` TO stolen;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+LOCK TABLES `percona_vec_hnsw_<AUX>` WRITE;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+HANDLER `percona_vec_hnsw_<AUX>` OPEN;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+CREATE TABLE copy_aux AS SELECT * FROM `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+CREATE TABLE like_aux LIKE `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+CREATE VIEW v_aux AS SELECT * FROM `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+ALTER TABLE `percona_vec_hnsw_<AUX>` DISCARD TABLESPACE;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+FLUSH TABLES `percona_vec_hnsw_<AUX>` FOR EXPORT;
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+UNLOCK TABLES;
+# Admin statements report "doesn't exist" rather than acting on it.
+CHECK TABLE `percona_vec_hnsw_<AUX>`;
+Table	Op	Msg_type	Msg_text
+test.percona_vec_hnsw_<AUX>	check	Error	Table 'test.percona_vec_hnsw_<AUX>' doesn't exist
+test.percona_vec_hnsw_<AUX>	check	status	Operation failed
+ANALYZE TABLE `percona_vec_hnsw_<AUX>`;
+Table	Op	Msg_type	Msg_text
+test.percona_vec_hnsw_<AUX>	analyze	Error	Table 'test.percona_vec_hnsw_<AUX>' doesn't exist
+test.percona_vec_hnsw_<AUX>	analyze	status	Operation failed
+OPTIMIZE TABLE `percona_vec_hnsw_<AUX>`;
+Table	Op	Msg_type	Msg_text
+test.percona_vec_hnsw_<AUX>	optimize	Error	Table 'test.percona_vec_hnsw_<AUX>' doesn't exist
+test.percona_vec_hnsw_<AUX>	optimize	status	Operation failed
+REPAIR TABLE `percona_vec_hnsw_<AUX>`;
+Table	Op	Msg_type	Msg_text
+test.percona_vec_hnsw_<AUX>	repair	Error	Table 'test.percona_vec_hnsw_<AUX>' doesn't exist
+test.percona_vec_hnsw_<AUX>	repair	status	Operation failed
+SHOW CREATE TABLE `percona_vec_hnsw_<AUX>`;
+ERROR 42S02: Table 'test.percona_vec_hnsw_<AUX>' doesn't exist
+# Not listed anywhere user-facing.
+SHOW TABLES;
+Tables_in_test
+t1
+SHOW TABLE STATUS;
+Name	Engine	Version	Row_format	Rows	Avg_row_length	Data_length	Max_data_length	Index_length	Data_free	Auto_increment	Create_time	Update_time	Check_time	Collation	Checksum	Create_options	Comment
+t1	InnoDB	10	Dynamic	#	#	#	#	#	#	NULL	#	#	NULL	utf8mb4_0900_ai_ci	NULL		
+SELECT COUNT(*) FROM information_schema.tables WHERE table_name LIKE 'percona\\_vec\\_hnsw\\_%';
+COUNT(*)
+0
+SELECT COUNT(*) FROM information_schema.columns WHERE table_name LIKE 'percona\\_vec\\_hnsw\\_%';
+COUNT(*)
+0
+# Prepared statements and a stored procedure cannot reach it either.
+PREPARE s FROM 'DELETE FROM `percona_vec_hnsw_<AUX>`';
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+# The graph is unchanged.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=21 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0

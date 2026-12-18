@@ -1,0 +1,198 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # Repro (DML-16, run 13 Oct): rows that exist, and have exactly one
+--echo # node in the aux, are never returned by an ANN query for their own
+--echo # vector. The exact scan finds them. FLUSH TABLES (graph reloaded from
+--echo # the aux) does not help, and a plain INSERT from another connection
+--echo # is unfindable too. In DML-16 every unfindable row lay beyond x = 309
+--echo # (101 at [5000], 200 at [2000], 400, 401, 402): an ANN query there
+--echo # returns 309.
+--echo #
+--echo # This test replays DML-16's writes and checks every row after each
+--echo # step, so the step that cuts the graph shows up:
+--echo #   (A) the DML-16 statements: triggers, a BEFORE trigger, a stored
+--echo #       procedure with a rollback, an event;
+--echo #   (B) the same rows written with plain statements.
+--echo # Expected everywhere: unfindable_rows: 0.
+--echo #
+--let $vq_strict_findable = 1
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+--let $vq_case = 2
+while ($vq_case)
+{
+  CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                   VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  --let $vq_rows = 20
+  --source ../include/qa_fill.inc
+  if ($vq_case == 2)
+  {
+    --echo # ==== (A) DML-16 statements ====
+    CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, s VARCHAR(100));
+    DELIMITER |;
+    CREATE TRIGGER src_ai AFTER INSERT ON src FOR EACH ROW
+      INSERT INTO t1 VALUES (NEW.id, STRING_TO_VECTOR(NEW.s))|
+    CREATE TRIGGER src_au AFTER UPDATE ON src FOR EACH ROW
+      UPDATE t1 SET v = STRING_TO_VECTOR(NEW.s) WHERE id = NEW.id|
+    CREATE TRIGGER src_ad AFTER DELETE ON src FOR EACH ROW
+      DELETE FROM t1 WHERE id = OLD.id|
+    CREATE PROCEDURE p_dml(IN n INT)
+    BEGIN
+      DECLARE i INT DEFAULT 0;
+      WHILE i < n DO
+        INSERT INTO t1 VALUES (300 + i, STRING_TO_VECTOR(CONCAT('[', 300 + i, ',0,0,0]')));
+        SET i = i + 1;
+      END WHILE;
+      UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+      START TRANSACTION;
+      INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+      ROLLBACK;
+    END|
+    DELIMITER ;|
+    --echo # step 1: trigger inserts 100, 101
+    INSERT INTO src VALUES (100, '[100,0,0,0]'), (101, '[101,0,0,0]');
+    --source ../include/qa_all_findable.inc
+    --echo # step 2: trigger moves 101 to [5000]
+    UPDATE src SET s = '[5000,0,0,0]' WHERE id = 101;
+    --source ../include/qa_all_findable.inc
+    --echo # step 3: trigger deletes 100
+    DELETE FROM src WHERE id = 100;
+    --source ../include/qa_all_findable.inc
+    --echo # step 4: trigger insert refused (short vector), rolled back
+    --error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+    INSERT INTO src VALUES (102, '[1,2]');
+    --source ../include/qa_all_findable.inc
+    --echo # step 5: BEFORE trigger rewrites 200 to [2000]
+    CREATE TRIGGER t1_bi BEFORE INSERT ON t1 FOR EACH ROW
+      SET NEW.v = STRING_TO_VECTOR(CONCAT('[', NEW.id * 10, ',0,0,0]'));
+    INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[1,1,1,1]'));
+    DROP TRIGGER t1_bi;
+    --source ../include/qa_all_findable.inc
+    --echo # step 6: procedure inserts 300..309, moves 300, rolls back 399
+    CALL p_dml(10);
+    --source ../include/qa_all_findable.inc
+    --echo # step 7: delete 300..309
+    DELETE FROM t1 WHERE id BETWEEN 300 AND 309;
+    --source ../include/qa_all_findable.inc
+    --echo # step 8: procedure again
+    CALL p_dml(10);
+    --source ../include/qa_all_findable.inc
+    --echo # step 9: event inserts 400
+    --let $vq_saved_es = `SELECT @@global.event_scheduler`
+    SET GLOBAL event_scheduler = ON;
+    CREATE EVENT e1 ON SCHEDULE AT CURRENT_TIMESTAMP DO
+      INSERT INTO t1 VALUES (400, STRING_TO_VECTOR('[400,0,0,0]'));
+    let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE id = 400;
+    --source include/wait_condition.inc
+    eval SET GLOBAL event_scheduler = $vq_saved_es;
+    --source ../include/qa_all_findable.inc
+  }
+  if ($vq_case == 1)
+  {
+    --echo # ==== (B) the same rows, plain statements ====
+    --echo # step 1: insert 100, 101
+    INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]')), (101, STRING_TO_VECTOR('[101,0,0,0]'));
+    --source ../include/qa_all_findable.inc
+    --echo # step 2: move 101 to [5000]
+    UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 101;
+    --source ../include/qa_all_findable.inc
+    --echo # step 3: delete 100
+    DELETE FROM t1 WHERE id = 100;
+    --source ../include/qa_all_findable.inc
+    --echo # step 4: refused insert (short vector)
+    --error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+    INSERT INTO t1 VALUES (102, STRING_TO_VECTOR('[1,2]'));
+    --source ../include/qa_all_findable.inc
+    --echo # step 5: insert 200 at [2000]
+    INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[2000,0,0,0]'));
+    --source ../include/qa_all_findable.inc
+    --echo # step 6: insert 300..309, move 300 to [-300], rolled-back 399
+    --disable_query_log
+    --let $vq_i = 300
+    while ($vq_i <= 309)
+    {
+      eval INSERT INTO t1 VALUES ($vq_i, STRING_TO_VECTOR('[$vq_i,0,0,0]'));
+      --inc $vq_i
+    }
+    --enable_query_log
+    UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+    BEGIN;
+    INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+    ROLLBACK;
+    --source ../include/qa_all_findable.inc
+    --echo # step 7: delete 300..309
+    DELETE FROM t1 WHERE id BETWEEN 300 AND 309;
+    --source ../include/qa_all_findable.inc
+    --echo # step 8: the same again
+    --disable_query_log
+    --let $vq_i = 300
+    while ($vq_i <= 309)
+    {
+      eval INSERT INTO t1 VALUES ($vq_i, STRING_TO_VECTOR('[$vq_i,0,0,0]'));
+      --inc $vq_i
+    }
+    --enable_query_log
+    UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+    BEGIN;
+    INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+    ROLLBACK;
+    --source ../include/qa_all_findable.inc
+    --echo # step 9: insert 400
+    INSERT INTO t1 VALUES (400, STRING_TO_VECTOR('[400,0,0,0]'));
+    --source ../include/qa_all_findable.inc
+  }
+  --echo # step 10: insert 401 from another connection
+  --connect (con1, localhost, root,, test)
+  INSERT INTO t1 VALUES (401, STRING_TO_VECTOR('[401,0,0,0]'));
+  --disconnect con1
+  --connection default
+  --source ../include/qa_all_findable.inc
+  --echo # step 11: a wide search (ef_search = 4000) for the far rows
+  SET SESSION innodb_hnsw_ef_search = 4000;
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[400,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  SET SESSION innodb_hnsw_ef_search = DEFAULT;
+  --echo # step 12: after FLUSH TABLES (graph reloaded from the aux)
+  FLUSH TABLES;
+  --source ../include/qa_all_findable.inc
+  --echo # step 13: after a restart
+  --source include/restart_mysqld.inc
+  --source ../include/qa_all_findable.inc
+  --let $vq_allow_orphans = 1
+  --source ../include/qa_invariant.inc
+  if ($vq_af_miss)
+  {
+    --echo # Diagnostics for the developer (levels are random, so not in the
+    --echo # result): the full aux dump goes to var/log/qa_unr_dump_<case>_<time>.txt.
+    --disable_query_log
+    eval SET SESSION innodb_interpreter = 'vec_aux_dump $vq_tn';
+    --let $vq_dn = `SELECT CONCAT($vq_case, '_', REPLACE(UNIX_TIMESTAMP(NOW(6)), '.', ''))`
+    eval SELECT @@session.innodb_interpreter_output INTO DUMPFILE '$MYSQLTEST_VARDIR/log/qa_unr_dump_$vq_dn.txt';
+    --enable_query_log
+  }
+  if ($vq_case == 2)
+  {
+    DROP EVENT IF EXISTS e1;
+    DROP PROCEDURE p_dml;
+    DROP TABLE src;
+  }
+  DROP TABLE t1;
+  --dec $vq_case
+}

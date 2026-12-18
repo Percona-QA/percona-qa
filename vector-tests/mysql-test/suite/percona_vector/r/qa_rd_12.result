@@ -1,0 +1,128 @@
+#
+# RD-12: the hidden column is never leaked.
+# SELECT *, SELECT percona_vec_aux_id, DESCRIBE, SHOW COLUMNS,
+# I_S.COLUMNS, SHOW CREATE, mysqldump, JSON/CSV exports, NATURAL JOIN,
+# INSERT ... SELECT *, CREATE ... AS SELECT *, views.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 10), (2, STRING_TO_VECTOR('[2,0,0,0]'), 20);
+SELECT id, VECTOR_TO_STRING(v), c FROM t1 ORDER BY id;
+id	VECTOR_TO_STRING(v)	c
+1	[1.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]	10
+2	[2.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]	20
+SELECT * FROM t1 ORDER BY id;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+2	0x00000040000000000000000000000000	20
+SELECT percona_vec_aux_id FROM t1;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'field list'
+SELECT t1.percona_vec_aux_id FROM t1;
+ERROR 42S22: Unknown column 't1.percona_vec_aux_id' in 'field list'
+SELECT id FROM t1 WHERE percona_vec_aux_id = 1;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'where clause'
+SELECT id FROM t1 ORDER BY percona_vec_aux_id;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'order clause'
+SELECT `PERCONA_VEC_AUX_ID` FROM t1;
+ERROR 42S22: Unknown column 'PERCONA_VEC_AUX_ID' in 'field list'
+DESCRIBE t1;
+Field	Type	Null	Key	Default	Extra
+id	bigint unsigned	NO	PRI	NULL	
+v	vector(4)	NO	MUL	NULL	
+c	int	YES		NULL	
+SHOW COLUMNS FROM t1;
+Field	Type	Null	Key	Default	Extra
+id	bigint unsigned	NO	PRI	NULL	
+v	vector(4)	NO	MUL	NULL	
+c	int	YES		NULL	
+SHOW FULL COLUMNS FROM t1;
+Field	Type	Collation	Null	Key	Default	Extra	Privileges	Comment
+id	bigint unsigned	NULL	NO	PRI	NULL		select,insert,update,references	
+v	vector(4)	NULL	NO	MUL	NULL		select,insert,update,references	
+c	int	NULL	YES		NULL		select,insert,update,references	
+SELECT column_name, ordinal_position FROM information_schema.columns
+WHERE table_schema = 'test' AND table_name = 't1' ORDER BY ordinal_position;
+COLUMN_NAME	ORDINAL_POSITION
+id	1
+v	2
+c	3
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# Column-count consumers.
+SELECT COUNT(*) AS n_columns FROM information_schema.columns
+WHERE table_schema = 'test' AND table_name = 't1';
+n_columns
+3
+CREATE TABLE t2 AS SELECT * FROM t1;
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CREATE TABLE t3 LIKE t1;
+INSERT INTO t3 SELECT * FROM t1;
+SELECT COUNT(*) FROM t3;
+COUNT(*)
+2
+INSERT INTO t3 VALUES (9, STRING_TO_VECTOR('[9,0,0,0]'), 90, 1);
+ERROR 21S01: Column count doesn't match value count at row 1
+CREATE TABLE j (id BIGINT UNSIGNED PRIMARY KEY, c INT);
+INSERT INTO j VALUES (1, 10);
+SELECT * FROM t1 NATURAL JOIN j;
+id	c	v
+1	10	0x0000803F000000000000000000000000
+SELECT * FROM t1 JOIN j USING (id);
+id	v	c	c
+1	0x0000803F000000000000000000000000	10	10
+CREATE VIEW vw AS SELECT * FROM t1;
+SHOW CREATE VIEW vw;
+View	Create View	character_set_client	collation_connection
+vw	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `vw` AS select `t1`.`id` AS `id`,`t1`.`v` AS `v`,`t1`.`c` AS `c` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
+SELECT * FROM vw ORDER BY id;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+2	0x00000040000000000000000000000000	20
+SELECT percona_vec_aux_id FROM vw;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'field list'
+# SELECT ... INTO OUTFILE has exactly the user columns.
+SELECT * FROM t1 ORDER BY id INTO OUTFILE 'VQ_FILE' FIELDS TERMINATED BY ',';
+1,\0\0€?\0\0\0\0\0\0\0\0\0\0\0\0,10
+2,\0\0\0@\0\0\0\0\0\0\0\0\0\0\0\0,20
+# mysqldump.
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+INSERT INTO `t1` VALUES (1,0x0000803F000000000000000000000000,10);
+INSERT INTO `t1` VALUES (2,0x00000040000000000000000000000000,20);
+# mysqldump --complete-insert.
+INSERT INTO `t1` (`id`, `v`, `c`) VALUES (1,0x0000803F000000000000000000000000,10),(2,0x00000040000000000000000000000000,20);
+# Handler statistics and PS metadata do not expose it.
+PREPARE s FROM 'SELECT * FROM t1 WHERE id = ?';
+SET @i = 1;
+EXECUTE s USING @i;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+DEALLOCATE PREPARE s;
+# JSON_OBJECT over the row.
+SELECT JSON_OBJECT('id', id, 'c', c) FROM t1 ORDER BY id;
+JSON_OBJECT('id', id, 'c', c)
+{"c": 10, "id": 1}
+{"c": 20, "id": 2}
+DROP VIEW vw;
+DROP TABLE t1, t2, t3, j;

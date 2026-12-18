@@ -1,0 +1,152 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # DDL-10: replacing a vector index.
+--echo # (a) DROP + ADD under a new name in one ALTER keeps the hidden column,
+--echo #     so rows keep their labels; readers are allowed while it runs, writers
+--echo #     wait (LOCK=SHARED is the most permissive lock with a vector index).
+--echo # (b) Same name and identical definition in one ALTER is a no-op.
+--echo # (c) Separate DROP then ADD: the DROP is the last DROP, so the ADD
+--echo #     relabels from 1.
+--echo #
+--echo # BUG (v8): while the in-place replace is parked, the first statement
+--echo # that opens t1 (a plain SELECT COUNT(*)) logs ERROR MY-012281 "Failed
+--echo # to open vector runtime for index `vk2` ... no matching vector KEY in
+--echo # the table". It is suppressed so the rest of the test runs; the
+--echo # errlog_matches lines count it at each step, so a fix shows up as a
+--echo # changed result.
+--disable_query_log
+call mtr.add_suppression("Failed to open vector runtime for index .* no matching vector KEY in the table");
+--enable_query_log
+--let $vq_log_pattern = Failed to open vector runtime for index
+--let $vq_log_t0 = `SELECT NOW(6)`
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+UPDATE t1 SET v = STRING_TO_VECTOR('[1000,0,0,0]') WHERE id = 3;
+DELETE FROM t1 WHERE id = 7;
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+
+--echo # ---- (a) replace under a new name, with concurrent sessions ----
+--connect (con1, localhost, root,,)
+--connect (con2, localhost, root,,)
+--connection con1
+SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL downgraded WAIT_FOR go';
+--send ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE, LOCK=SHARED
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR downgraded TIMEOUT 60';
+--let $vq_log_label = before_reader
+--source ../include/qa_errlog_count.inc
+--echo # A reader is not blocked.
+SELECT COUNT(*) FROM t1;
+--let $vq_log_label = after_count_reader
+--source ../include/qa_errlog_count.inc
+--echo # An ANN query at this point crashes a debug server (assertion
+--echo # !other->is_vector() in vec_index_of, vec0aux.cc:211): the table has
+--echo # both vk and the half-built vk2. It lives in qa_repro_replace_ann
+--echo # until fixed, so the rest of this test can run.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_log_label = after_ann_explain
+--source ../include/qa_errlog_count.inc
+--echo # A writer waits for the metadata lock.
+--connection con2
+--send INSERT INTO t1 VALUES (5000, STRING_TO_VECTOR('[5000,0,0,0]'))
+--connection default
+let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for table metadata lock' AND info LIKE 'INSERT INTO t1%';
+--source include/wait_condition.inc
+--let $vq_log_label = writer_waiting
+--source ../include/qa_errlog_count.inc
+SET DEBUG_SYNC = 'now SIGNAL go';
+--connection con1
+--reap
+--connection con2
+--reap
+--disconnect con2
+--connection con1
+SET DEBUG_SYNC = 'RESET';
+--disconnect con1
+--connection default
+--let $vq_log_label = after_alter_and_writer
+--source ../include/qa_errlog_count.inc
+SHOW CREATE TABLE t1;
+--source ../include/qa_ncols.inc
+--echo # Old labels kept; the INSERT after the rebuild took the next label.
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Same replacement with ALGORITHM=COPY and with no clause.
+--echo # Observed (v8): COPY writes the rows through the DML path, so it
+--echo # relabels them from 1 and the next label drops back to rows + 1;
+--echo # INPLACE keeps the labels. REVIEW with the developer.
+ALTER TABLE t1 DROP KEY vk2, ADD VECTOR KEY vk3 (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+--let $vq_log_label = after_copy_replace
+--source ../include/qa_errlog_count.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+ALTER TABLE t1 DROP KEY vk3, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+
+--echo # ---- (b) same name, identical definition: nothing to do ----
+--let $vq_aux_before = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+--enable_info
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--disable_info
+--let $vq_aux_after = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+if ($vq_aux_before != $vq_aux_after)
+{
+  --echo ERROR: the no-op DROP+ADD recreated the aux table
+}
+--echo # Same name, different M: a real change, so M must become 12.
+--echo # Fixed by PS-11617 (8437132): the index is rebuilt, SHOW CREATE TABLE
+--echo # and vec_runtime_info show M=12 (before: a silent no-op, M stayed 8).
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12);
+SHOW CREATE TABLE t1;
+SELECT COUNT(*) FROM t1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_m_change;
+--echo # Same name, different metric (COSINE is buildable since PS-11618).
+--echo # Since PS-11617 a real change: metric=cosine in SHOW CREATE TABLE.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8, metric = cosine);
+SHOW CREATE TABLE t1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_metric_change;
+--source ../include/qa_verify.inc
+
+--echo # ---- (c) separate DROP, then ADD ----
+ALTER TABLE t1 DROP KEY vk;
+--source ../include/qa_ncols.inc
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--echo # Labels restart at 1: next label = row count + 1.
+SELECT COUNT(*) + 1 AS expected_next_label FROM t1;
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+DROP TABLE t1;

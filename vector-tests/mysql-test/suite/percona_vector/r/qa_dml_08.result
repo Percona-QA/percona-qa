@@ -1,0 +1,191 @@
+#
+# DML-08: UPDATE of a non-indexed column.
+# No new label, no aux writes.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+d VARCHAR(100), j JSON, b BLOB, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=51 max_id=50
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=51
+UPDATE t1 SET c = id * 2;
+UPDATE t1 SET d = REPEAT('x', id) WHERE id % 2 = 0;
+UPDATE t1 SET j = JSON_OBJECT('k', id), b = REPEAT('b', 10000) WHERE id <= 10;
+UPDATE t1 SET c = c + 1, d = NULL;
+# Setting v to its own value in a multi-column UPDATE: see DML-09.
+# Nothing in the graph changed.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=51 max_id=50
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=52
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id, c FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	c
+10	21
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=51 max_id=50
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+
+DROP TABLE t1;

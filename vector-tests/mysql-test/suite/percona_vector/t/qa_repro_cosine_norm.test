@@ -1,0 +1,177 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # Repro (qa_ps11618, run 22 Oct): a cosine index refuses only vectors
+--echo # whose components are all exactly 0 (vector_is_zero). A vector with
+--echo # tiny components, e.g. [1e-30,1e-30,0,0], is accepted, but its norm
+--echo # underflows in float: DISTANCE(..., 'COSINE') is NULL for it, as for a
+--echo # zero vector. The index never returns it, while the exact path sorts
+--echo # it first for every query (NULL sorts first) - the case PS-11618
+--echo # refuses zero vectors to avoid. Huge components (norm overflows to
+--echo # Inf) are checked too. Run 22 Oct (8437132): 1e-22 gives distance
+--echo # 0.0097 instead of 0, 1e-23 to 1e-37 give NULL; huge values are fine.
+--echo # Expected for every value: "ok" = refused, or accepted with distance
+--echo # 0 to its own direction, top-1 through the index, and the same top-3
+--echo # through the index and the exact path. Otherwise the line shows what
+--echo # happened. Then: are the ordinary rows still found, before and after a
+--echo # restart, with the accepted values in the graph?
+--echo #
+--disable_query_log
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8, metric = cosine));
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 30)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',', 31 - n, ',', n % 5 + 1, ',1]')) FROM s;
+--disable_result_log
+ANALYZE TABLE t1;
+--enable_result_log
+
+--echo # ---- one value at a time (row 100, deleted after the check) ----
+--let $vq_n = 12
+while ($vq_n)
+{
+  if ($vq_n == 12)
+  {
+    --let $vq_e = 1e-19
+  }
+  if ($vq_n == 11)
+  {
+    --let $vq_e = 1e-20
+  }
+  if ($vq_n == 10)
+  {
+    --let $vq_e = 1e-22
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_e = 1e-23
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_e = 1e-25
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_e = 1e-30
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_e = 1e-37
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_e = 1e-40
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_e = 1e19
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_e = 1e20
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_e = 1e30
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_e = 3e38
+  }
+  --let $vq_val = [$vq_e,$vq_e,0,0]
+  --error 0,ER_VECTOR_INDEX_WRONG_VALUE,ER_TO_VECTOR_CONVERSION
+  eval INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('$vq_val'));
+  --let $vq_got = $mysql_errname
+  --let $vq_ok = 1
+  if (!$vq_got)
+  {
+    --let $vq_d = `SELECT IFNULL(ROUND(ABS(DISTANCE(v, STRING_TO_VECTOR('[1,1,0,0]'), 'COSINE')), 4), 'NULL') FROM t1 WHERE id = 100`
+    --let $vq_t = `SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,1,0,0]'), 'COSINE') LIMIT 1`
+    --let $vq_a = `SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,1,0,0]'), 'COSINE') LIMIT 3) d`
+    --let $vq_x = `SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,1,0,0]'), 'COSINE') LIMIT 3) d`
+    --let $vq_u = `SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,1]'), 'COSINE') LIMIT 1`
+    --let $vq_ok = `SELECT '$vq_d' <> 'NULL' AND CAST('$vq_d' AS DECIMAL(12,4)) < 0.0001 AND '$vq_t' = '100' AND '$vq_a' = '$vq_x'`
+  }
+  if ($vq_ok)
+  {
+    --echo $vq_val: ok
+  }
+  if (!$vq_ok)
+  {
+    --echo $vq_val: accepted, DISTANCE to [1,1,0,0] = $vq_d, index top-1 = $vq_t, index top-3 = $vq_a, exact top-3 = $vq_x, exact top-1 for [0,0,1,1] = $vq_u
+  }
+  --exec echo "qa_repro_cosine_norm $vq_val insert=[$vq_got]" >> $MYSQLTEST_VARDIR/log/qa_findability.log
+  DELETE FROM t1 WHERE id = 100;
+  --dec $vq_n
+}
+
+--echo # ---- the accepted tiny and huge values kept in the graph ----
+--let $vq_k = 0
+--let $vq_n = 8
+while ($vq_n)
+{
+  --let $vq_e = `SELECT ELT($vq_n, '1e-30', '1e-25', '1e-23', '1e-37', '1e20', '1e30', '3e38', '1e-30')`
+  --let $vq_val = `SELECT CASE $vq_n % 4 WHEN 0 THEN '[$vq_e,0,0,0]' WHEN 1 THEN '[0,$vq_e,0,0]' WHEN 2 THEN '[0,0,$vq_e,$vq_e]' ELSE '[$vq_e,0,$vq_e,0]' END`
+  --error 0,ER_VECTOR_INDEX_WRONG_VALUE,ER_TO_VECTOR_CONVERSION
+  eval INSERT INTO t1 VALUES (200 + $vq_n, STRING_TO_VECTOR('$vq_val'));
+  if (!$mysql_errname)
+  {
+    --inc $vq_k
+  }
+  --dec $vq_n
+}
+--exec echo "qa_repro_cosine_norm extreme rows kept=$vq_k" >> $MYSQLTEST_VARDIR/log/qa_findability.log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_allow_orphans = 1
+--let $vq_inv_hide_rows = 1
+--source ../include/qa_invariant.inc
+--disable_query_log
+--let $vq_round = 2
+while ($vq_round)
+{
+  --let $vq_miss = 0
+  --let $vq_i = 1
+  while ($vq_i <= 30)
+  {
+    eval SELECT v INTO @q FROM t1 WHERE id = $vq_i;
+    --let $vq_got = `SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'COSINE') LIMIT 1`
+    if ($vq_got != $vq_i)
+    {
+      --inc $vq_miss
+    }
+    --inc $vq_i
+  }
+  --let $vq_c = `SELECT COUNT(*) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,1,1,1]'), 'COSINE') LIMIT 10) d`
+  if ($vq_round == 2)
+  {
+    --echo ordinary rows not found by their own vector: $vq_miss; rows returned for LIMIT 10: $vq_c
+    --source include/restart_mysqld.inc
+    --disable_query_log
+    --echo # after the restart (graph read back from the aux):
+  }
+  if ($vq_round == 1)
+  {
+    --echo ordinary rows not found by their own vector: $vq_miss; rows returned for LIMIT 10: $vq_c
+  }
+  --dec $vq_round
+}
+--let $vq_c = `SELECT COUNT(*) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e-30,1e-30,0,0]'), 'COSINE') LIMIT 3) d`
+--echo a tiny query vector returns 3 rows: $vq_c
+DROP TABLE t1;
+--enable_query_log

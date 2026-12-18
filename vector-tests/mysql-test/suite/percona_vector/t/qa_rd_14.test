@@ -1,0 +1,95 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-14: full rows returned (spec F1).
+--echo # ANN SELECT * and a mix of columns including BLOB/JSON/TEXT/generated:
+--echo # real rows with all their columns, identical to a PK lookup. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 name VARCHAR(20), b LONGBLOB, j JSON, t TEXT, dt DATETIME(3),
+                 dec_col DECIMAL(10,2), g INT GENERATED ALWAYS AS (id * 2) VIRTUAL,
+                 s INT GENERATED ALWAYS AS (id * 3) STORED, e ENUM('a','b'),
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--disable_query_log
+INSERT INTO t1 (id, v, name, b, j, t, dt, dec_col, e)
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 50)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), CONCAT('name', n),
+         REPEAT(CHAR(65 + n % 26), 20000 + n), JSON_OBJECT('n', n, 'arr', JSON_ARRAY(n, n + 1)),
+         REPEAT('t', n * 10), '2026-01-01 00:00:00.123' + INTERVAL n DAY, n / 7, IF(n % 2, 'a', 'b')
+    FROM s;
+--enable_query_log
+ANALYZE TABLE t1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT * FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[17.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # Checksums of the whole row, index path vs PK lookup.
+SELECT id, name, LENGTH(b), SHA2(b, 256), j, LENGTH(t), dt, dec_col, g, s, e, VECTOR_TO_STRING(v)
+  FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[17.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id, name, LENGTH(b), SHA2(b, 256), j, LENGTH(t), dt, dec_col, g, s, e, VECTOR_TO_STRING(v)
+  FROM t1 WHERE id IN (16, 17, 18) ORDER BY ABS(CAST(id AS SIGNED) - 17.4), id;
+--echo # Row-level comparison: every column of the ANN rows equals the PK row.
+SELECT COUNT(*) AS mismatching_rows FROM
+  (SELECT * FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 5) a
+  JOIN t1 p ON p.id = a.id
+ WHERE NOT (a.name <=> p.name AND a.b <=> p.b AND a.j <=> p.j AND a.t <=> p.t AND a.dt <=> p.dt
+            AND a.dec_col <=> p.dec_col AND a.g <=> p.g AND a.s <=> p.s AND a.e <=> p.e AND a.v <=> p.v);
+--echo # One vector-mvp run reported 5 here. Per column (1 = equal), through
+--echo # the index and, as a control, through the exact scan. If the control
+--echo # also shows 0s, the comparison itself is at fault, not the ANN path.
+SELECT a.id, a.name <=> p.name AS name_ok, a.b <=> p.b AS b_ok, a.j <=> p.j AS j_ok,
+       a.t <=> p.t AS t_ok, a.dt <=> p.dt AS dt_ok, a.dec_col <=> p.dec_col AS dec_ok,
+       a.g <=> p.g AS g_ok, a.s <=> p.s AS s_ok, a.e <=> p.e AS e_ok,
+       HEX(a.v) = HEX(p.v) AS v_ok, a.v <=> p.v AS v_nullsafe_eq
+  FROM (SELECT * FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 5) a
+  JOIN t1 p ON p.id = a.id ORDER BY a.id;
+SELECT a.id, a.name <=> p.name AS name_ok, a.b <=> p.b AS b_ok, a.j <=> p.j AS j_ok,
+       a.t <=> p.t AS t_ok, a.dt <=> p.dt AS dt_ok, a.dec_col <=> p.dec_col AS dec_ok,
+       a.g <=> p.g AS g_ok, a.s <=> p.s AS s_ok, a.e <=> p.e AS e_ok,
+       HEX(a.v) = HEX(p.v) AS v_ok, a.v <=> p.v AS v_nullsafe_eq
+  FROM (SELECT * FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 5) a
+  JOIN t1 p ON p.id = a.id ORDER BY a.id;
+--echo # PS-11751 (fixed by c0f76a5): the VIRTUAL generated column g was not
+--echo # computed on the ANN read path (every row showed a stale value left in
+--echo # the record buffer, and WHERE on g filtered on it). Expected now:
+--echo # g_ok = 1 for every row, rows_with_g_66 = 1, rows_with_g_eq_2id = 3,
+--echo # g_plus_1_ok = 3.
+--echo # Prime the record buffer: a PK read computes g = 2 for id 1. If the
+--echo # stale value is whatever the buffer last held, the ANN rows below
+--echo # all show g = 2 and only id 1 passes WHERE g = id * 2.
+SELECT g FROM t1 WHERE id = 1;
+SELECT id, g AS g_after_priming FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id, g = id * 2 AS g_ok FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT COUNT(*) AS rows_with_g_66 FROM
+  (SELECT id FROM t1 WHERE g = 66 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d;
+SELECT COUNT(*) AS rows_with_g_eq_2id FROM
+  (SELECT id FROM t1 WHERE g = id * 2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d;
+SELECT SUM(gp = id * 2 + 1) AS g_plus_1_ok FROM
+  (SELECT id, g + 1 AS gp FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d;
+--echo # The same columns read straight through the index (no derived table).
+SELECT id, name, LENGTH(b), SHA2(b, 256), j, LENGTH(t), dt, dec_col, g, s, e
+  FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id, name, LENGTH(b), SHA2(b, 256), j, LENGTH(t), dt, dec_col, g, s, e
+  FROM t1 WHERE id IN (32, 33, 34) ORDER BY ABS(CAST(id AS SIGNED) - 33.4), id;
+--echo # Query points sit between rows (n.4) so no two rows tie on distance.
+--echo # Covering-looking queries (only id / only v) still read real rows.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') AS d FROM t1
+ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # After an UPDATE of the BLOB the ANN row shows the new value.
+UPDATE t1 SET b = 'new', name = 'changed' WHERE id = 40;
+SELECT id, name, b FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t1;

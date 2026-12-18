@@ -1,0 +1,191 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # PS-11617 verification: a same-name DROP + ADD of a vector index with
+--echo # different parameters rebuilds the index; the same parameters written
+--echo # differently keep it. Complements the developer's index_replace_params
+--echo # with: each parameter changed on its own on a 100-row table (graph
+--echo # checked after every step), explicit ALGORITHM=INPLACE / COPY, a change
+--echo # combined with ADD COLUMN, a rebuild refused by the memory cap (old
+--echo # index kept), restart, the repair of a corrupt index by a same-name
+--echo # change, and an ANN reader while the same-name rebuild is in progress
+--echo # (the path PS-11615 fixed, which a no-op never reached).
+--echo # Each step prints: rebuilt (INDEX_ID changed), the parameters in SHOW
+--echo # CREATE TABLE, and the runtime's M and ef_construction.
+--echo #
+--disable_query_log
+call mtr.add_suppression("Index corrupt|[Cc]orrupt.*vector|vector.*[Cc]orrupt|names node");
+call mtr.add_suppression("does not agree with its graph");
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',', (n * 7) % 11 + 1, ',', (n * 3) % 13 + 1, ',1]')) FROM s;
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_rows = 100
+
+--echo # ---- each parameter on its own ----
+--let $vq_label = (a) M 8 -> 12
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12)
+--let $vq_euclid = 1
+--source ../include/qa_ps11617_step.inc
+--let $vq_label = (b) ef_construction 200 -> 300
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, ef_construction = 300)
+--let $vq_euclid = 1
+--source ../include/qa_ps11617_step.inc
+--let $vq_label = (c) identical definition
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, ef_construction = 300, metric = euclidean)
+--source ../include/qa_ps11617_step.inc
+--let $vq_label = (d) same parameters, other order, case and zeros
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (Metric = EUCLIDEAN, EF_CONSTRUCTION = 0300, m = 012)
+--source ../include/qa_ps11617_step.inc
+--let $vq_label = (e) metric euclidean -> cosine
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, ef_construction = 300, metric = cosine)
+--source ../include/qa_ps11617_step.inc
+--echo # The cosine index serves COSINE queries. The plan is read after
+--echo # ANALYZE TABLE: right after the rebuild a LIMIT 3 query got ALL (see
+--echo # qa_repro_cosine_plan).
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') LIMIT 3", type, 1)
+--let $vq_k = query_get_value("EXPLAIN SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') LIMIT 3", key, 1)
+--let $vq_d1 = `SELECT DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') LIMIT 1`
+--let $vq_d2 = `SELECT MIN(DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE')) FROM t1 IGNORE INDEX (vk)`
+--let $vq_ok = `SELECT ABS($vq_d1 - $vq_d2) < 1e-6`
+--echo cosine index, FORCE INDEX: plan $vq_p $vq_k, top-1 is the exact COSINE nearest: $vq_ok
+--disable_result_log
+ANALYZE TABLE t1;
+--enable_result_log
+--let $vq_p1 = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') LIMIT 3", type, 1)
+--let $vq_p2 = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'EUCLIDEAN') LIMIT 3", type, 1)
+--echo cosine index after ANALYZE: COSINE query plan $vq_p1, EUCLIDEAN query plan $vq_p2
+
+--echo # ---- algorithms and combinations ----
+--let $vq_label = (f) back to euclidean, M 16, ALGORITHM=INPLACE
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE
+--let $vq_euclid = 1
+--source ../include/qa_ps11617_step.inc
+--let $vq_p1 = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'EUCLIDEAN') LIMIT 3", type, 1)
+--let $vq_p2 = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'COSINE') LIMIT 3", type, 1)
+--echo euclidean index: EUCLIDEAN query plan $vq_p1, COSINE query plan $vq_p2
+--let $vq_label = (g) M 16 -> 10 with ADD COLUMN c
+--let $vq_alter = ALTER TABLE t1 ADD COLUMN c INT, DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 10)
+--let $vq_euclid = 1
+--source ../include/qa_ps11617_step.inc
+--let $vq_c = `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't1' AND column_name = 'c'`
+--echo column_c_added: $vq_c
+--let $vq_label = (h) M 10 -> 14, ALGORITHM=COPY
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 14), ALGORITHM=COPY
+--let $vq_euclid = 1
+--source ../include/qa_ps11617_step.inc
+
+--echo # ---- a refused rebuild keeps the old index ----
+SET @saved_mem = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 4096;
+--let $vq_label = (i) M 14 -> 20 under a 4 KB memory cap
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 20)
+--let $vq_err = ER_CAPACITY_EXCEEDED
+--source ../include/qa_ps11617_step.inc
+SET GLOBAL innodb_hnsw_max_memory = @saved_mem;
+
+--echo # ---- restart: the new parameters persist ----
+--source include/restart_mysqld.inc
+--disable_query_log
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE t1, Create Table, 1)
+--let $vq_params = `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX('$vq_ddl', 'USING ', -1), ')', 1)`
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+--let $vq_rt = `SELECT REGEXP_REPLACE(@@session.innodb_interpreter_output, ' loaded=[01]', '')`
+--echo after restart: params=$vq_params) runtime: $vq_rt
+--source ../include/qa_self_top1.inc
+--disable_query_log
+
+--echo # ---- repairing a corrupt index with a same-name change ----
+--source include/restart_mysqld.inc
+--disable_query_log
+SET SESSION DEBUG = '+d,vec_aux_node_missing';
+--disable_result_log
+--error ER_INNODB_INDEX_CORRUPT,ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'EUCLIDEAN') LIMIT 1;
+--enable_result_log
+--echo corrupted by the hook: $mysql_errname
+SET SESSION DEBUG = '-d,vec_aux_node_missing';
+--echo # The identical definition is still a no-op, so it does not repair.
+--let $vq_label = (j) identical definition on a corrupt index
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 14)
+--source ../include/qa_ps11617_step.inc
+--disable_result_log
+--error 0,ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'EUCLIDEAN') LIMIT 1;
+--enable_result_log
+--echo ann after (j): [$mysql_errname]
+--echo # A same-name change of M rebuilds and repairs it.
+--let $vq_label = (k) M 14 -> 8 on a corrupt index
+--let $vq_alter = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8)
+--let $vq_euclid = 1
+--source ../include/qa_ps11617_step.inc
+--disable_result_log
+--error 0,ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,1,1,1]'), 'EUCLIDEAN') LIMIT 1;
+--enable_result_log
+--echo ann after (k): [$mysql_errname]
+DROP TABLE t1;
+
+--echo # ---- an ANN reader while the same-name rebuild is in progress ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 200)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')) FROM s;
+UPDATE t1 SET v = STRING_TO_VECTOR('[1000,0,0,0]') WHERE id = 3;
+ANALYZE TABLE t1;
+--connect (con1, localhost, root,,)
+SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL downgraded WAIT_FOR go';
+--send ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE, LOCK=SHARED
+--connection default
+--disable_warnings
+SET DEBUG_SYNC = 'now WAIT_FOR downgraded TIMEOUT 30';
+--let $vq_parked = `SELECT @@warning_count = 0`
+--enable_warnings
+--echo alter_parked_at_lock_downgrade: $vq_parked
+SET SESSION lock_wait_timeout = 10;
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1", type, 1)
+--let $vq_k = query_get_value("EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1", key, 1)
+--let $vq_t = `SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1`
+SET SESSION lock_wait_timeout = DEFAULT;
+--echo mid_alter: plan $vq_p key $vq_k top1 $vq_t
+SET DEBUG_SYNC = 'now SIGNAL go';
+--connection con1
+--reap
+SET DEBUG_SYNC = 'RESET';
+--disconnect con1
+--connection default
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE t1, Create Table, 1)
+--let $vq_params = `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX('$vq_ddl', 'USING ', -1), ')', 1)`
+--let $vq_t = `SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1`
+--echo after_alter: params=$vq_params) top1 $vq_t
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--disable_query_log
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_ps11617
+--let $assert_select = Failed to open vector runtime|Assertion failure|MY-012281
+--let $assert_count = 0
+--let $assert_text = No vector runtime errors or assertions
+--source include/assert_grep.inc
+DROP TABLE t1;
+--enable_query_log

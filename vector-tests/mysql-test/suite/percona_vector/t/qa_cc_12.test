@@ -1,0 +1,111 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CC-12: long mixed stress / soak (MTR smoke version).
+--echo # The plan's 24 h RQG/sysbench soak with kill -9 every 30 minutes runs
+--echo # outside MTR (README: RQG grammar). This smoke runs 6 sessions of
+--echo # INSERT / UPDATE / DELETE / ANN / rolled-back transactions / DDL for
+--echo # 3 rounds with a kill -9 between rounds, and checks invariant 1 after
+--echo # each restart plus orphan accumulation (aux nodes vs base rows).
+--echo #
+--source include/count_sessions.inc
+--let $vq_inv_hide_rows = 1
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT DEFAULT 0,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+DELIMITER |;
+CREATE PROCEDURE mix(IN w INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE k BIGINT;
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  WHILE i < 600 DO
+    SET k = w * 1000000 + i;
+    CASE i % 10
+      WHEN 0 THEN INSERT INTO t1 (id, v) VALUES (k, STRING_TO_VECTOR(CONCAT('[', k % 997, ',', w, ',', i % 13, ',0]')));
+      WHEN 1 THEN INSERT INTO t1 (id, v) VALUES (k, STRING_TO_VECTOR(CONCAT('[', k % 991, ',', w, ',', i % 7, ',1]')));
+      WHEN 2 THEN UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',9,2]')) WHERE id = k - 2;
+      WHEN 3 THEN UPDATE t1 SET id = id + 500000 WHERE id = k - 3;
+      WHEN 4 THEN DELETE FROM t1 WHERE id = k - 4;
+      WHEN 5 THEN
+        START TRANSACTION;
+        INSERT INTO t1 (id, v) VALUES (k + 900000, STRING_TO_VECTOR('[1,1,1,1]'));
+        ROLLBACK;
+      WHEN 6 THEN SELECT COUNT(*) INTO @x FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',0,0]')), 'EUCLIDEAN') LIMIT 10) d;
+      WHEN 7 THEN UPDATE t1 SET c = c + 1 WHERE id = k - 7;
+      WHEN 8 THEN REPLACE INTO t1 (id, v) VALUES (k - 8, STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',8,8]')));
+      ELSE
+        IF w = 1 AND i % 200 = 9 THEN
+          ALTER TABLE t1 FORCE;
+        ELSE
+          INSERT INTO t1 (id, v) VALUES (k, STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',', i % 5, ',3]'))) ON DUPLICATE KEY UPDATE c = c + 1;
+        END IF;
+    END CASE;
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+--let $vq_round = 1
+while ($vq_round <= 3)
+{
+  --echo # ---- round $vq_round ----
+  --let $vq_par_n = 6
+  --let $vq_par_call = CALL mix
+  --source ../include/qa_parallel.inc
+  --let $vq_allow_orphans = 1
+  --source ../include/qa_invariant.inc
+  --echo # Kill with 4 writers in flight.
+  --let $vq_w = 1
+  while ($vq_w <= 4)
+  {
+    --connect (k$vq_w, localhost, root,,test)
+    --let $vq_arg = `SELECT $vq_round * 10 + $vq_w`
+    --send_eval CALL mix($vq_arg)
+    --inc $vq_w
+  }
+  --connection default
+  --sleep 2
+  --source include/kill_and_restart_mysqld.inc
+  --let $vq_w = 1
+  while ($vq_w <= 4)
+  {
+    --connection k$vq_w
+    --error 0,2013,2006
+    --reap
+    --disconnect k$vq_w
+    --inc $vq_w
+  }
+  --connection default
+  --source ../include/qa_invariant.inc
+  --echo # Orphan accumulation: nodes minus rows (recorded, not asserted).
+  --disable_query_log
+  SET SESSION innodb_interpreter = 'vec_aux_verify test/t1';
+  --enable_query_log
+  --let $vq_nodes = `SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(@@session.innodb_interpreter_output, 'nodes=', -1), ' ', 1) AS UNSIGNED)`
+  --let $vq_rows_now = `SELECT COUNT(*) FROM t1`
+  --let $vq_orph = `SELECT $vq_nodes >= $vq_rows_now`
+  --echo nodes_ge_rows: $vq_orph
+  CHECK TABLE t1;
+  --inc $vq_round
+}
+--source include/wait_until_count_sessions.inc
+DROP PROCEDURE mix;
+DROP TABLE t1;

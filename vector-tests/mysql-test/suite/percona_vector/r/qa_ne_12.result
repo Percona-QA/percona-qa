@@ -1,0 +1,37 @@
+#
+# NE-12: the label counter near its limit.
+# Debug-set the counter near 2^64-1 and insert: a clear error on
+# exhaustion; the label never wraps to 0 (0 is the entry-point record).
+#
+# The branch has no hook to set the counter yet (README: requested,
+# 'vec_label_counter_set' or an interpreter command 'vec_set_next_id').
+# Until then the test drives the counter with vec_next_id where it can
+# and checks the persisted counter never goes backwards or to 0; the
+# exhaustion part runs when the variable vq_counter_hook is set.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+# Label 0 is never issued.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=6 max_id=5
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=6
+# Without the hook: 10000 probes, the counter is strictly increasing
+# and survives restarts.
+non_increasing_or_zero_labels: 0
+# restart
+counter_ahead_after_restart: 1
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[200,0,0,0]'));
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=6 distinct_ids=6 distinct_base_pks=6 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+DROP TABLE t1;

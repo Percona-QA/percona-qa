@@ -1,0 +1,72 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-03: crash between a node row and the record-0 (entry point) upsert.
+--echo # When a new top layer is drawn, the node row commits first, then record 0
+--echo # is updated. A crash in between leaves the entry point at most one layer
+--echo # low: a debug validate() may warn, release is fine, and the next higher
+--echo # insert fixes it.
+--echo #
+--echo # No sync point exists between the two writes yet (README: hooks
+--echo # requested, 'vec_aux_before_entry_point_upsert'). Until then this test
+--echo # crashes at the label assignment of many inserts in a row, which hits
+--echo # that window statistically (M=2 draws new top layers often), and
+--echo # checks the recovered graph.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+if (!$vq_crash_point)
+{
+  --let $vq_crash_point = vec_id_record_committed
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 2));
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+--let $vq_iter = 1
+while ($vq_iter <= 5)
+{
+  --connect (con1, localhost, root,,)
+  eval SET DEBUG_SYNC = '$vq_crash_point SIGNAL at_crash WAIT_FOR never_comes EXECUTE 1';
+  --disable_query_log
+  --let $vq_id = `SELECT 100 * $vq_iter`
+  --send_eval INSERT INTO t1 VALUES ($vq_id, STRING_TO_VECTOR('[$vq_id,0,0,0]'))
+  --enable_query_log
+  --connection default
+  SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+  --source include/kill_and_restart_mysqld.inc
+  --connection con1
+  --error 2013,2006
+  --reap
+  --disconnect con1
+  --connection default
+  --echo # Recovery $vq_iter: graph consistent, all committed rows findable.
+  --let $vq_allow_orphans = 1
+  --source ../include/qa_invariant.inc
+  --source ../include/qa_self_top1.inc
+  --echo # A committed higher insert works and is found.
+  --disable_query_log
+  eval INSERT INTO t1 VALUES ($vq_id + 1, STRING_TO_VECTOR('[$vq_id,1,0,0]'));
+  --enable_query_log
+  eval SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[$vq_id,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  --inc $vq_iter
+}
+CHECK TABLE t1;
+DROP TABLE t1;

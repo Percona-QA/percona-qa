@@ -1,0 +1,55 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # DDL-03: rejected syntax forms (spec section 7). Each is a parse error
+--echo # and creates nothing.
+--echo #
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v));
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR (v) TYPE hnsw);
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw TYPE HNSW);
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw ());
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw WITH (M = 8));
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) USING hnsw WITH (M = 8));
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw COMMENT 'abc' WITH (M = 8));
+--error ER_PARSE_ERROR
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) USING btree);
+
+CREATE TABLE t0 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--error ER_PARSE_ERROR
+ALTER TABLE t0 ADD VECTOR INDEX v1 (v);
+--error ER_PARSE_ERROR
+ALTER TABLE t0 ADD VECTOR KEY vk (v) TYPE hnsw WITH (M = 8);
+--error ER_PARSE_ERROR
+CREATE VECTOR INDEX ix ON t0 (v);
+--error ER_PARSE_ERROR
+CREATE VECTOR INDEX ix ON t0 (v) TYPE hnsw WITH (M = 8);
+--error ER_PARSE_ERROR
+CREATE VECTOR INDEX ix ON t0 (v(1));
+
+--echo # Nothing was created or changed.
+SHOW TABLES;
+SHOW CREATE TABLE t0;
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+ WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+DROP TABLE t0;

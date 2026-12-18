@@ -1,0 +1,164 @@
+#
+# DML-03: bulk-load paths.
+# InnoDB bulk load (LOAD DATA ALGORITHM=BULK), ALTER ... DISABLE/ENABLE
+# KEYS, unique/foreign key checks off: either refused or routed through
+# the row path - never an index missing rows.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+# ---- LOAD DATA ... ALGORITHM=BULK ----
+# REVIEW: refused for a vector-indexed table, or loaded through the
+# row path. Either way the invariant must hold afterwards.
+LOAD DATA INFILE 'VQ_FILE' INTO TABLE t1 ALGORITHM=BULK (id, @s) SET v = STRING_TO_VECTOR(@s);
+# got: ER_PARSE_ERROR (1064)
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+invariant_ok rows=0
+TRUNCATE TABLE t1;
+# ---- DISABLE KEYS / ENABLE KEYS (a no-op for InnoDB) ----
+ALTER TABLE t1 DISABLE KEYS;
+Warnings:
+Note	1031	Table storage engine for 't1' doesn't have this option
+SHOW WARNINGS;
+Level	Code	Message
+Note	1031	Table storage engine for 't1' doesn't have this option
+LOAD DATA INFILE 'VQ_FILE' INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+ALTER TABLE t1 ENABLE KEYS;
+Warnings:
+Note	1031	Table storage engine for 't1' doesn't have this option
+invariant_ok rows=500
+self_top1_within_tolerance: 1
+TRUNCATE TABLE t1;
+# ---- unique_checks=0, foreign_key_checks=0, big transaction ----
+SET SESSION unique_checks = 0, foreign_key_checks = 0;
+BEGIN;
+LOAD DATA INFILE 'VQ_FILE' INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+COMMIT;
+SET SESSION unique_checks = 1, foreign_key_checks = 1;
+invariant_ok rows=500
+self_top1_within_tolerance: 1
+TRUNCATE TABLE t1;
+# ---- LOAD DATA ... IGNORE / REPLACE into a populated table ----
+INSERT INTO t1 SELECT * FROM src WHERE id <= 100;
+LOAD DATA INFILE 'VQ_FILE' IGNORE INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+Warnings:
+Warning	1062	Duplicate entry '1' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '2' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '3' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '4' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '5' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '6' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '7' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '8' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '9' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '10' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '11' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '12' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '13' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '14' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '15' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '16' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '17' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '18' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '19' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '20' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '21' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '22' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '23' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '24' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '25' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '26' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '27' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '28' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '29' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '30' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '31' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '32' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '33' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '34' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '35' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '36' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '37' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '38' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '39' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '40' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '41' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '42' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '43' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '44' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '45' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '46' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '47' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '48' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '49' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '50' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '51' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '52' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '53' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '54' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '55' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '56' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '57' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '58' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '59' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '60' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '61' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '62' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '63' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '64' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '65' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '66' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '67' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '68' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '69' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '70' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '71' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '72' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '73' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '74' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '75' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '76' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '77' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '78' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '79' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '80' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '81' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '82' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '83' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '84' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '85' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '86' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '87' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '88' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '89' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '90' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '91' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '92' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '93' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '94' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '95' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '96' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '97' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '98' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '99' for key 't1.PRIMARY'
+Warning	1062	Duplicate entry '100' for key 't1.PRIMARY'
+invariant_ok rows=500
+LOAD DATA INFILE 'VQ_FILE' REPLACE INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(CONCAT('[', id + 0.5, ',0,0,0]'));
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+# REPLACE gave every row a new vector; each is found at its new place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+250
+invariant_ok rows=500
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=1000 distinct_ids=1000 distinct_base_pks=500 dup_ids=0 dup_base_pks=500 labels_contiguous_from_1=0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1, src;

@@ -1,0 +1,98 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-12 (v8): REPLACE and INSERT ... ON DUPLICATE KEY UPDATE.
+--echo # Hitting the PK and another unique key, with good and short vectors.
+--echo # Good: delete+insert / update, no stale ranking. Short: wrong-dimensions
+--echo # error, row unchanged.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 u INT, UNIQUE KEY uu (u), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+UPDATE t1 SET u = id;
+
+--echo # ---- REPLACE on the PK ----
+--enable_info
+REPLACE INTO t1 VALUES (5, STRING_TO_VECTOR('[500,0,0,0]'), 5);
+--disable_info
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # [5.3]: row 5 moved away; a stale node would win (0.3), row 6 (0.7) must.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # ---- REPLACE hitting the PK of one row and the unique key of another ----
+--enable_info
+REPLACE INTO t1 VALUES (6, STRING_TO_VECTOR('[600,0,0,0]'), 7);
+--disable_info
+SELECT id, u FROM t1 WHERE id IN (6, 7) ORDER BY id;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # ---- REPLACE with no conflict (plain insert) ----
+REPLACE INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'), 100);
+
+--echo # ---- ODKU on the PK: vector changes ----
+--enable_info
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[1,1,1,1]'), 8)
+  ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[800,0,0,0]');
+--echo # ODKU with VALUES()/alias.
+INSERT INTO t1 VALUES (9, STRING_TO_VECTOR('[900,0,0,0]'), 9) AS n
+  ON DUPLICATE KEY UPDATE v = n.v;
+--echo # ODKU on the unique key, non-vector column only.
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[1,1,1,1]'), 10)
+  ON DUPLICATE KEY UPDATE u = 1010;
+--echo # ODKU that changes the PK.
+INSERT INTO t1 VALUES (11, STRING_TO_VECTOR('[1,1,1,1]'), 11)
+  ON DUPLICATE KEY UPDATE id = 1100;
+--disable_info
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[800,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[900,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id, u FROM t1 WHERE id IN (10, 1000) ORDER BY id;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[11,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # No stale ranking: exact and ANN agree around every touched row.
+--echo # k = 4: rows 3 and 13 tie for fifth place.
+--let $vq_qv = [8,0,0,0]
+--let $vq_k = 4
+--source ../include/qa_ann_vs_exact.inc
+
+--echo # ---- short vectors: refused, row unchanged ----
+--source ../include/qa_next_id.inc
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+REPLACE INTO t1 VALUES (12, STRING_TO_VECTOR('[1,2]'), 12);
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+REPLACE INTO t1 VALUES (13, STRING_TO_VECTOR('[1,2]'), 14);
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (15, STRING_TO_VECTOR('[1,1,1,1]'), 15)
+  ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[1,2]');
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (16, STRING_TO_VECTOR('[1,2]'), 16) AS n
+  ON DUPLICATE KEY UPDATE v = n.v;
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (5000, STRING_TO_VECTOR('[1,2]'), 5000)
+  ON DUPLICATE KEY UPDATE u = 1;
+SELECT id, u, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (12, 13, 14, 15, 16, 5000) ORDER BY id;
+--source ../include/qa_next_id.inc
+--echo # REPLACE ... SELECT and INSERT IGNORE ... ODKU mixed batch.
+REPLACE INTO t1 SELECT id, STRING_TO_VECTOR(CONCAT('[', id + 0.25, ',0,0,0]')), u FROM t1 WHERE id BETWEEN 20 AND 25;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[22.25,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+CHECK TABLE t1;
+DROP TABLE t1;

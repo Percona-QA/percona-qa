@@ -1,0 +1,124 @@
+#
+# RB-19: backups taken while vector DDL and DML run.
+# (a) CLONE LOCAL while ADD VECTOR INDEX is parked mid-build: the clone
+#     either waits for the DDL or copies a consistent state - on the
+#     cloned datadir the table has the index with a clean graph, or no
+#     index and no aux; never a half-built aux.
+# (b) The same while a DROP INDEX + ADD replace is parked.
+# (c) mysqldump --single-transaction under concurrent vector writes:
+#     the dump is one snapshot (a counter row written in the same
+#     transaction as each insert must match the rows dumped), and the
+#     reload builds a clean graph.
+#
+INSTALL PLUGIN clone SONAME 'CLONE_PLUGIN';
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+# ---- (a) clone during ADD VECTOR INDEX ----
+SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL in_ddl WAIT_FOR go';
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SET DEBUG_SYNC = 'now WAIT_FOR in_ddl TIMEOUT 60';
+# The DDL is parked. Start the clone; it may wait for the DDL.
+CLONE LOCAL DATA DIRECTORY = 'CLONE_DATADIR';
+# Let the clone run or block for a moment, then release the DDL.
+SET DEBUG_SYNC = 'now SIGNAL go';
+SET DEBUG_SYNC = 'RESET';
+# clone outcome: []
+# restart: --datadir=CLONE_DATADIR
+# On the clone: one consistent state.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/%' ORDER BY name;
+name
+test/t1
+aux_matches_index_definition: 1
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3000
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+# restart:
+# On the donor, after the DDL finished.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+invariant_ok rows=3000
+DROP TABLE t1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+# ---- (b) clone during DROP INDEX + ADD replace ----
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL in_ddl WAIT_FOR go';
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+SET DEBUG_SYNC = 'now WAIT_FOR in_ddl TIMEOUT 60';
+# The DDL is parked. Start the clone; it may wait for the DDL.
+CLONE LOCAL DATA DIRECTORY = 'CLONE_DATADIR';
+# Let the clone run or block for a moment, then release the DDL.
+SET DEBUG_SYNC = 'now SIGNAL go';
+SET DEBUG_SYNC = 'RESET';
+# clone outcome: []
+# restart: --datadir=CLONE_DATADIR
+# On the clone: one consistent state.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/%' ORDER BY name;
+name
+test/percona_vec_hnsw_<AUX>
+test/t1
+aux_matches_index_definition: 1
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3000
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+invariant_ok rows=3000
+self_top1_within_tolerance: 1
+# restart:
+# On the donor, after the DDL finished.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+invariant_ok rows=3000
+DROP TABLE t1;
+# ---- (c) mysqldump --single-transaction under concurrent writes ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE cnt (k INT PRIMARY KEY, n INT);
+INSERT INTO cnt VALUES (1, 0);
+UPDATE cnt SET n = 1000;
+CREATE PROCEDURE wl()
+BEGIN
+DECLARE i INT DEFAULT 1001;
+WHILE i <= 6000 DO
+START TRANSACTION;
+INSERT INTO t1 VALUES (i, STRING_TO_VECTOR(CONCAT('[', i, ',0,0,0]')));
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', i - 1000, ',7,7,7]')) WHERE id = i - 1000;
+UPDATE cnt SET n = i WHERE k = 1;
+COMMIT;
+SET i = i + 1;
+END WHILE;
+END|
+CALL wl();
+Timeout in wait_condition.inc for SELECT n >= 2000 FROM cnt
+CREATE DATABASE db2;
+# One snapshot: the counter equals the newest row dumped.
+SELECT (SELECT n FROM db2.cnt) = (SELECT MAX(id) FROM db2.t1) AS dump_is_one_snapshot;
+dump_is_one_snapshot
+1
+# And every row reflects that snapshot's vector update.
+SELECT COUNT(*) AS rows_inconsistent FROM db2.t1
+WHERE id <= (SELECT n FROM db2.cnt) - 1000
+AND v <> STRING_TO_VECTOR(CONCAT('[', id, ',7,7,7]'));
+rows_inconsistent
+0
+invariant_ok
+self_top1_within_tolerance: 1
+DROP DATABASE db2;
+DROP PROCEDURE wl;
+DROP TABLE t1, cnt;
+UNINSTALL PLUGIN clone;

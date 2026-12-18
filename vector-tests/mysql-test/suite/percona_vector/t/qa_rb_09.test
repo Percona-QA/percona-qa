@@ -1,0 +1,106 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_clone_plugin.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # RB-09: clone plugin.
+--echo # CLONE LOCAL DATA DIRECTORY from a server with vector tables (under
+--echo # write load for the second clone). The recipient has the aux
+--echo # tablespaces and the same graph (aux copied, labels identical); ANN
+--echo # works after the restart on the cloned datadir.
+--echo #
+--let $vq_inv_hide_rows = 1
+--disable_query_log
+call mtr.add_suppression("\\[Warning\\] .*MY-\\d+.* Non innodb table: .* is not cloned and is empty.");
+call mtr.add_suppression("\\[Warning\\] .*MY-\\d+.* Clone removing all user data for provisioning: .*");
+--enable_query_log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--replace_result $CLONE_PLUGIN CLONE_PLUGIN
+--eval INSTALL PLUGIN clone SONAME '$CLONE_PLUGIN'
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 2000
+--source ../include/qa_fill.inc
+DELETE FROM t1 WHERE id % 50 = 0;
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id, ',1,1,1]')) WHERE id % 33 = 0;
+--source ../include/qa_dump.inc
+--let $vq_donor_dump = `SELECT SHA2(@@session.innodb_interpreter_output, 256)`
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $CLONE_DATADIR = $MYSQL_TMP_DIR/vq_clone
+--replace_result $CLONE_DATADIR CLONE_DATADIR
+--eval CLONE LOCAL DATA DIRECTORY = '$CLONE_DATADIR'
+--echo # The cloned datadir has the aux .ibd.
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+\.ibd/percona_vec_hnsw_<TID>_<IID>.ibd/
+--list_files $CLONE_DATADIR/test percona_vec_*.ibd
+--echo # Start on the clone.
+--let $restart_parameters = restart: --datadir=$CLONE_DATADIR
+--replace_result $CLONE_DATADIR CLONE_DATADIR
+--source include/restart_mysqld.inc
+--let $vq_now = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_now' = '$vq_checksum'`
+--echo base_table_identical: $vq_ok
+--source ../include/qa_dump.inc
+--let $vq_clone_dump = `SELECT SHA2(@@session.innodb_interpreter_output, 256)`
+--let $vq_ok = `SELECT '$vq_clone_dump' = '$vq_donor_dump'`
+--echo same_graph_labels: $vq_ok
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--echo # The label counter on the clone is not behind the copied labels.
+INSERT INTO t1 VALUES (9000, STRING_TO_VECTOR('[9000,0,0,0]'));
+--source ../include/qa_verify.inc
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--force-rmdir $CLONE_DATADIR
+
+--echo # ---- clone under write load ----
+--connect (w1, localhost, root,,)
+DELIMITER |;
+CREATE PROCEDURE wl()
+BEGIN
+  DECLARE i INT DEFAULT 10000;
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  WHILE i < 14000 DO
+    INSERT INTO t1 VALUES (i, STRING_TO_VECTOR(CONCAT('[', i, ',2,0,0]')));
+    UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', i, ',3,3,3]')) WHERE id = i - 9000;
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+--send CALL wl()
+--connection default
+--replace_result $CLONE_DATADIR CLONE_DATADIR
+--eval CLONE LOCAL DATA DIRECTORY = '$CLONE_DATADIR'
+--connection w1
+--reap
+DROP PROCEDURE wl;
+--disconnect w1
+--connection default
+--let $restart_parameters = restart: --datadir=$CLONE_DATADIR
+--replace_result $CLONE_DATADIR CLONE_DATADIR
+--source include/restart_mysqld.inc
+--echo # The clone is a consistent point in time: invariant holds.
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+CHECK TABLE t1;
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--force-rmdir $CLONE_DATADIR
+DROP TABLE t1;
+UNINSTALL PLUGIN clone;

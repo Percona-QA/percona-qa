@@ -1,0 +1,54 @@
+#
+# PS-11588 verification: a repeated HNSW option is refused with
+# ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER. Complements the developer's
+# syntax test and qa_ddl_04 / qa_ps11612 with: the same value repeated,
+# three occurrences, a quoted key, the order of checks against value and
+# name errors, a same-name DROP + ADD (the old index must stay), and a
+# prepared statement.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')),
+(3, STRING_TO_VECTOR('[3,0,0,0]')), (4, STRING_TO_VECTOR('[4,0,0,0]'));
+# ---- the same value twice, and three occurrences ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, M = 8));
+ERROR HY000: Duplicate index construction parameter: M.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (metric = cosine, metric = cosine));
+ERROR HY000: Duplicate index construction parameter: metric.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE HNSW (M = 8, ef_construction = 100, m = 8, M = 8));
+ERROR HY000: Duplicate index construction parameter: m.
+# ---- a quoted key is the same key ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (`M` = 8, M = 16));
+Got one of the listed errors
+# got: ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+# ---- order of checks: options are read left to right ----
+# A bad first value is reported before the duplicate.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 1, M = 8));
+ERROR HY000: Illegal index construction parameter value: 1.
+# A duplicate is reported before a bad second value.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, M = 1));
+ERROR HY000: Duplicate index construction parameter: M.
+# An unknown key, repeated, is reported as unknown.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (foo = 1, foo = 1));
+ERROR HY000: Illegal index construction parameter: foo.
+# An unknown key between two M is reported first.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, foo = 1, M = 8));
+ERROR HY000: Illegal index construction parameter: foo.
+t2_created_by_any_refused_statement: 0
+# ---- same-name DROP + ADD with a duplicate: refused, old index kept ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, m = 12);
+ERROR HY000: Duplicate index construction parameter: m.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, m = 12), ALGORITHM=COPY;
+ERROR HY000: Duplicate index construction parameter: m.
+index_kept: 1 params=`hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`) plan=vector_ann top1=3
+# ---- prepared statement, executed twice ----
+PREPARE s FROM 'CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (ef_construction = 64, EF_Construction = 64))';
+EXECUTE s;
+ERROR HY000: Duplicate index construction parameter: EF_Construction.
+EXECUTE s;
+ERROR HY000: Duplicate index construction parameter: EF_Construction.
+DEALLOCATE PREPARE s;
+# ---- the options without duplicates still work ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (m = 8, EF_CONSTRUCTION = 64, Metric = COSINE));
+t2 params=`hnsw` (`M`=8, `ef_construction`=64, `metric`=`cosine`)
+DROP TABLE t1, t2;

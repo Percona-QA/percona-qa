@@ -1,0 +1,96 @@
+#
+# PS-11618 verification: COSINE metric for HNSW indexes. Complements the
+# developer's cosine test (DDL, plans, zero vectors on INSERT/UPDATE/
+# ALTER, NULL and zero query vectors, restart) with:
+#   (1) graph quality at scale: 600 rows of 8-d vectors in every
+#       direction - recall@10 against the exact path, every row top-1
+#       for its own vector, rows returned in ascending distance;
+#   (2) scale invariance: the same directions stored at other lengths
+#       give the same neighbours;
+#   (3) extreme magnitudes: in qa_repro_cosine_norm (open bug);
+#   (4) zero vectors on the other write paths: multi-row INSERT,
+#       INSERT ... SELECT, REPLACE, ON DUPLICATE KEY UPDATE, IGNORE,
+#       LOAD DATA, a trigger, a multi-row UPDATE, inside a transaction;
+#   (5) the metric argument: case, VECTOR_DISTANCE, a variable;
+#       EUCLIDEAN_SQUARED on an euclidean index;
+#   (6) kill -9 with an open transaction, then the checks of (1).
+# Plans are read after ANALYZE TABLE (see PS-11839).
+#
+# t2: the same directions, each row scaled by (n % 7 + 1) * 25.
+# ==== (1) graph quality at scale ====
+plan of a COSINE LIMIT 10 query: vector_ann
+recall@10 over 20 queries >= 95%: 1
+50 rows through the index, 5 queries: all returned 1, order violations 0
+invariant_ok rows=600
+unfindable_rows_within_tolerance: 1
+distance of every row to itself is 0: 1
+every distance is within [0, 2]: 1
+# ==== (2) scale invariance ====
+scaled rows (t2, index) vs unit rows (t1, exact), top-10 overlap >= 95%: 1
+query vector scaled by 1000 and by 0.001, same top-5: 1
+# ==== (3) extreme magnitudes: see qa_repro_cosine_norm ====
+# ==== (4) zero vectors on the other write paths ====
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(2) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4, metric = cosine));
+INSERT INTO t5 VALUES (1, STRING_TO_VECTOR('[1,0]'));
+# Negative zero is zero.
+INSERT INTO t5 VALUES (2, STRING_TO_VECTOR('[-0,0]'));
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+# A multi-row INSERT is refused as a whole.
+INSERT INTO t5 VALUES (2, STRING_TO_VECTOR('[1,1]')), (3, STRING_TO_VECTOR('[0,0]'));
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, s VARCHAR(20));
+INSERT INTO src VALUES (4, '[1,2]'), (5, '[0,0]');
+INSERT INTO t5 SELECT id, STRING_TO_VECTOR(s) FROM src;
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+REPLACE INTO t5 VALUES (1, STRING_TO_VECTOR('[0,0]'));
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+INSERT INTO t5 VALUES (1, STRING_TO_VECTOR('[2,0]')) ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[0,0]');
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+# REVIEW: IGNORE may turn the refusal into a warning and skip the row.
+INSERT IGNORE INTO t5 VALUES (6, STRING_TO_VECTOR('[0,0]'));
+# got: ER_VECTOR_INDEX_WRONG_VALUE
+UPDATE IGNORE t5 SET v = STRING_TO_VECTOR('[0,0]') WHERE id = 1;
+# got: ER_VECTOR_INDEX_WRONG_VALUE
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/qa_ps11618.txt' INTO TABLE t5 (id, @s) SET v = STRING_TO_VECTOR(@s);
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+CREATE TRIGGER t5_bi BEFORE INSERT ON t5 FOR EACH ROW
+SET NEW.v = IF(NEW.id = 9, STRING_TO_VECTOR('[0,0]'), NEW.v);
+INSERT INTO t5 VALUES (9, STRING_TO_VECTOR('[1,1]'));
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+DROP TRIGGER t5_bi;
+INSERT INTO t5 VALUES (10, STRING_TO_VECTOR('[0,1]'));
+UPDATE t5 SET v = STRING_TO_VECTOR('[0,0]') WHERE id IN (1, 10);
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+# A refused statement inside a transaction keeps the transaction.
+BEGIN;
+INSERT INTO t5 VALUES (11, STRING_TO_VECTOR('[1,2]'));
+INSERT INTO t5 VALUES (12, STRING_TO_VECTOR('[0,0]'));
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+COMMIT;
+SELECT id FROM t5 ORDER BY id;
+id
+1
+10
+11
+SELECT COUNT(*) AS zero_vectors_stored FROM t5 WHERE DISTANCE(v, STRING_TO_VECTOR('[0,0]'), 'EUCLIDEAN') = 0;
+zero_vectors_stored
+0
+invariant_ok rows=3
+# ==== (5) the metric argument ====
+metric 'cosine' (lower case): vector_ann
+VECTOR_DISTANCE(..., 'COSINE'): vector_ann
+EUCLIDEAN_SQUARED on the cosine index: ALL
+# REVIEW: a metric in a variable is not a constant: refused, or no index.
+metric from a variable: refused (ER_WRONG_ARGUMENTS)
+euclidean index: EUCLIDEAN_SQUARED vector_ann, COSINE ALL
+# ==== (6) kill -9 with an open transaction ====
+# Kill and restart
+rows after restart (600 + 1 committed, 20 rolled back): 601
+invariant_ok rows=601
+unfindable_rows_within_tolerance: 1
+recall@10 over 20 queries >= 95%: 1
+50 rows through the index, 5 queries: all returned 1, order violations 0
+ERROR HY000: Column 'v' has a vector value its vector index cannot use.
+zero vector after restart: refused
+include/assert_grep.inc [No assertion or vector runtime error]

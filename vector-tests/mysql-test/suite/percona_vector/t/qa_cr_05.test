@@ -1,0 +1,63 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-05: crash after the aux sub-transactions commit, before the user
+--echo # COMMIT. Hold the user transaction open, kill -9. The base row is rolled
+--echo # back; aux rows remain as orphans; the row is never returned (F4).
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+--source ../include/qa_verify.inc
+--connect (con1, localhost, root,,)
+BEGIN;
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25.5,0,0,0]')), (1001, STRING_TO_VECTOR('[1001,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[7777,0,0,0]') WHERE id = 7;
+UPDATE t1 SET id = 5000 WHERE id = 8;
+DELETE FROM t1 WHERE id = 9;
+--echo # Uncommitted work is visible inside the transaction.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--connection default
+--echo # The aux sub-transactions are already committed (and redo-logged).
+--source ../include/qa_verify.inc
+SET GLOBAL innodb_log_checkpoint_now = ON;
+--source include/kill_and_restart_mysqld.inc
+--disconnect con1
+--connection default
+--echo # Every change of the open transaction is gone.
+SELECT id FROM t1 WHERE id IN (7, 8, 9, 1000, 1001, 5000) ORDER BY id;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7777,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[8,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Orphan nodes remain in the aux (nodes > rows).
+--source ../include/qa_verify.inc
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--echo # Exact scan agrees.
+--sorted_result
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+CHECK TABLE t1;
+DROP TABLE t1;

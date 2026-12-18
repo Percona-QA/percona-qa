@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-19 (v8): ORDER BY alias, ORDER BY position and views.
+--echo # Each uses vector_ann; results equal the exact path; no assertion
+--echo # through the view. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+UPDATE t1 SET c = id % 2;
+ANALYZE TABLE t1;
+--let $q = STRING_TO_VECTOR('[20.2,0,0,0]')
+--let $vq_query = SELECT id, DISTANCE(v, $q, 'EUCLIDEAN') AS d FROM t1 ORDER BY d LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--let $vq_query = SELECT id, DISTANCE(v, $q, 'EUCLIDEAN') AS d FROM t1 ORDER BY 2 LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--let $vq_query = SELECT DISTANCE(v, $q, 'EUCLIDEAN') AS d, id FROM t1 WHERE c = 0 ORDER BY d LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--echo # Exact path for comparison.
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1 IGNORE INDEX (vk) ORDER BY d LIMIT 2;
+--echo # A view that defines d.
+CREATE VIEW vw AS SELECT id, c, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1;
+--let $vq_query = SELECT id, d FROM vw ORDER BY d LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--let $vq_query = SELECT id FROM vw WHERE c = 1 ORDER BY d LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--echo # A view over the whole table, ordered outside.
+CREATE VIEW vw2 AS SELECT * FROM t1;
+--let $vq_query = SELECT id FROM vw2 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--echo # A view that has the ORDER BY ... LIMIT inside it.
+CREATE VIEW vw3 AS SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--let $vq_query = SELECT id FROM vw3
+--source ../include/qa_explain.inc
+--sorted_result
+eval $vq_query;
+--echo # TEMPTABLE algorithm view.
+CREATE ALGORITHM=TEMPTABLE VIEW vw4 AS SELECT id, v FROM t1;
+--let $vq_query = SELECT id FROM vw4 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+--echo # Alias shadowing a column name.
+--let $vq_query = SELECT id, DISTANCE(v, $q, 'EUCLIDEAN') AS c FROM t1 ORDER BY c LIMIT 2
+--source ../include/qa_explain.inc
+eval $vq_query;
+DROP VIEW vw, vw2, vw3, vw4;
+DROP TABLE t1;

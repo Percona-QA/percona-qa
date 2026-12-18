@@ -1,0 +1,125 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-07: kill -9 under concurrent write load.
+--echo # Scaled for MTR: 4 writers, 6 kills (2 each at
+--echo # innodb_flush_log_at_trx_commit = 1, 2, 0). The plan's 16 writers x 50
+--echo # iterations belongs to the RQG / soak runs (CC-12).
+--echo # After each recovery every committed row is findable through the graph.
+--echo # Losing base commits is acceptable at 0/2, but a base row must never
+--echo # exist without its node.
+--echo #
+--source include/count_sessions.inc
+--let $vq_inv_hide_rows = 1
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+DELIMITER |;
+CREATE PROCEDURE writer(IN base INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  LOOP
+    SET i = i + 1;
+    INSERT INTO t1 VALUES (base + i, STRING_TO_VECTOR(CONCAT('[', base + i, ',', i % 7, ',0,0]')));
+    IF i % 5 = 0 THEN
+      UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', base + i, ',9,9,9]')) WHERE id = base + i - 3;
+    END IF;
+    IF i % 11 = 0 THEN
+      DELETE FROM t1 WHERE id = base + i - 7;
+    END IF;
+    IF i % 13 = 0 THEN
+      START TRANSACTION;
+      INSERT INTO t1 VALUES (base + 500000 + i, STRING_TO_VECTOR('[1,1,1,1]'));
+      ROLLBACK;
+    END IF;
+  END LOOP;
+END|
+DELIMITER ;|
+
+--let $vq_iter = 1
+while ($vq_iter <= 6)
+{
+  --let $vq_flush = 1
+  if ($vq_iter > 2)
+  {
+    --let $vq_flush = 2
+  }
+  if ($vq_iter > 4)
+  {
+    --let $vq_flush = 0
+  }
+  eval SET GLOBAL innodb_flush_log_at_trx_commit = $vq_flush;
+  --let $vq_w = 1
+  while ($vq_w <= 4)
+  {
+    --connect (w$vq_w, localhost, root,,)
+    --let $vq_base = `SELECT $vq_iter * 1000000 + $vq_w * 100000`
+    --send_eval CALL writer($vq_base)
+    --inc $vq_w
+  }
+  --connection default
+  --echo # iteration $vq_iter (flush_log_at_trx_commit=$vq_flush): writers running
+  let $wait_condition = SELECT COUNT(*) >= $vq_iter * 200 FROM t1;
+  --let $wait_timeout = 120
+  --source include/wait_condition.inc
+  --source include/kill_and_restart_mysqld.inc
+  --let $vq_w = 1
+  while ($vq_w <= 4)
+  {
+    --connection w$vq_w
+    --error 2013,2006
+    --reap
+    --disconnect w$vq_w
+    --inc $vq_w
+  }
+  --connection default
+  --let $vq_allow_orphans = 1
+  --source ../include/qa_invariant.inc
+  --echo # Every committed row is its own top-1 (checked on a sample).
+  --let $vq_miss = `SELECT COUNT(*) FROM (SELECT id, v FROM t1 ORDER BY id DESC LIMIT 50) s WHERE s.id <> (SELECT x.id FROM t1 x ORDER BY DISTANCE(x.v, s.v, 'EUCLIDEAN'), x.id LIMIT 1)`
+  --echo exact_path_self_check_misses: $vq_miss
+  --let $vq_j = 0
+  --let $vq_ann_miss = 0
+  --disable_query_log
+  while ($vq_j < 20)
+  {
+    --let $vq_id = `SELECT id FROM t1 ORDER BY id DESC LIMIT $vq_j, 1`
+    eval SELECT v INTO @vq_q FROM t1 WHERE id = $vq_id;
+    --let $vq_got = `SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+    if ($vq_got != $vq_id)
+    {
+      --let $vq_dup = `SELECT COUNT(*) > 1 FROM t1 WHERE v = @vq_q`
+      if (!$vq_dup)
+      {
+        --inc $vq_ann_miss
+      }
+    }
+    --inc $vq_j
+  }
+  --enable_query_log
+  --echo ann_self_top1_misses: $vq_ann_miss
+  CHECK TABLE t1;
+  --inc $vq_iter
+}
+--source include/wait_until_count_sessions.inc
+DROP PROCEDURE writer;
+DROP TABLE t1;

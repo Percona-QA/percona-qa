@@ -1,0 +1,139 @@
+#
+# RB-07: Group Replication.
+# 3-node single-primary group: write on the primary, fail over, write on
+# the new primary. Each member keeps its own graph; the aux never
+# causes certification conflicts; all members converge.
+#
+include/group_replication.inc [rpl_server_count=3]
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection server1]
+[connection server1]
+include/start_and_bootstrap_group_replication.inc
+[connection server2]
+include/start_group_replication.inc
+[connection server3]
+include/start_group_replication.inc
+[connection server1]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 50;
+UPDATE t1 SET id = 1000 WHERE id = 60;
+DELETE FROM t1 WHERE id = 70;
+include/rpl/sync.inc
+# Concurrent writers on the primary touching nearby vectors (the aux
+# rows are not in the write set: no certification conflict).
+INSERT INTO t1 (id, v) VALUES (2001, STRING_TO_VECTOR('[100.1,0,0,0]')), (2002, STRING_TO_VECTOR('[100.2,0,0,0]'));
+INSERT INTO t1 (id, v) VALUES (3001, STRING_TO_VECTOR('[100.3,0,0,0]')), (3002, STRING_TO_VECTOR('[100.4,0,0,0]'));
+[connection server1]
+include/rpl/sync.inc
+[connection server1]
+# member 1
+invariant_ok rows=303
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3001
+SELECT COUNT_CONFLICTS_DETECTED FROM performance_schema.replication_group_member_stats WHERE member_id = @@server_uuid;
+COUNT_CONFLICTS_DETECTED
+0
+[connection server2]
+# member 2
+invariant_ok rows=303
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3001
+SELECT COUNT_CONFLICTS_DETECTED FROM performance_schema.replication_group_member_stats WHERE member_id = @@server_uuid;
+COUNT_CONFLICTS_DETECTED
+0
+[connection server3]
+# member 3
+invariant_ok rows=303
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3001
+SELECT COUNT_CONFLICTS_DETECTED FROM performance_schema.replication_group_member_stats WHERE member_id = @@server_uuid;
+COUNT_CONFLICTS_DETECTED
+0
+include/diff_tables.inc [server1:t1, server2:t1, server3:t1]
+# Fail over: server2 becomes the primary.
+[connection server1]
+SELECT group_replication_set_as_primary("SERVER2_UUID");
+group_replication_set_as_primary("SERVER2_UUID")
+Primary server switched to: SERVER2_UUID
+[connection server2]
+INSERT INTO t1 (id, v) VALUES (4001, STRING_TO_VECTOR('[4001,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[-7,0,0,0]') WHERE id = 7;
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16);
+include/rpl/sync.inc
+[connection server1]
+# member 1 after fail-over
+invariant_ok rows=304
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+[connection server2]
+# member 2 after fail-over
+invariant_ok rows=304
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+[connection server3]
+# member 3 after fail-over
+invariant_ok rows=304
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+include/diff_tables.inc [server1:t1, server2:t1, server3:t1]
+# A member that restarts reloads its own graph.
+[connection server3]
+# restart:--group-replication-group-name=GROUP_REPLICATION_GROUP_NAME --group_replication_local_address=GROUP_REPLICATION_LOCAL_ADDRESS --group_replication_group_seeds=GROUP_REPLICATION_GROUP_SEEDS --group-replication-start-on-boot=1 --group_replication_single_primary_mode=1 --group_replication_enforce_update_everywhere_checks=0
+include/rpl/reconnect.inc
+include/gr_wait_for_member_state.inc
+[connection server2]
+INSERT INTO t1 (id, v) VALUES (5001, STRING_TO_VECTOR('[5001,0,0,0]'));
+include/rpl/sync.inc
+[connection server3]
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5001
+invariant_ok rows=305
+[connection server2]
+DROP TABLE t1;
+include/group_replication_end.inc

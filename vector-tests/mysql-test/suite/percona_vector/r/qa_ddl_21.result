@@ -1,0 +1,139 @@
+#
+# DDL-21: CREATE TABLE ... LIKE and CREATE TABLE ... SELECT.
+# LIKE copies the definition (index included) and gets its own empty aux.
+# CTAS copies data only: no index unless it is declared.
+#
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 6));
+# ---- LIKE ----
+CREATE TABLE t_like LIKE src;
+SHOW CREATE TABLE t_like;
+Table	Create Table
+t_like	CREATE TABLE `t_like` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=6, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+percona_vec_hnsw_<TID>_<IID>.ibd
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t_like';
+n_cols
+6
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=0 distinct_ids=0 distinct_base_pks=0 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=1
+# Filling it builds its own graph.
+INSERT INTO t_like SELECT * FROM src;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+self_top1_within_tolerance: 1
+# Source and copy are independent.
+DROP TABLE src;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+self_top1_within_tolerance: 1
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+# ---- CREATE ... SELECT, no key declared ----
+CREATE TABLE t_ctas AS SELECT * FROM t_like;
+SHOW CREATE TABLE t_ctas;
+Table	Create Table
+t_ctas	CREATE TABLE `t_ctas` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t_ctas';
+n_cols
+5
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't_ctas'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+DROP TABLE t_ctas;
+# ---- CREATE ... SELECT with the key declared ----
+CREATE TABLE t_ctas (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8))
+SELECT id, v FROM t_like;
+SHOW CREATE TABLE t_ctas;
+Table	Create Table
+t_ctas	CREATE TABLE `t_ctas` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t_ctas';
+n_cols
+6
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=101
+self_top1_within_tolerance: 1
+DROP TABLE t_ctas;
+# Declared key with a PK the spec does not support: refused.
+CREATE TABLE t_ctas (id INT, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8))
+SELECT id, v FROM t_like;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+# A failing SELECT leaves no table and no aux.
+CREATE TABLE t_ctas (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8))
+SELECT 1 AS id, v FROM t_like;
+ERROR 23000: Duplicate entry '1' for key 't_ctas.PRIMARY'
+SHOW TABLES LIKE 't_ctas';
+Tables_in_test (t_ctas)
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+# ---- INSERT ... SELECT into an indexed table ----
+CREATE TABLE t_ins LIKE t_like;
+INSERT INTO t_ins SELECT * FROM t_like WHERE id <= 50;
+INSERT INTO t_ins SELECT * FROM t_like WHERE id > 50;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# ---- LIKE of a table whose index was replaced / dropped ----
+ALTER TABLE t_ins DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 12);
+CREATE TABLE t_like2 LIKE t_ins;
+SHOW CREATE TABLE t_like2;
+Table	Create Table
+t_like2	CREATE TABLE `t_like2` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE t_ins DROP KEY vk2;
+CREATE TABLE t_like3 LIKE t_ins;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t_like3';
+n_cols
+5
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+DROP TABLE t_like, t_like2, t_like3, t_ins;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format

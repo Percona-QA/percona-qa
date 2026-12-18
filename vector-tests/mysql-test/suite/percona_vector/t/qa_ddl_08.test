@@ -1,0 +1,108 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-08: the first ADD VECTOR INDEX on a populated table.
+--echo # v8: with no clause, and with ALGORITHM=INPLACE, it is an in-place
+--echo # rebuild with a parallel sorted scan; COPY is still accepted (and is
+--echo # slow, design section 42: every row goes through the DML path).
+--echo # Each variant must add the hidden column (N_COLS 5 -> 6), label rows
+--echo # contiguously from 1 and answer through the index.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+--let $vq_algo_n = 3
+while ($vq_algo_n)
+{
+  if ($vq_algo_n == 3)
+  {
+    --let $vq_algo =
+    --let $vq_rows = 1000
+    --echo # ---- first ADD, no ALGORITHM clause ----
+  }
+  if ($vq_algo_n == 2)
+  {
+    --let $vq_algo = , ALGORITHM=INPLACE
+    --let $vq_rows = 1000
+    --echo # ---- first ADD, ALGORITHM=INPLACE ----
+  }
+  if ($vq_algo_n == 1)
+  {
+    --let $vq_algo = , ALGORITHM=COPY
+    --let $vq_rows = 300
+    --echo # ---- first ADD, ALGORITHM=COPY (fewer rows: DML-path aux writes) ----
+  }
+  CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+  --source ../include/qa_fill.inc
+  --source ../include/qa_ncols.inc
+  --let $vq_tid_before = `SELECT table_id FROM information_schema.innodb_tables WHERE name = 'test/t1'`
+  --enable_info
+  eval ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 16) $vq_algo;
+  --disable_info
+  --let $vq_tid_after = `SELECT table_id FROM information_schema.innodb_tables WHERE name = 'test/t1'`
+  if ($vq_tid_before == $vq_tid_after)
+  {
+    --echo ERROR: the first ADD did not rebuild the table
+  }
+  --source ../include/qa_ncols.inc
+  --source ../include/qa_hidden_col.inc
+  --source ../include/qa_aux.inc
+  --echo # nodes = rows, no duplicates; the next label is rows + 1.
+  --source ../include/qa_verify.inc
+  --source ../include/qa_next_id.inc
+  --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1
+  --source ../include/qa_explain.inc
+  --source ../include/qa_self_top1.inc
+  CHECK TABLE t1;
+  --echo # New rows continue the label sequence.
+  --let $vq_start = `SELECT $vq_rows + 1`
+  --let $vq_save_rows = $vq_rows
+  --let $vq_rows = 5
+  --source ../include/qa_fill.inc
+  --let $vq_rows = $vq_save_rows
+  --source ../include/qa_next_id.inc
+  DROP TABLE t1;
+  --dec $vq_algo_n
+}
+
+--echo # The first ADD through CREATE VECTOR INDEX, then a restart.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--let $vq_rows = 500
+--source ../include/qa_fill.inc
+CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8);
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_self_top1.inc
+
+--echo # After the last DROP, a new first ADD labels afresh from 1.
+ALTER TABLE t1 DROP KEY vk;
+--source ../include/qa_ncols.inc
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+
+--echo # A first ADD on an empty table.
+TRUNCATE TABLE t1;
+ALTER TABLE t1 DROP KEY vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+DROP TABLE t1;

@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CC-09: a transient load failure is retried.
+--echo # Inject one load failure, then clear it: the first statement errors and
+--echo # the next one loads successfully. Covered for three faults: memory cap,
+--echo # allocator failure, runtime open failure.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--echo # Memory cap during the cold load.
+--source include/restart_mysqld.inc
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 1;
+--error ER_CAPACITY_EXCEEDED
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Allocator failure during the cold load.
+--source include/restart_mysqld.inc
+SET DEBUG = '+d,vec_graph_alloc_fail';
+--error ER_OUT_OF_RESOURCES
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET DEBUG = '-d,vec_graph_alloc_fail';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Runtime open failure.
+--source include/restart_mysqld.inc
+SET DEBUG = '+d,vec_runtime_open_fail';
+--error ER_OUT_OF_RESOURCES
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET DEBUG = '-d,vec_runtime_open_fail';
+--echo # REVIEW (vector-mvp): the open failure is remembered on the index and
+--echo # the cached table handle is reused, so the next statement still fails;
+--echo # only reopening the table retries the open.
+--error 0,ER_OUT_OF_RESOURCES
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+FLUSH TABLES t1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # A second session is unaffected by a failure in the first.
+--source include/restart_mysqld.inc
+--connect (con1, localhost, root,,)
+SET DEBUG = '+d,vec_graph_alloc_fail';
+--error ER_OUT_OF_RESOURCES
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--connection default
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--disconnect con1
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output;
+DROP TABLE t1;

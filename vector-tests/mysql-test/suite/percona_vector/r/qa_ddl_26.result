@@ -1,0 +1,205 @@
+#
+# DDL-26: how the vector index is shown, and that the shown DDL
+# round-trips. Any build.
+#
+CREATE TABLE docs (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+title VARCHAR(20),
+vector key   `Vk`   ( v )   type   HNSW   ( m = 12 , METRIC = Euclidean ));
+# Normalised spelling: keyword case, spacing, parameter names and values.
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `Vk` (`v`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# Default M (omitted): see the M-default bug; record what is printed.
+CREATE TABLE docs_default (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw);
+SHOW CREATE TABLE docs_default;
+Table	Create Table
+docs_default	CREATE TABLE `docs_default` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# Other surfaces.
+SHOW INDEXES FROM docs;
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression
+docs	0	PRIMARY	1	id	A	#	NULL	NULL		BTREE			YES	NULL
+docs	1	Vk	1	v	NULL	#	NULL	NULL		VECTOR			YES	NULL
+SHOW INDEX FROM docs WHERE key_name = 'Vk';
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression
+docs	1	Vk	1	v	NULL	#	NULL	NULL		VECTOR			YES	NULL
+SELECT index_name, seq_in_index, column_name, non_unique, nullable, index_type,
+sub_part, is_visible, index_comment
+FROM information_schema.statistics
+WHERE table_schema = 'test' AND table_name = 'docs' ORDER BY index_name, seq_in_index;
+INDEX_NAME	SEQ_IN_INDEX	COLUMN_NAME	NON_UNIQUE	NULLABLE	INDEX_TYPE	SUB_PART	IS_VISIBLE	INDEX_COMMENT
+PRIMARY	1	id	0		BTREE	NULL	YES	
+Vk	1	v	1		VECTOR	NULL	YES	
+SELECT column_name, column_type, is_nullable, column_key
+FROM information_schema.columns
+WHERE table_schema = 'test' AND table_name = 'docs' ORDER BY ordinal_position;
+COLUMN_NAME	COLUMN_TYPE	IS_NULLABLE	COLUMN_KEY
+id	bigint unsigned	NO	PRI
+v	vector(4)	NO	MUL
+title	varchar(20)	YES	
+SELECT COUNT(*) AS aux_in_tables FROM information_schema.tables
+WHERE table_name LIKE 'percona\\_vec\\_hnsw\\_%';
+aux_in_tables
+0
+# ANSI_QUOTES and other sql_modes change quoting only.
+# Observed (v8): in the ANSI combined mode (a "foreign DB" mode) the
+# parameters are dropped but USING "HNSW" is kept, so DDL taken in
+# this mode recreates an HNSW index with the default M. Upstream drops
+# all MySQL-specific key options in this mode; REVIEW whether the type
+# should then be dropped too, or the parameters kept with it.
+SET SESSION sql_mode = 'ANSI';
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE "docs" (
+  "id" bigint unsigned NOT NULL,
+  "v" vector(4) NOT NULL,
+  "title" varchar(20) DEFAULT NULL,
+  PRIMARY KEY ("id"),
+  VECTOR KEY "Vk" ("v") USING "HNSW"
+)
+SET SESSION sql_mode = 'ANSI_QUOTES';
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE "docs" (
+  "id" bigint unsigned NOT NULL,
+  "v" vector(4) NOT NULL,
+  "title" varchar(20) DEFAULT NULL,
+  PRIMARY KEY ("id"),
+  VECTOR KEY "Vk" ("v") USING "HNSW" ("M"=12, "ef_construction"=200, "metric"="euclidean")
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION sql_mode = DEFAULT;
+SET SESSION sql_quote_show_create = 0;
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE docs (
+  id bigint unsigned NOT NULL,
+  v vector(4) NOT NULL,
+  title varchar(20) DEFAULT NULL,
+  PRIMARY KEY (id),
+  VECTOR KEY Vk (v) USING HNSW (M=12, ef_construction=200, metric=euclidean)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION sql_quote_show_create = 1;
+# Round trip: the printed DDL recreates an identical table.
+DROP TABLE docs;
+CREATE TABLE `docs` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `Vk` (`v`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `Vk` (`v`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+INSERT INTO docs (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+(2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM docs ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+DROP TABLE docs_default;
+CREATE TABLE `docs_default` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+SHOW CREATE TABLE docs_default;
+Table	Create Table
+docs_default	CREATE TABLE `docs_default` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# After ALTERs the definition is still shown correctly.
+ALTER TABLE docs ADD COLUMN c INT FIRST;
+ALTER TABLE docs RENAME INDEX Vk TO vk2;
+ALTER TABLE docs CHANGE v emb VECTOR(4) NOT NULL;
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `c` int DEFAULT NULL,
+  `id` bigint unsigned NOT NULL,
+  `emb` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`emb`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE docs;
+CREATE TABLE `docs` (
+  `c` int DEFAULT NULL,
+  `id` bigint unsigned NOT NULL,
+  `emb` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`emb`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `c` int DEFAULT NULL,
+  `id` bigint unsigned NOT NULL,
+  `emb` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`emb`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# mysqldump of the table (definition only).
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `docs` (
+  `c` int DEFAULT NULL,
+  `id` bigint unsigned NOT NULL,
+  `emb` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`emb`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `docs_default` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+# Survives a restart unchanged.
+# restart
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `c` int DEFAULT NULL,
+  `id` bigint unsigned NOT NULL,
+  `emb` vector(4) NOT NULL,
+  `title` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`emb`) USING `HNSW` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW CREATE TABLE docs_default;
+Table	Create Table
+docs_default	CREATE TABLE `docs_default` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE docs, docs_default;

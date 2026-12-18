@@ -1,0 +1,112 @@
+#
+# DDL-07: one vector index per table.
+#
+# Step 1: two vector keys in CREATE TABLE, on different and on the same column.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+VECTOR KEY k1 (v) TYPE hnsw (M = 8), VECTOR KEY k2 (w) TYPE hnsw (M = 8));
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY k1 (v) TYPE hnsw (M = 8), VECTOR KEY k2 (v) TYPE hnsw (M = 16));
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+# Step 2: a second index through ALTER, every algorithm.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+VECTOR KEY k1 (v) TYPE hnsw (M = 8));
+INSERT INTO t2 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), STRING_TO_VECTOR('[9,0,0,0]')),
+(2, STRING_TO_VECTOR('[0,1,0,0]'), STRING_TO_VECTOR('[0,9,0,0]')),
+(3, STRING_TO_VECTOR('[0,0,1,0]'), STRING_TO_VECTOR('[0,0,9,0]')),
+(4, STRING_TO_VECTOR('[0,0,0,1]'), STRING_TO_VECTOR('[0,0,0,9]'));
+ALTER TABLE t2 ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+ALTER TABLE t2 ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+ALTER TABLE t2 ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8), ALGORITHM=COPY;
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+ALTER TABLE t2 ADD VECTOR INDEX k3 (v) TYPE hnsw (M = 16);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+ALTER TABLE t2 ADD COLUMN c INT, ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+# Step 3: CREATE VECTOR INDEX.
+CREATE VECTOR INDEX k2 ON t2 (w) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+CREATE VECTOR INDEX k3 ON t2 (v) TYPE hnsw (M = 16);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+# Step 4: two vector keys in one ALTER on a table with none (the index
+# builder asserts on this if it gets through).
+CREATE TABLE t_two (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL);
+INSERT INTO t_two VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), STRING_TO_VECTOR('[9,0,0,0]'));
+ALTER TABLE t_two ADD VECTOR KEY k1 (v) TYPE hnsw (M = 8), ADD VECTOR KEY k2 (w) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+SHOW CREATE TABLE t_two;
+Table	Create Table
+t_two	CREATE TABLE `t_two` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `w` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t_two;
+Table	Op	Msg_type	Msg_text
+test.t_two	check	status	OK
+DROP TABLE t_two;
+# Step 5: two keys, the second with a bad M. Since PS-11612 keys are
+# checked one by one and the second vector key is refused first
+# (ER_NOT_SUPPORTED_YET); before, the bad M was reported.
+CREATE TABLE t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+VECTOR KEY k1 (v) TYPE hnsw (M = 8), VECTOR KEY k2 (w) TYPE hnsw (M = 999));
+Got one of the listed errors
+CREATE TABLE t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+VECTOR KEY k1 (v) TYPE hnsw (metric = cosine), VECTOR KEY k2 (w) TYPE hnsw (M = 8));
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+SHOW TABLES LIKE 't3';
+Tables_in_test (t3)
+# Step 6: t2 was untouched by every refusal.
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `w` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `k1` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_tables
+1
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=4 distinct_ids=4 distinct_base_pks=4 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t2	NULL	vector_ann	k1	k1	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`v`,to_vector('[0,0,1,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+# w has no index: exact path.
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(w, STRING_TO_VECTOR('[0,0,9,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`w`,to_vector('[0,0,9,0]'),'EUCLIDEAN') limit 1
+# Step 7: moving the one index to another column in one statement works.
+ALTER TABLE t2 DROP INDEX k1, ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8);
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `w` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `k2` (`w`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(w, STRING_TO_VECTOR('[0,0,9,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t2	NULL	vector_ann	k2	k2	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`w`,to_vector('[0,0,9,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM t2 ORDER BY DISTANCE(w, STRING_TO_VECTOR('[0,0,9,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+DROP TABLE t2;

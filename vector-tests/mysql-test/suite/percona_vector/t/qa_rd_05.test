@@ -1,0 +1,86 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-05 (disputed): LIMIT against table size.
+--echo # LIMIT = rows-1, rows, rows+1, 10 x rows; LIMIT 5 OFFSET 20; LIMIT 0.
+--echo # The plan is recorded; results are correct either way; LIMIT 0 returns
+--echo # an empty set. (Martin's PR ed50ff02090 adds "LIMIT < rows picks the
+--echo # index"; not on this branch.) Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--let $vq_n = 4
+while ($vq_n)
+{
+  if ($vq_n == 4)
+  {
+    --let $vq_lim = 29
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_lim = 30
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_lim = 31
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_lim = 300
+  }
+  --echo # LIMIT $vq_lim
+  --replace_column 10 # 11 #
+  eval EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT $vq_lim;
+  eval SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM
+    (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT $vq_lim) d;
+  --echo # Same order as the exact path.
+  eval SELECT GROUP_CONCAT(id) = (SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk)
+         ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT $vq_lim) e) AS same_order
+    FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT $vq_lim) d;
+  --dec $vq_n
+}
+--echo # OFFSET.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5 OFFSET 20;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5 OFFSET 20;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 20, 5;
+--echo # OFFSET past the end.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5 OFFSET 40;
+--echo # LIMIT 0.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 0;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 0;
+--echo # LIMIT 1 on a table of 2 rows (estimate close to LIMIT).
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t2 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+ANALYZE TABLE t2;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # LIMIT from a prepared-statement parameter.
+PREPARE s FROM 'SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(''[0,0,0,0]''), ''EUCLIDEAN'') LIMIT ?) d';
+SET @n = 7;
+EXECUTE s USING @n;
+SET @n = 1000;
+EXECUTE s USING @n;
+DEALLOCATE PREPARE s;
+DROP TABLE t1, t2;

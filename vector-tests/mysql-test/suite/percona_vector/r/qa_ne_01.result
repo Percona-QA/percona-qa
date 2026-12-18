@@ -1,0 +1,130 @@
+#
+# NE-01 (N1): memory cap on INSERT / UPDATE.
+# SET GLOBAL innodb_hnsw_max_memory = 1; INSERT; UPDATE; raise the limit
+# and retry. ER_CAPACITY_EXCEEDED ("Memory capacity of 1 bytes for
+# 'innodb_hnsw_max_memory' exceeded. The vector index graph was left
+# unchanged. ..."); the retry succeeds with no repair. The sysvar help
+# text still says ER_OUT_OF_RESOURCES (help-text bug; checked below).
+#
+SELECT @@global.innodb_hnsw_max_memory > 0 AS has_default;
+has_default
+1
+SELECT variable_name FROM performance_schema.variables_info WHERE variable_name = 'innodb_hnsw_max_memory';
+variable_name
+innodb_hnsw_max_memory
+SET @saved = @@global.innodb_hnsw_max_memory;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=21 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+SET GLOBAL innodb_hnsw_max_memory = 1;
+INSERT INTO t1 (id, v) VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+ERROR HY000: Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3170	Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+Error	1041	Out of memory; check if mysqld or some other process uses all available memory; if not, you may have to use 'ulimit' to allow mysqld to use more memory or you can add more swap space
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+ERROR HY000: Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+UPDATE t1 SET id = 600 WHERE id = 6;
+ERROR HY000: Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+REPLACE INTO t1 (id, v) VALUES (7, STRING_TO_VECTOR('[700,0,0,0]'));
+ERROR HY000: Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+INSERT INTO t1 (id, v) VALUES (8, STRING_TO_VECTOR('[800,0,0,0]')) ON DUPLICATE KEY UPDATE v = VALUES(v);
+ERROR HY000: Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+# Multi-row INSERT: nothing inserted.
+INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[101,0,0,0]')), (102, STRING_TO_VECTOR('[102,0,0,0]'));
+ERROR HY000: Memory capacity of 1 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+# Operations that do not grow the graph still work.
+UPDATE t1 SET c = 1 WHERE id = 9;
+DELETE FROM t1 WHERE id = 10;
+# ANN on the already-loaded graph still works.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+# Nothing changed in the graph or the rows.
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (5, 6, 7, 8, 100, 101, 102, 600) ORDER BY id;
+id	VECTOR_TO_STRING(v)
+5	[5.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+6	[6.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+7	[7.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+8	[8.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=21 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+not_corrupt
+dims=4 M=4 ef_construction=200 loaded=1 corrupted=0
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+# Retry succeeds, no repair needed.
+INSERT INTO t1 (id, v) VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+UPDATE t1 SET id = 600 WHERE id = 6;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+600
+invariant_ok rows=20
+# Bounds of the variable.
+SET GLOBAL innodb_hnsw_max_memory = -1;
+Warnings:
+Warning	1292	Truncated incorrect innodb_hnsw_max_memory value: '-1'
+SELECT @@global.innodb_hnsw_max_memory;
+@@global.innodb_hnsw_max_memory
+0
+SET GLOBAL innodb_hnsw_max_memory = 'abc';
+ERROR 42000: Incorrect argument type to variable 'innodb_hnsw_max_memory'
+SET SESSION innodb_hnsw_max_memory = 1;
+ERROR HY000: Variable 'innodb_hnsw_max_memory' is a GLOBAL variable and should be set with SET GLOBAL
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+# The help text names the right error (bug if it says ER_OUT_OF_RESOURCES).
+0
+DROP TABLE t1;

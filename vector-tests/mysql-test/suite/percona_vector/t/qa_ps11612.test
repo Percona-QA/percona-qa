@@ -1,0 +1,223 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # PS-11612 verification: the resolved HNSW parameters (M, metric,
+--echo # ef_construction) are stored in the data dictionary at create time,
+--echo # whatever the user wrote, and survive every path that keeps or
+--echo # rebuilds the index. ef_construction is settable, 1..4096.
+--echo #   (1) no options: the defaults are stored
+--echo #   (2) restart: the same definition and runtime
+--echo #   (3) partial options, spelling and case are canonicalised
+--echo #   (4) SHOW CREATE TABLE round-trip, and mysqldump round-trip
+--echo #   (5) ef_construction bounds; unknown options refused
+--echo #   (6) ALTER ADD, CREATE VECTOR INDEX, CREATE TABLE LIKE, ALTER COPY,
+--echo #       ALTER INPLACE FORCE, ADD COLUMN keep the stored set
+--echo #   (7) prepared statements executed twice
+--echo #   (8) same-name redefinition with another ef_construction (PS-11617)
+--echo #   (9) the DD rows themselves
+--echo # Recorded with --record; review against the points above.
+--echo #
+
+--echo # ---- (1) no options ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw);
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+SHOW CREATE TABLE t1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime;
+
+--echo # ---- (2) restart ----
+--source include/restart_mysqld.inc
+SHOW CREATE TABLE t1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_restart;
+
+--echo # ---- (3) partial options, spelling, case ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 6));
+SHOW CREATE TABLE t2;
+CREATE TABLE t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (metric = COSINE));
+SHOW CREATE TABLE t3;
+CREATE TABLE t4 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE HNSW (m = 6, METRIC = Euclidean, EF_CONSTRUCTION = 100));
+SHOW CREATE TABLE t4;
+--echo # A value with a leading zero.
+--error 0,ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 08));
+--let $vq_err = $mysql_errno
+--echo # got: $mysql_errname ($mysql_errno)
+if (!$vq_err)
+{
+  SHOW CREATE TABLE t5;
+  DROP TABLE t5;
+}
+--echo # A quoted value is a parse error (design: ident EQ ident | ident EQ NUM).
+--error ER_PARSE_ERROR
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (metric = 'cosine'));
+--echo # Repeated option: refused (PS-11588, fixed).
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t6 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8, m = 16));
+--echo # The type token: REVIEW whether it is canonicalised like the options
+--echo # (run 14 Oct: TYPE HNSW is shown as USING `HNSW`).
+
+--echo # ---- (4) round-trips ----
+--echo # SHOW CREATE TABLE output re-executed gives the same definition.
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE t4, Create Table, 1)
+DROP TABLE t4;
+--disable_query_log
+eval $vq_ddl;
+--enable_query_log
+SHOW CREATE TABLE t4;
+--echo # mysqldump and reload.
+--exec $MYSQL_DUMP --skip-comments --compact --set-gtid-purged=OFF test t3 > $MYSQLTEST_VARDIR/tmp/qa_ps11612.sql
+DROP TABLE t3;
+--exec $MYSQL test < $MYSQLTEST_VARDIR/tmp/qa_ps11612.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/qa_ps11612.sql
+SHOW CREATE TABLE t3;
+
+--echo # ---- (5) ef_construction bounds, unknown options ----
+--let $vq_n = 7
+while ($vq_n)
+{
+  if ($vq_n == 7)
+  {
+    --let $vq_ef = 1
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_ef = 4096
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_ef = 0
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_ef = 4097
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_ef = -1
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_ef = 1.5
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_ef = abc
+  }
+  --error 0,ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE,ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER,ER_PARSE_ERROR
+  eval CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                        VECTOR KEY vk (v) TYPE hnsw (ef_construction = $vq_ef));
+  --echo # ef_construction = $vq_ef: got $mysql_errname ($mysql_errno)
+  --disable_warnings
+  DROP TABLE IF EXISTS te;
+  --enable_warnings
+  --dec $vq_n
+}
+--echo # Expected: 1 and 4096 accepted; 0, 4097, -1, 1.5, abc refused.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (ef_runtime = 10));
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (max_elements = 10));
+--echo # ef_construction is used: a build with ef_construction = 1 works.
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4, ef_construction = 1));
+--let $vq_table = te
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+SET SESSION innodb_interpreter = 'vec_runtime_info test/te';
+SELECT @@session.innodb_interpreter_output AS runtime_ef1;
+--let $vq_tn = test/te
+--source ../include/qa_invariant.inc
+DROP TABLE te;
+
+--echo # ---- (6) the other paths ----
+CREATE TABLE t7 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t7 ADD VECTOR INDEX vk (v) TYPE hnsw;
+SHOW CREATE TABLE t7;
+DROP TABLE t7;
+CREATE TABLE t7 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+CREATE VECTOR INDEX vk ON t7 (v) TYPE hnsw (metric = cosine);
+SHOW CREATE TABLE t7;
+DROP TABLE t7;
+CREATE TABLE t8 LIKE t2;
+SHOW CREATE TABLE t8;
+DROP TABLE t8;
+ALTER TABLE t1 FORCE, ALGORITHM=COPY;
+SHOW CREATE TABLE t1;
+--error 0,ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 FORCE, ALGORITHM=INPLACE;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE t1;
+ALTER TABLE t1 ADD COLUMN c INT;
+SHOW CREATE TABLE t1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_alters;
+
+--echo # ---- (7) prepared statements, executed twice ----
+PREPARE s FROM 'CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (m = 6))';
+EXECUTE s;
+SHOW CREATE TABLE tp;
+DROP TABLE tp;
+EXECUTE s;
+SHOW CREATE TABLE tp;
+DROP TABLE tp;
+DEALLOCATE PREPARE s;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+PREPARE s FROM 'ALTER TABLE tp ADD VECTOR INDEX vk (v) TYPE hnsw';
+EXECUTE s;
+SHOW CREATE TABLE tp;
+ALTER TABLE tp DROP INDEX vk;
+EXECUTE s;
+SHOW CREATE TABLE tp;
+DEALLOCATE PREPARE s;
+DROP TABLE tp;
+
+--echo # ---- (8) same name, another ef_construction ----
+--echo # Since PS-11617 (8437132) a real change: ef_construction=300 is shown.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (ef_construction = 300);
+SHOW CREATE TABLE t1;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_same_name;
+
+--echo # ---- (9) DD rows ----
+--disable_query_log
+SET SESSION debug = '+d,skip_dd_table_access_check';
+--enable_query_log
+SELECT t.name AS tbl, i.name AS idx, i.options
+  FROM mysql.indexes i
+  JOIN mysql.tables t ON t.id = i.table_id
+  JOIN mysql.schemata s ON s.id = t.schema_id
+ WHERE s.name = 'test' AND i.name = 'vk' AND i.hidden = 0
+ ORDER BY t.name;
+--disable_query_log
+SET SESSION debug = '-d,skip_dd_table_access_check';
+--enable_query_log
+
+DROP TABLE t1, t2, t3, t4;

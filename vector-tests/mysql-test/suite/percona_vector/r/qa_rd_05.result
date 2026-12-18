@@ -1,0 +1,134 @@
+#
+# RD-05 (disputed): LIMIT against table size.
+# LIMIT = rows-1, rows, rows+1, 10 x rows; LIMIT 5 OFFSET 20; LIMIT 0.
+# The plan is recorded; results are correct either way; LIMIT 0 returns
+# an empty set. (Martin's PR ed50ff02090 adds "LIMIT < rows picks the
+# index"; not on this branch.) Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# LIMIT 29
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 29;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 29
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM
+(SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 29) d;
+COUNT(*)	COUNT(DISTINCT id)	MIN(id)	MAX(id)
+29	29	1	29
+# Same order as the exact path.
+SELECT GROUP_CONCAT(id) = (SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk)
+ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 29) e) AS same_order
+FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 29) d;
+same_order
+1
+# LIMIT 30
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 30;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	vk	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 30
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM
+(SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 30) d;
+COUNT(*)	COUNT(DISTINCT id)	MIN(id)	MAX(id)
+30	30	1	30
+# Same order as the exact path.
+SELECT GROUP_CONCAT(id) = (SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk)
+ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 30) e) AS same_order
+FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 30) d;
+same_order
+1
+# LIMIT 31
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 31;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	vk	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 31
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM
+(SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 31) d;
+COUNT(*)	COUNT(DISTINCT id)	MIN(id)	MAX(id)
+30	30	1	30
+# Same order as the exact path.
+SELECT GROUP_CONCAT(id) = (SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk)
+ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 31) e) AS same_order
+FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 31) d;
+same_order
+1
+# LIMIT 300
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 300;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	vk	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 300
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM
+(SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 300) d;
+COUNT(*)	COUNT(DISTINCT id)	MIN(id)	MAX(id)
+30	30	1	30
+# Same order as the exact path.
+SELECT GROUP_CONCAT(id) = (SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk)
+ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 300) e) AS same_order
+FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 300) d;
+same_order
+1
+# OFFSET.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5 OFFSET 20;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 20,5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5 OFFSET 20;
+id
+21
+22
+23
+24
+25
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 20, 5;
+id
+21
+22
+23
+24
+25
+# OFFSET past the end.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5 OFFSET 40;
+id
+# LIMIT 0.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 0;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	#	#	Zero limit
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 0
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 0;
+id
+# LIMIT 1 on a table of 2 rows (estimate close to LIMIT).
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t2 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+ANALYZE TABLE t2;
+Table	Op	Msg_type	Msg_text
+test.t2	analyze	status	OK
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t2	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`v`,to_vector('[2,0,0,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+# LIMIT from a prepared-statement parameter.
+PREPARE s FROM 'SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(''[0,0,0,0]''), ''EUCLIDEAN'') LIMIT ?) d';
+SET @n = 7;
+EXECUTE s USING @n;
+COUNT(*)
+7
+SET @n = 1000;
+EXECUTE s USING @n;
+COUNT(*)
+30
+DEALLOCATE PREPARE s;
+DROP TABLE t1, t2;

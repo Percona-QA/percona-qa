@@ -1,0 +1,139 @@
+#
+# CC-10: DDL against in-flight DML and scans.
+# An ANN scan and inserts are running while DROP INDEX, TRUNCATE, RENAME
+# and OPTIMIZE are issued: each DDL waits for the MDL; no
+# get_ref_count()==0 assertion; no leaked scan.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# ---- ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 12) vs an open ANN scan and a pending insert ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+BEGIN;
+INSERT INTO t1 VALUES (100000, STRING_TO_VECTOR('[1,2,3,4]'));
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 12);
+# The DDL waits; the scan's transaction still reads.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+COMMIT;
+ROLLBACK;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+invariant_ok rows=500
+# ---- OPTIMIZE TABLE t1 vs an open ANN scan and a pending insert ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+BEGIN;
+INSERT INTO t1 VALUES (100000, STRING_TO_VECTOR('[1,2,3,4]'));
+OPTIMIZE TABLE t1;
+# The DDL waits; the scan's transaction still reads.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+COMMIT;
+ROLLBACK;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+invariant_ok rows=500
+# ---- RENAME TABLE t1 TO t1_tmp, t1_tmp TO t1 vs an open ANN scan and a pending insert ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+BEGIN;
+INSERT INTO t1 VALUES (100000, STRING_TO_VECTOR('[1,2,3,4]'));
+RENAME TABLE t1 TO t1_tmp, t1_tmp TO t1;
+# The DDL waits; the scan's transaction still reads.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+COMMIT;
+ROLLBACK;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+invariant_ok rows=500
+# ---- ALTER TABLE t1 DROP INDEX vk vs an open ANN scan and a pending insert ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+BEGIN;
+INSERT INTO t1 VALUES (100000, STRING_TO_VECTOR('[1,2,3,4]'));
+ALTER TABLE t1 DROP INDEX vk;
+# The DDL waits; the scan's transaction still reads.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+COMMIT;
+ROLLBACK;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# ---- TRUNCATE TABLE t1 vs an open ANN scan and a pending insert ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+BEGIN;
+INSERT INTO t1 VALUES (100000, STRING_TO_VECTOR('[1,2,3,4]'));
+TRUNCATE TABLE t1;
+# The DDL waits; the scan's transaction still reads.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+COMMIT;
+ROLLBACK;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# ---- DROP TABLE while an ANN cursor is open in a stored procedure ----
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+CREATE PROCEDURE slow_scan()
+BEGIN
+DECLARE done INT DEFAULT 0;
+DECLARE x BIGINT;
+DECLARE c CURSOR FOR SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 50;
+DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+OPEN c;
+l: LOOP
+FETCH c INTO x;
+IF done THEN LEAVE l; END IF;
+DO SLEEP(0.01);
+END LOOP;
+CLOSE c;
+END|
+CALL slow_scan();
+DROP TABLE t1;
+# got: ER_NO_SUCH_TABLE (1146)
+DROP PROCEDURE slow_scan;
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0

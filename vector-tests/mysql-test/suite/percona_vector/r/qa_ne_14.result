@@ -1,0 +1,96 @@
+#
+# NE-14: look-alike table names.
+# percona_vec_hnsw_foo, a name with trailing characters after the second
+# id, percona_vec_data: all allowed; only the exact 16-hex pattern
+# (percona_vec_hnsw_<hex>_<hex>) is reserved. Any build.
+#
+CREATE TABLE `percona_vec_hnsw_foo` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_foo` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_foo` TO `r_percona_vec_hnsw_foo`;
+RENAME TABLE `r_percona_vec_hnsw_foo` TO `percona_vec_hnsw_foo`;
+DROP TABLE `percona_vec_hnsw_foo`;
+CREATE TABLE `percona_vec_hnsw_0000000000000001_0000000000000002x` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_0000000000000001_0000000000000002x` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_0000000000000001_0000000000000002x` TO `r_percona_vec_hnsw_0000000000000001_0000000000000002x`;
+RENAME TABLE `r_percona_vec_hnsw_0000000000000001_0000000000000002x` TO `percona_vec_hnsw_0000000000000001_0000000000000002x`;
+DROP TABLE `percona_vec_hnsw_0000000000000001_0000000000000002x`;
+CREATE TABLE `percona_vec_hnsw_0000000000000001_0000000000000002_3` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_0000000000000001_0000000000000002_3` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_0000000000000001_0000000000000002_3` TO `r_percona_vec_hnsw_0000000000000001_0000000000000002_3`;
+RENAME TABLE `r_percona_vec_hnsw_0000000000000001_0000000000000002_3` TO `percona_vec_hnsw_0000000000000001_0000000000000002_3`;
+DROP TABLE `percona_vec_hnsw_0000000000000001_0000000000000002_3`;
+CREATE TABLE `percona_vec_data` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_data` VALUES (1);
+RENAME TABLE `percona_vec_data` TO `r_percona_vec_data`;
+RENAME TABLE `r_percona_vec_data` TO `percona_vec_data`;
+DROP TABLE `percona_vec_data`;
+CREATE TABLE `percona_vec_hnsw_` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_` TO `r_percona_vec_hnsw_`;
+RENAME TABLE `r_percona_vec_hnsw_` TO `percona_vec_hnsw_`;
+DROP TABLE `percona_vec_hnsw_`;
+CREATE TABLE `percona_vec_hnsw_1` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_1` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_1` TO `r_percona_vec_hnsw_1`;
+RENAME TABLE `r_percona_vec_hnsw_1` TO `percona_vec_hnsw_1`;
+DROP TABLE `percona_vec_hnsw_1`;
+CREATE TABLE `percona_vec_hnsw_1_` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_1_` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_1_` TO `r_percona_vec_hnsw_1_`;
+RENAME TABLE `r_percona_vec_hnsw_1_` TO `percona_vec_hnsw_1_`;
+DROP TABLE `percona_vec_hnsw_1_`;
+CREATE TABLE `percona_vec_hnsw__1` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw__1` VALUES (1);
+RENAME TABLE `percona_vec_hnsw__1` TO `r_percona_vec_hnsw__1`;
+RENAME TABLE `r_percona_vec_hnsw__1` TO `percona_vec_hnsw__1`;
+DROP TABLE `percona_vec_hnsw__1`;
+CREATE TABLE `percona_vec_hnsw_g_1` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_g_1` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_g_1` TO `r_percona_vec_hnsw_g_1`;
+RENAME TABLE `r_percona_vec_hnsw_g_1` TO `percona_vec_hnsw_g_1`;
+DROP TABLE `percona_vec_hnsw_g_1`;
+CREATE TABLE `xpercona_vec_hnsw_1_2` (id INT PRIMARY KEY);
+INSERT INTO `xpercona_vec_hnsw_1_2` VALUES (1);
+RENAME TABLE `xpercona_vec_hnsw_1_2` TO `r_xpercona_vec_hnsw_1_2`;
+RENAME TABLE `r_xpercona_vec_hnsw_1_2` TO `xpercona_vec_hnsw_1_2`;
+DROP TABLE `xpercona_vec_hnsw_1_2`;
+CREATE TABLE `percona_vec_ivf_1_2` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_ivf_1_2` VALUES (1);
+RENAME TABLE `percona_vec_ivf_1_2` TO `r_percona_vec_ivf_1_2`;
+RENAME TABLE `r_percona_vec_ivf_1_2` TO `percona_vec_ivf_1_2`;
+DROP TABLE `percona_vec_ivf_1_2`;
+CREATE TABLE `percona_vec_hnsw_1-2` (id INT PRIMARY KEY);
+INSERT INTO `percona_vec_hnsw_1-2` VALUES (1);
+RENAME TABLE `percona_vec_hnsw_1-2` TO `r_percona_vec_hnsw_1-2`;
+RENAME TABLE `r_percona_vec_hnsw_1-2` TO `percona_vec_hnsw_1-2`;
+DROP TABLE `percona_vec_hnsw_1-2`;
+# Reserved (exact pattern, any hex length up to 16, both ids present).
+CREATE TABLE percona_vec_hnsw_1_2 (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_1_2'
+CREATE TABLE percona_vec_hnsw_00000000000000ab_00000000000000cd (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_00000000000000ab_00000000000000cd'
+CREATE TABLE percona_vec_hnsw_ffffffffffffffff_ffffffffffffffff (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_ffffffffffffffff_ffffffffffffffff'
+# REVIEW: 17 hex digits, upper-case hex.
+CREATE TABLE percona_vec_hnsw_10000000000000000_1 (id INT PRIMARY KEY);
+# got: ER_WRONG_TABLE_NAME (1103)
+DROP TABLE IF EXISTS percona_vec_hnsw_10000000000000000_1;
+Warnings:
+Note	1051	Unknown table 'test.percona_vec_hnsw_10000000000000000_1'
+CREATE TABLE percona_vec_hnsw_AB_CD (id INT PRIMARY KEY);
+# got: ER_WRONG_TABLE_NAME (1103)
+DROP TABLE IF EXISTS percona_vec_hnsw_AB_CD;
+Warnings:
+Note	1051	Unknown table 'test.percona_vec_hnsw_AB_CD'
+# Look-alikes in another schema and as a vector table.
+CREATE DATABASE db2;
+CREATE TABLE db2.percona_vec_hnsw_foo (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO db2.percona_vec_hnsw_foo VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM db2.percona_vec_hnsw_foo ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+SHOW TABLES FROM db2;
+Tables_in_db2
+percona_vec_hnsw_foo
+DROP DATABASE db2;

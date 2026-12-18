@@ -1,0 +1,63 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-01: the canonical plan.
+--echo # type=vector_ann, key=vk, key_len=1, no Using filesort. FORMAT=TREE and
+--echo # FORMAT=JSON show it too. rows is not asserted. Any build.
+--echo #
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 15
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--replace_regex /cost=[0-9.e+-]+/cost=#/ /rows=[0-9.e+-]+/rows=#/
+EXPLAIN FORMAT=TREE SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+EXPLAIN FORMAT=JSON INTO @j SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT JSON_EXTRACT(@j, '$**.access_type') AS access_type, JSON_EXTRACT(@j, '$**.key') AS key_used,
+       JSON_EXTRACT(@j, '$**.using_filesort') AS using_filesort;
+--echo # EXPLAIN ANALYZE runs it (timings masked).
+--replace_regex /\(actual time=[^)]*\)/(actual)/ /cost=[0-9.e+-]+/cost=#/ /rows=[0-9.e+-]+/rows=#/
+EXPLAIN ANALYZE SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # Every selected-column shape keeps the plan.
+--replace_column 10 # 11 #
+EXPLAIN SELECT * FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id, DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') AS d FROM t1
+ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # Lower-case metric name.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'euclidean') LIMIT 3;
+--echo # FORCE INDEX (vk) and USE INDEX (vk).
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 USE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # IGNORE INDEX (vk): the exact path.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # Handler counters: the index path reads about LIMIT rows, not the table.
+FLUSH STATUS;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT variable_name, variable_value FROM performance_schema.session_status
+ WHERE variable_name IN ('Handler_read_rnd_next', 'Sort_rows') ORDER BY variable_name;
+DROP TABLE t1;

@@ -1,0 +1,118 @@
+#
+# DML-16: triggers, stored procedures, functions and events.
+# The graph is maintained whatever the caller.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, s VARCHAR(100));
+# ---- trigger on another table inserts / updates / deletes t1 ----
+CREATE TRIGGER src_ai AFTER INSERT ON src FOR EACH ROW
+INSERT INTO t1 VALUES (NEW.id, STRING_TO_VECTOR(NEW.s))|
+CREATE TRIGGER src_au AFTER UPDATE ON src FOR EACH ROW
+UPDATE t1 SET v = STRING_TO_VECTOR(NEW.s) WHERE id = NEW.id|
+CREATE TRIGGER src_ad AFTER DELETE ON src FOR EACH ROW
+DELETE FROM t1 WHERE id = OLD.id|
+INSERT INTO src VALUES (100, '[100,0,0,0]'), (101, '[101,0,0,0]');
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+100
+UPDATE src SET s = '[5000,0,0,0]' WHERE id = 101;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+101
+DELETE FROM src WHERE id = 100;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+20
+# A trigger that fails with a short vector rolls the statement back.
+INSERT INTO src VALUES (102, '[1,2]');
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+SELECT COUNT(*) FROM src WHERE id = 102;
+COUNT(*)
+0
+# ---- BEFORE trigger on t1 itself rewrites the vector ----
+CREATE TRIGGER t1_bi BEFORE INSERT ON t1 FOR EACH ROW
+SET NEW.v = STRING_TO_VECTOR(CONCAT('[', NEW.id * 10, ',0,0,0]'));
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[1,1,1,1]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+200
+DROP TRIGGER t1_bi;
+# ---- stored procedure doing DML in a loop, with a rollback path ----
+CREATE PROCEDURE p_dml(IN n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < n DO
+INSERT INTO t1 VALUES (300 + i, STRING_TO_VECTOR(CONCAT('[', 300 + i, ',0,0,0]')));
+SET i = i + 1;
+END WHILE;
+UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+START TRANSACTION;
+INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+ROLLBACK;
+END|
+CREATE FUNCTION f_nearest(q VARCHAR(100)) RETURNS BIGINT UNSIGNED READS SQL DATA
+BEGIN
+RETURN (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(q), 'EUCLIDEAN') LIMIT 1);
+END|
+CALL p_dml(10);
+SELECT f_nearest('[305,0,0,0]') AS nearest, f_nearest('[-300,0,0,0]') AS moved,
+f_nearest('[399,0,0,0]') AS rolled_back_neighbour;
+nearest	moved	rolled_back_neighbour
+305	300	309
+# Called again, so the SP's cached plans are reused.
+DELETE FROM t1 WHERE id BETWEEN 300 AND 309;
+CALL p_dml(10);
+SELECT f_nearest('[305,0,0,0]') AS nearest;
+nearest
+305
+# ---- event ----
+SET GLOBAL event_scheduler = ON;
+CREATE EVENT e1 ON SCHEDULE AT CURRENT_TIMESTAMP DO
+INSERT INTO t1 VALUES (400, STRING_TO_VECTOR('[400,0,0,0]'));
+SET GLOBAL event_scheduler = ON;
+SELECT f_nearest('[400,0,0,0]') AS from_event;
+from_event
+400
+# Diagnostics (one vector-mvp run returned 309 here while row 400
+# existed; an earlier run returned 400). Expected 400 everywhere.
+SELECT id AS direct_ann FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[400,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+direct_ann
+400
+SELECT id AS exact_scan FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[400,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+exact_scan
+400
+aux_nodes_for_pk_400: 1
+unfindable_rows: 0
+# Control: the same kind of insert from an ordinary connection.
+INSERT INTO t1 VALUES (401, STRING_TO_VECTOR('[401,0,0,0]'));
+SELECT f_nearest('[401,0,0,0]') AS from_other_connection;
+from_other_connection
+401
+# A second event, so one bad run is not a one-off.
+SET GLOBAL event_scheduler = ON;
+CREATE EVENT e2 ON SCHEDULE AT CURRENT_TIMESTAMP DO
+INSERT INTO t1 VALUES (402, STRING_TO_VECTOR('[402,0,0,0]'));
+SET GLOBAL event_scheduler = ON;
+SELECT f_nearest('[402,0,0,0]') AS from_event_2;
+from_event_2
+402
+SELECT id AS direct_ann_2 FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[402,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+direct_ann_2
+402
+# After the graph is reloaded from the aux.
+FLUSH TABLES;
+SELECT f_nearest('[400,0,0,0]') AS after_flush_400, f_nearest('[402,0,0,0]') AS after_flush_402;
+after_flush_400	after_flush_402
+400	402
+unfindable_rows: 0
+invariant_ok rows=35
+DROP EVENT IF EXISTS e2;
+Warnings:
+Note	1305	Event e2 does not exist
+DROP EVENT IF EXISTS e1;
+Warnings:
+Note	1305	Event e1 does not exist
+DROP PROCEDURE p_dml;
+DROP FUNCTION f_nearest;
+DROP TABLE src, t1;

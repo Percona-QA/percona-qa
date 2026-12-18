@@ -1,0 +1,92 @@
+#
+# RB-05: parallel applier.
+# replica_parallel_workers=8 with replica_preserve_commit_order ON and
+# OFF, concurrent writers on the source: no applier deadlock or error on
+# the aux; vec_aux_verify is clean on the replica.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE PROCEDURE w(IN base INT, IN n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < n DO
+INSERT INTO t1 VALUES (base + i, STRING_TO_VECTOR(CONCAT('[', base + i, ',', i % 5, ',0,0]')), 0);
+IF i % 4 = 3 THEN
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', base + i, ',9,9,9]')) WHERE id = base + i - 2;
+END IF;
+IF i % 9 = 8 THEN
+DELETE FROM t1 WHERE id = base + i - 5;
+END IF;
+SET i = i + 1;
+END WHILE;
+END|
+include/rpl/sync_to_replica.inc
+[connection slave]
+include/rpl/stop_replica.inc
+SET @saved_workers = @@global.replica_parallel_workers;
+SET @saved_pco = @@global.replica_preserve_commit_order;
+SET GLOBAL replica_parallel_workers = 8;
+SET GLOBAL replica_preserve_commit_order = ON;
+include/rpl/start_replica.inc
+[connection master]
+CALL w(2010000, 300);
+CALL w(2020000, 300);
+CALL w(2030000, 300);
+CALL w(2040000, 300);
+CALL w(2050000, 300);
+CALL w(2060000, 300);
+[connection master]
+include/rpl/sync_to_replica.inc
+SELECT @@global.replica_preserve_commit_order AS pco;
+pco
+1
+include/diff_tables.inc [master:t1, slave:t1]
+[connection slave]
+invariant_ok rows=1602
+SELECT COUNT(*) AS applier_errors FROM performance_schema.replication_applier_status_by_worker
+WHERE last_error_number <> 0;
+applier_errors
+0
+include/rpl/stop_replica.inc
+SET GLOBAL replica_parallel_workers = @saved_workers;
+SET GLOBAL replica_preserve_commit_order = @saved_pco;
+include/rpl/start_replica.inc
+[connection slave]
+include/rpl/stop_replica.inc
+SET @saved_workers = @@global.replica_parallel_workers;
+SET @saved_pco = @@global.replica_preserve_commit_order;
+SET GLOBAL replica_parallel_workers = 8;
+SET GLOBAL replica_preserve_commit_order = OFF;
+include/rpl/start_replica.inc
+[connection master]
+CALL w(1010000, 300);
+CALL w(1020000, 300);
+CALL w(1030000, 300);
+CALL w(1040000, 300);
+CALL w(1050000, 300);
+CALL w(1060000, 300);
+[connection master]
+include/rpl/sync_to_replica.inc
+SELECT @@global.replica_preserve_commit_order AS pco;
+pco
+0
+include/diff_tables.inc [master:t1, slave:t1]
+[connection slave]
+invariant_ok rows=3204
+SELECT COUNT(*) AS applier_errors FROM performance_schema.replication_applier_status_by_worker
+WHERE last_error_number <> 0;
+applier_errors
+0
+include/rpl/stop_replica.inc
+SET GLOBAL replica_parallel_workers = @saved_workers;
+SET GLOBAL replica_preserve_commit_order = @saved_pco;
+include/rpl/start_replica.inc
+[connection master]
+DROP PROCEDURE w;
+DROP TABLE t1;
+include/rpl/deinit.inc

@@ -1,0 +1,36 @@
+#
+# Repro (qa_ps11618, run 22 Oct): a cosine index refuses only vectors
+# whose components are all exactly 0 (vector_is_zero). A vector with
+# tiny components, e.g. [1e-30,1e-30,0,0], is accepted, but its norm
+# underflows in float: DISTANCE(..., 'COSINE') is NULL for it, as for a
+# zero vector. The index never returns it, while the exact path sorts
+# it first for every query (NULL sorts first) - the case PS-11618
+# refuses zero vectors to avoid. Huge components (norm overflows to
+# Inf) are checked too. Run 22 Oct (8437132): 1e-22 gives distance
+# 0.0097 instead of 0, 1e-23 to 1e-37 give NULL; huge values are fine.
+# Expected for every value: "ok" = refused, or accepted with distance
+# 0 to its own direction, top-1 through the index, and the same top-3
+# through the index and the exact path. Otherwise the line shows what
+# happened. Then: are the ordinary rows still found, before and after a
+# restart, with the accepted values in the graph?
+#
+# ---- one value at a time (row 100, deleted after the check) ----
+[1e-19,1e-19,0,0]: ok
+[1e-20,1e-20,0,0]: ok
+[1e-22,1e-22,0,0]: ok
+[1e-23,1e-23,0,0]: ok
+[1e-25,1e-25,0,0]: ok
+[1e-30,1e-30,0,0]: ok
+[1e-37,1e-37,0,0]: ok
+[1e-40,1e-40,0,0]: ok
+[1e19,1e19,0,0]: ok
+[1e20,1e20,0,0]: ok
+[1e30,1e30,0,0]: ok
+[3e38,3e38,0,0]: ok
+# ---- the accepted tiny and huge values kept in the graph ----
+invariant_ok
+ordinary rows not found by their own vector: 0; rows returned for LIMIT 10: 10
+# restart
+# after the restart (graph read back from the aux):
+ordinary rows not found by their own vector: 0; rows returned for LIMIT 10: 10
+a tiny query vector returns 3 rows: 3

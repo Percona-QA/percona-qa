@@ -1,0 +1,130 @@
+#
+# CC-08: cold-load race.
+# Restart; 16 sessions (32 in the stress runs) issue their first ANN
+# query or INSERT at the same instant. Exactly one graph is built (CAS
+# publish), no double load, all succeed and the graph is consistent.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+CREATE PROCEDURE first_touch(IN w INT)
+BEGIN
+IF w % 2 = 0 THEN
+INSERT INTO t1 VALUES (100000 + w, STRING_TO_VECTOR(CONCAT('[', 1500 + w / 100, ',1,0,0]')));
+ELSE
+SELECT id INTO @x FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', w * 100, ',0,0,0]')), 'EUCLIDEAN') LIMIT 1;
+INSERT INTO results VALUES (w, @x);
+END IF;
+END|
+CREATE TABLE results (w INT PRIMARY KEY, got BIGINT);
+# restart
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS before_first_touch;
+before_first_touch
+no runtime
+DELETE FROM results;
+DELETE FROM t1 WHERE id > 100000;
+CALL first_touch(1);
+CALL first_touch(2);
+CALL first_touch(3);
+CALL first_touch(4);
+CALL first_touch(5);
+CALL first_touch(6);
+CALL first_touch(7);
+CALL first_touch(8);
+CALL first_touch(9);
+CALL first_touch(10);
+CALL first_touch(11);
+CALL first_touch(12);
+CALL first_touch(13);
+CALL first_touch(14);
+CALL first_touch(15);
+CALL first_touch(16);
+# round 1
+SELECT COUNT(*) AS readers_ok, SUM(got = w * 100) AS right_answers FROM results;
+readers_ok	right_answers
+8	8
+SELECT COUNT(*) AS inserts_ok FROM t1 WHERE id > 100000;
+inserts_ok
+8
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS after_first_touch;
+after_first_touch
+dims=4 M=8 ef_construction=200 loaded=1 corrupted=0
+invariant_ok rows=3008
+# restart
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS before_first_touch;
+before_first_touch
+no runtime
+DELETE FROM results;
+DELETE FROM t1 WHERE id > 100000;
+CALL first_touch(1);
+CALL first_touch(2);
+CALL first_touch(3);
+CALL first_touch(4);
+CALL first_touch(5);
+CALL first_touch(6);
+CALL first_touch(7);
+CALL first_touch(8);
+CALL first_touch(9);
+CALL first_touch(10);
+CALL first_touch(11);
+CALL first_touch(12);
+CALL first_touch(13);
+CALL first_touch(14);
+CALL first_touch(15);
+CALL first_touch(16);
+# round 2
+SELECT COUNT(*) AS readers_ok, SUM(got = w * 100) AS right_answers FROM results;
+readers_ok	right_answers
+8	8
+SELECT COUNT(*) AS inserts_ok FROM t1 WHERE id > 100000;
+inserts_ok
+8
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS after_first_touch;
+after_first_touch
+dims=4 M=8 ef_construction=200 loaded=1 corrupted=0
+invariant_ok rows=3008
+# restart
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS before_first_touch;
+before_first_touch
+no runtime
+DELETE FROM results;
+DELETE FROM t1 WHERE id > 100000;
+CALL first_touch(1);
+CALL first_touch(2);
+CALL first_touch(3);
+CALL first_touch(4);
+CALL first_touch(5);
+CALL first_touch(6);
+CALL first_touch(7);
+CALL first_touch(8);
+CALL first_touch(9);
+CALL first_touch(10);
+CALL first_touch(11);
+CALL first_touch(12);
+CALL first_touch(13);
+CALL first_touch(14);
+CALL first_touch(15);
+CALL first_touch(16);
+# round 3
+SELECT COUNT(*) AS readers_ok, SUM(got = w * 100) AS right_answers FROM results;
+readers_ok	right_answers
+8	8
+SELECT COUNT(*) AS inserts_ok FROM t1 WHERE id > 100000;
+inserts_ok
+8
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS after_first_touch;
+after_first_touch
+dims=4 M=8 ef_construction=200 loaded=1 corrupted=0
+invariant_ok rows=3008
+# Exactly one load: the error log has no duplicate-load or publish warnings.
+include/assert_grep.inc [No double graph load]
+DROP PROCEDURE first_touch;
+DROP TABLE t1, results;

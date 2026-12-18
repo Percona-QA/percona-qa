@@ -1,0 +1,158 @@
+#
+# DML-04 (v8): wrong-dimension vectors on VECTOR(4) with a vector index.
+# Short or empty: ER_VECTOR_INDEX_WRONG_DIMENSIONS, one condition only,
+# row and aux unchanged, index still answers. NaN/Inf: recorded.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=21 max_id=20
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+# 3-d value.
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3]'));
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+SHOW WARNINGS;
+Level	Code	Message
+Error	7040	Column 'v' has a vector without the 4 dimensions its vector index needs.
+# 1-d and 2-d.
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1]'));
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2]'));
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+# Empty value (zero bytes).
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[]'));
+Got one of the listed errors
+# got: ER_TO_VECTOR_CONVERSION (6138)
+INSERT INTO t1 VALUES (100, X'');
+Got one of the listed errors
+# got: ER_DATA_INCOMPATIBLE_WITH_VECTOR (6136)
+SHOW WARNINGS;
+Level	Code	Message
+Error	6136	Value of type 'string, size: 0' cannot be converted to 'vector' type.
+# Too long (5-d) is refused by the column type itself.
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,4,5]'));
+Got one of the listed errors
+# got: ER_DATA_TOO_LONG (1406)
+# Raw binary of the wrong length (not a multiple of 4 / short).
+INSERT INTO t1 VALUES (100, X'0000803F0000');
+Got one of the listed errors
+# got: ER_DATA_INCOMPATIBLE_WITH_VECTOR (6136)
+INSERT INTO t1 VALUES (100, X'0000803F00000040');
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+# UPDATE to a 3-d value.
+UPDATE t1 SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = 5;
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+SHOW WARNINGS;
+Level	Code	Message
+Error	7040	Column 'v' has a vector without the 4 dimensions its vector index needs.
+UPDATE t1 SET v = STRING_TO_VECTOR('[1,2,3]');
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+# Multi-row UPDATE where only one row gets a short value.
+UPDATE t1 SET v = IF(id = 10, STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR(CONCAT('[', id * 2, ',0,0,0]')));
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+# Nothing changed: rows and labels. next_label = previous probe + 1
+# unless the refused statements consumed labels (REVIEW if so).
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+20
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (5, 10) ORDER BY id;
+id	VECTOR_TO_STRING(v)
+5	[5.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+10	[1.00000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=30 max_id=36
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=28 base_pk=1 nb=<NB>
+id=29 base_pk=2 nb=<NB>
+id=30 base_pk=3 nb=<NB>
+id=31 base_pk=4 nb=<NB>
+id=32 base_pk=5 nb=<NB>
+id=33 base_pk=6 nb=<NB>
+id=34 base_pk=7 nb=<NB>
+id=35 base_pk=8 nb=<NB>
+id=36 base_pk=9 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=38
+self_top1_within_tolerance: 1
+# ---- non-finite components (record) ----
+# REVIEW: the spec does not say whether NaN/Inf may be stored in an
+# indexed column. Record the outcome; the server must not crash and
+# the index must still answer afterwards.
+INSERT INTO t1 VALUES (200, X'0000C07F000000000000000000000000');
+# got: ER_DATA_INCOMPATIBLE_WITH_VECTOR (6136)
+INSERT INTO t1 VALUES (201, X'0000807F000000000000000000000000');
+# got: ER_DATA_INCOMPATIBLE_WITH_VECTOR (6136)
+INSERT INTO t1 VALUES (202, X'000080FF000000000000000000000000');
+# got: ER_DATA_INCOMPATIBLE_WITH_VECTOR (6136)
+UPDATE t1 SET v = X'0000C07F000000000000000000000000' WHERE id = 3;
+# got: ER_DATA_INCOMPATIBLE_WITH_VECTOR (6136)
+SELECT id FROM t1 WHERE id >= 200 ORDER BY id;
+id
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+invariant_ok rows=20
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# The same values on a table without a vector index are accepted
+# (the check belongs to the index, not the column).
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t2 VALUES (1, STRING_TO_VECTOR('[1,2,3]'));
+SELECT id, VECTOR_DIM(v) FROM t2;
+id	VECTOR_DIM(v)
+1	3
+DROP TABLE t2;

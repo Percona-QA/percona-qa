@@ -1,0 +1,159 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-23 (new): which DDL statements build a new vector graph.
+--echo # A statement that rebuilds the table or the vector index needs room for
+--echo # one more graph under innodb_hnsw_max_memory (NE-22); one that changes
+--echo # only metadata, or a normal secondary index, should need none.
+--echo # The limit is set to the graph memory in use + 0.5 graph (L), so every
+--echo # statement that builds a graph is refused with ER_CAPACITY_EXCEEDED and
+--echo # leaves the table unchanged; every other statement succeeds and is then
+--echo # undone at the default limit.
+--echo # Expected: ADD COLUMN, DROP COLUMN and ROW_FORMAT rebuild (INSTANT is
+--echo # refused on a table with a vector index, 9.7.2-2); RENAME COLUMN,
+--echo # SET DEFAULT, ADD/DROP INDEX, VARCHAR(10) -> VARCHAR(20), COMMENT,
+--echo # RENAME TABLE and RENAME INDEX of the vector index do not.
+--echo # REVIEW: a 3170 on one of the second group means that statement
+--echo # rebuilds the graph (and needs double memory when the index is warm).
+--echo # Memory per statement goes to var/log/qa_ne23_ddl.log.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_log = $MYSQLTEST_VARDIR/log/qa_ne23_ddl.log
+--let $vq_mem_q = SELECT IFNULL((SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_hnsw_memory_used'), -1)
+--let $vq_m0 = `$vq_mem_q`
+if ($vq_m0 == -1)
+{
+  --skip Needs the status variable Innodb_hnsw_memory_used
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16) NOT NULL,
+                 c INT, s VARCHAR(10), KEY ks (s),
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_dim = 16
+--let $vq_rows = 2000
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--disable_query_log
+--disable_result_log
+SELECT COUNT(*) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1000', REPEAT(',0', 15), ']')), 'EUCLIDEAN') LIMIT 2000) x;
+--enable_result_log
+--let $vq_l = `SELECT ($vq_mem_q) - $vq_m0`
+--let $vq_ok = `SELECT $vq_l > 0`
+--echo graph memory measured: $vq_ok
+--exec echo "qa_ne_23: graph memory L = $vq_l (before the table $vq_m0)" >> $vq_log
+--enable_query_log
+
+--let $vq_n = 12
+while ($vq_n)
+{
+  --let $vq_undo =
+  if ($vq_n == 12)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD COLUMN c2 INT
+    --let $vq_undo = ALTER TABLE t1 DROP COLUMN c2
+  }
+  if ($vq_n == 11)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INSTANT
+    --let $vq_undo = ALTER TABLE t1 DROP COLUMN c2
+  }
+  if ($vq_n == 10)
+  {
+    --let $vq_stmt = ALTER TABLE t1 DROP COLUMN c
+    --let $vq_undo = ALTER TABLE t1 ADD COLUMN c INT AFTER v
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ROW_FORMAT = COMPACT
+    --let $vq_undo = ALTER TABLE t1 ROW_FORMAT = DYNAMIC
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_stmt = ALTER TABLE t1 RENAME COLUMN c TO c3
+    --let $vq_undo = ALTER TABLE t1 RENAME COLUMN c3 TO c
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ALTER COLUMN c SET DEFAULT 5
+    --let $vq_undo = ALTER TABLE t1 ALTER COLUMN c DROP DEFAULT
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD INDEX ic (c)
+    --let $vq_undo = ALTER TABLE t1 DROP INDEX ic
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX ks
+    --let $vq_undo = ALTER TABLE t1 ADD INDEX ks (s)
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_stmt = ALTER TABLE t1 MODIFY s VARCHAR(20)
+    --let $vq_undo = ALTER TABLE t1 MODIFY s VARCHAR(10)
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_stmt = ALTER TABLE t1 COMMENT = 'x'
+    --let $vq_undo = ALTER TABLE t1 COMMENT = ''
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_stmt = ALTER TABLE t1 RENAME TO t2
+    --let $vq_undo = ALTER TABLE t2 RENAME TO t1
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_stmt = ALTER TABLE t1 RENAME INDEX vk TO vk9
+    --let $vq_undo = ALTER TABLE t1 RENAME INDEX vk9 TO vk
+  }
+  --disable_query_log
+  --let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+  --let $vq_before = `$vq_mem_q`
+  --let $vq_cap = `SELECT $vq_before + FLOOR($vq_l * 0.5)`
+  eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+  --echo # $vq_stmt
+  --disable_result_log
+  --error 0,ER_CAPACITY_EXCEEDED,ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,ER_ALTER_OPERATION_NOT_SUPPORTED
+  eval $vq_stmt;
+  --enable_result_log
+  --let $vq_err = $mysql_errname
+  --let $vq_after = `$vq_mem_q`
+  SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+  --let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+  --echo result: $vq_res
+  if ($vq_res == ok)
+  {
+    eval $vq_undo;
+  }
+  if ($vq_res != ok)
+  {
+    --let $vq_same = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+    --let $vq_ok = `SELECT '$vq_same' = '$vq_checksum'`
+    --echo table data unchanged: $vq_ok
+  }
+  --exec echo "qa_ne_23 $vq_stmt: result $vq_res, memory before $vq_before, cap $vq_cap, after $vq_after" >> $vq_log
+  --enable_query_log
+  --dec $vq_n
+}
+
+--echo # Control: the same ADD COLUMN at the default limit succeeds.
+ALTER TABLE t1 ADD COLUMN c2 INT;
+ALTER TABLE t1 DROP COLUMN c2;
+--source ../include/qa_invariant.inc
+DROP TABLE t1;

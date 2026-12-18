@@ -1,0 +1,39 @@
+#
+# Repro (qa_cc_03, 22 Oct: 174 and 188 of 3200 ANN queries returned
+# fewer than LIMIT rows while writers inserted and rolled back next to
+# the query points). Run 22 Oct of this repro, case (A): 0 rows in every
+# step, also with ef_search = 1000, after the ROLLBACK (the rolled-back
+# rows keep their nodes: 1060 nodes for 1000 rows) and after a restart.
+# Table: 1000 committed rows [n,0,0,0]; query [500.5,0,0,0]. Another
+# connection inserts 60 rows nearer to the query than any committed row.
+#   (A) the 60 rows nearly identical (a cluster), uncommitted, then
+#       ef_search = 1000, ROLLBACK, restart;
+#   (B) the 60 rows spread out (500.26 .. 500.74), uncommitted, then
+#       ROLLBACK;
+#   (C) the cluster committed (visible), LIMIT 70: is the cluster
+#       left for the 10 grid rows (compare PS-11780)?
+#   (D) the cluster uncommitted but far from the query (5000.5);
+#   (E) the cluster seen by its own (inserting) transaction.
+# Expected everywhere: LIMIT rows, the same as the exact path.
+#
+# ---- (A) cluster, uncommitted ----
+uncommitted, other connection: rows returned 10, same as exact 1
+uncommitted, ef_search = 1000: rows returned 10, same as exact 1
+after the ROLLBACK: rows returned 10, same as exact 1
+# restart
+after a restart: rows returned 10, same as exact 1
+invariant_ok rows=1000
+# ---- (B) spread out, uncommitted ----
+uncommitted, other connection: rows returned 10, same as exact 1
+after the ROLLBACK: rows returned 10, same as exact 1
+invariant_ok rows=1000
+# ---- (C) cluster, committed ----
+committed cluster, LIMIT 70: rows returned 70, same as exact 1
+committed cluster, LIMIT 10: rows returned 10, same as exact 1
+invariant_ok rows=1060
+# ---- (D) cluster, uncommitted, far from the query ----
+uncommitted, other connection: rows returned 10, same as exact 1
+invariant_ok rows=1000
+# ---- (E) cluster, seen by its own transaction ----
+own transaction, LIMIT 10: rows returned 10, same as exact 1
+invariant_ok rows=1000

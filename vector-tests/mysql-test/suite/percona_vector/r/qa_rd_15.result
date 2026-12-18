@@ -1,0 +1,40 @@
+#
+# RD-15 (N6): search is deterministic, build is not.
+# Same ANN query twice: identical. After an index replace or a dump and
+# reload the top-1 is stable and only the tail may differ.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+Warnings:
+Note	1305	PROCEDURE test.vq_check_ascending does not exist
+Warnings:
+Note	1305	PROCEDURE test.vq_fill_random does not exist
+CALL vq_fill_random(2000, 8, 23);
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SET @vq_q = STRING_TO_VECTOR('[10,20,30,40,50,60,70,80]');
+same_graph_identical: 1
+# From another session too.
+SET @vq_q = STRING_TO_VECTOR('[10,20,30,40,50,60,70,80]');
+other_session_identical: 1
+# After a restart (the graph is reloaded from the aux, same graph).
+# restart
+SET @vq_q = STRING_TO_VECTOR('[10,20,30,40,50,60,70,80]');
+after_restart_identical: 1
+# Replace the index (a new, differently-random graph).
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 4);
+after_rebuild_top1_stable: 1
+after_rebuild_top20_overlap_ge_16: 1
+# Dump and reload.
+DROP TABLE t1;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(8) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=4, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+after_reload_top1_stable: 1
+DROP TABLE t1;

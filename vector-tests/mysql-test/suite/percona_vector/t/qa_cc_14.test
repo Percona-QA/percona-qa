@@ -1,0 +1,83 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CC-14 (v8): a snapshot older than the vector index.
+--echo # con1: START TRANSACTION WITH CONSISTENT SNAPSHOT. con2: DELETE a row,
+--echo # then ADD / replace the vector index. con1: ANN query - refused with
+--echo # ER_TABLE_DEF_CHANGED (v7 silently left the deleted row out); with
+--echo # IGNORE INDEX (vk) it still returns the snapshot's rows.
+--echo #
+CREATE TABLE t (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT);
+INSERT INTO t VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1), (2, STRING_TO_VECTOR('[2,0,0,0]'), 2),
+                     (3, STRING_TO_VECTOR('[30,0,0,0]'), 3), (4, STRING_TO_VECTOR('[40,0,0,0]'), 4),
+                     (5, STRING_TO_VECTOR('[50,0,0,0]'), 5), (6, STRING_TO_VECTOR('[60,0,0,0]'), 6),
+                     (7, STRING_TO_VECTOR('[70,0,0,0]'), 7), (8, STRING_TO_VECTOR('[80,0,0,0]'), 8);
+ANALYZE TABLE t;
+--echo # ---- first ADD after the snapshot ----
+--connect (con1, localhost, root,,)
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+--connection default
+DELETE FROM t WHERE id = 1;
+ALTER TABLE t ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--connection con1
+--error ER_TABLE_DEF_CHANGED
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # The first ADD rebuilt the table, so the exact path is refused too
+--echo # (upstream behaviour for any rebuild newer than the snapshot).
+--error 0,ER_TABLE_DEF_CHANGED
+SELECT id FROM t IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_TABLE_DEF_CHANGED
+SELECT id FROM t ORDER BY id;
+--echo # got: $mysql_errname ($mysql_errno)
+COMMIT;
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # ---- replacing the index after the snapshot ----
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+--connection default
+DELETE FROM t WHERE id = 2;
+ALTER TABLE t DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+--connection con1
+--error ER_TABLE_DEF_CHANGED
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT id FROM t IGNORE INDEX (vk2) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT id FROM t IGNORE INDEX (vk2) ORDER BY id;
+COMMIT;
+--echo # ---- the same with a snapshot opened by a first read ----
+--echo # (of another table: a read of t would hold t's metadata lock until
+--echo # COMMIT and the ALTER below would wait for it)
+--connection default
+CREATE TABLE t_other (id INT PRIMARY KEY);
+INSERT INTO t_other VALUES (1);
+--connection con1
+BEGIN;
+SELECT COUNT(*) FROM t_other;
+--connection default
+DELETE FROM t WHERE id = 3;
+ALTER TABLE t DROP KEY vk2, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--connection con1
+--error ER_TABLE_DEF_CHANGED
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+ROLLBACK;
+--echo # A snapshot taken after the ALTER uses the index normally.
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+COMMIT;
+--disconnect con1
+--connection default
+DROP TABLE t, t_other;

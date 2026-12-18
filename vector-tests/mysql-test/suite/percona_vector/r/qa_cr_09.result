@@ -1,0 +1,135 @@
+#
+# CR-09: crash during ALTER ... ADD VECTOR INDEX, ALGORITHM=COPY.
+# Early, mid-copy and just before commit. The old table is intact; no
+# leftover aux or #sql files after recovery; the DDL log is clean.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+# ---- 1. early: table opened, nothing copied yet ----
+SET DEBUG_SYNC = 'alter_opened_table SIGNAL at_crash WAIT_FOR never_comes';
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+# ---- 2. mid-copy: killed while "copy to tmp table" runs ----
+# (COPY writes the aux through the DML path, row by row, so it is slow
+# enough to catch in progress.)
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+# Kill and restart
+Got one of the listed errors
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+# ---- 3. end: after the last row, before the ALTER commits ----
+SET SESSION debug = '+d,crash_copy_before_commit';
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+ERROR HY000: Lost connection to MySQL server during query
+# restart
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+# ---- 4. after the copy, lock upgraded for the switch ----
+SET DEBUG_SYNC = 'alter_table_copy_after_lock_upgrade SIGNAL at_crash WAIT_FOR never_comes';
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+# ---- 5. just before the result table is renamed into place ----
+SET DEBUG_SYNC = 'alter_table_before_rename_result_table SIGNAL at_crash WAIT_FOR never_comes';
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+# The same ALTER now completes.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+invariant_ok rows=300
+self_top1_within_tolerance: 1
+DROP TABLE t1;

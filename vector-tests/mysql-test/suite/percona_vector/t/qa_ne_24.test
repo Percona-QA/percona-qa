@@ -1,0 +1,142 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-24 (new): innodb_hnsw_max_memory is one limit for the whole server.
+--echo # Tables a and b have graphs of about the same size; LB = b's graph.
+--echo # A rebuild of b with its graph loaded needs about 2 LB (NE-22).
+--echo #   (1) a and b loaded, limit 2.5 LB: enough for b alone, but a's
+--echo #       graph is charged too (LA + 2 LB > 2.5 LB), so ALTER TABLE b
+--echo #       FORCE is refused with ER_CAPACITY_EXCEEDED, both tables unchanged;
+--echo #   (2) a and b loaded, limit = memory in use + 1.5 LB: succeeds;
+--echo #   (3) control: after a restart only b loaded, limit 2.5 LB: succeeds.
+--echo # REVIEW: if (1) succeeds, other tables' graphs are not charged against
+--echo # the limit (the limit would then be per index, not per server).
+--echo # Memory per step goes to var/log/qa_ne24_memory.log.
+--echo #
+--let $vq_log = $MYSQLTEST_VARDIR/log/qa_ne24_memory.log
+--let $vq_mem_q = SELECT IFNULL((SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_hnsw_memory_used'), -1)
+--let $vq_m0 = `$vq_mem_q`
+if ($vq_m0 == -1)
+{
+  --skip Needs the status variable Innodb_hnsw_memory_used
+}
+CREATE TABLE a (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+                VECTOR KEY vk (v) TYPE hnsw (M = 16));
+CREATE TABLE b (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+                VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_dim = 64
+--let $vq_rows = 2000
+--let $vq_table = a
+--source ../include/qa_fill.inc
+--let $vq_table = b
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--let $vq_warm_a = SELECT COUNT(*) FROM (SELECT id FROM a FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1000', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 2000) x
+--let $vq_warm_b = SELECT COUNT(*) FROM (SELECT id FROM b FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1000', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 2000) x
+--let $vq_checksum_a = query_get_value(CHECKSUM TABLE a, Checksum, 1)
+--let $vq_checksum_b = query_get_value(CHECKSUM TABLE b, Checksum, 1)
+
+--echo # Measure: restart, load b only (LB), then a (LA).
+--source include/restart_mysqld.inc
+--disable_query_log
+--disable_result_log
+eval $vq_warm_b;
+--let $vq_lb = `$vq_mem_q`
+eval $vq_warm_a;
+--enable_result_log
+--let $vq_both = `$vq_mem_q`
+--let $vq_la = `SELECT $vq_both - $vq_lb`
+--let $vq_ok = `SELECT $vq_lb > 0 AND $vq_la > 0.5 * $vq_lb`
+--echo both graphs measured, a at least half of b: $vq_ok
+--exec echo "qa_ne_24: LB $vq_lb, LA $vq_la, both loaded $vq_both" >> $vq_log
+--enable_query_log
+
+--echo # ==== (1) a and b loaded, limit 2.5 LB ====
+--disable_query_log
+--let $vq_cap = `SELECT FLOOR($vq_lb * 2.5)`
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+--disable_result_log
+--error 0,ER_CAPACITY_EXCEEDED
+ALTER TABLE b FORCE;
+--enable_result_log
+--disable_query_log
+--let $vq_err = $mysql_errname
+--let $vq_after = `$vq_mem_q`
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+--echo result: $vq_res
+--let $vq_same = query_get_value(CHECKSUM TABLE b, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_same' = '$vq_checksum_b'`
+--echo table b data unchanged: $vq_ok
+--let $vq_ok = `SELECT $vq_after = $vq_both`
+--echo graph memory unchanged (both graphs still loaded): $vq_ok
+--exec echo "qa_ne_24 (1) limit 2.5 x LB = $vq_cap: result $vq_res, memory after $vq_after" >> $vq_log
+--enable_query_log
+
+--echo # ==== (2) a and b loaded, limit = memory in use + 1.5 LB ====
+--disable_query_log
+--let $vq_now = `$vq_mem_q`
+--let $vq_cap = `SELECT $vq_now + FLOOR($vq_lb * 1.5)`
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+--disable_result_log
+--error 0,ER_CAPACITY_EXCEEDED
+ALTER TABLE b FORCE;
+--enable_result_log
+--disable_query_log
+--let $vq_err = $mysql_errname
+--let $vq_after = `$vq_mem_q`
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+--echo result: $vq_res
+--exec echo "qa_ne_24 (2) limit $vq_now + 1.5 x LB = $vq_cap: result $vq_res, memory after $vq_after" >> $vq_log
+--enable_query_log
+
+--echo # ==== (3) control: after a restart only b loaded, limit 2.5 LB ====
+--source include/restart_mysqld.inc
+--disable_query_log
+--disable_result_log
+eval $vq_warm_b;
+--enable_result_log
+--let $vq_lb = `$vq_mem_q`
+--let $vq_cap = `SELECT FLOOR($vq_lb * 2.5)`
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+--disable_result_log
+--error 0,ER_CAPACITY_EXCEEDED
+ALTER TABLE b FORCE;
+--enable_result_log
+--disable_query_log
+--let $vq_err = $mysql_errname
+--let $vq_after = `$vq_mem_q`
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--let $vq_res = `SELECT IF('$vq_err' = '', 'ok', '$vq_err')`
+--echo result: $vq_res
+--exec echo "qa_ne_24 (3) b only, LB $vq_lb, limit $vq_cap: result $vq_res, memory after $vq_after" >> $vq_log
+--let $vq_same = query_get_value(CHECKSUM TABLE a, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_same' = '$vq_checksum_a'`
+--echo table a data unchanged: $vq_ok
+--enable_query_log
+--let $vq_tn = test/a
+--let $vq_table = a
+--source ../include/qa_invariant.inc
+--let $vq_tn = test/b
+--let $vq_table = b
+--source ../include/qa_invariant.inc
+DROP TABLE a, b;

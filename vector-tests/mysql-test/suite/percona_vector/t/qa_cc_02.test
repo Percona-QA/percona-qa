@@ -1,0 +1,115 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # CC-02 (F9): aux lock-wait timeout.
+--echo # A graph write waits on a lock held by another writer's aux
+--echo # sub-transaction, with innodb_lock_wait_timeout=1: the statement fails
+--echo # with ER_LOCK_WAIT_TIMEOUT, the base row is rolled back, the graph is
+--echo # unchanged and not corrupt, and a retry succeeds.
+--echo #
+--echo # The branch has no sync point inside the aux sub-transaction yet
+--echo # (README: 'vec_aux_after_node_insert' requested). This test holds the
+--echo # graph writer at 'vec_id_record_committed' and a PK lock at the base
+--echo # level, which covers the base half; the aux half runs when the hook
+--echo # exists by setting the variable vq_aux_hold_point.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+
+--echo # ---- base-level lock wait during a vector UPDATE ----
+--connect (blocker, localhost, root,,)
+BEGIN;
+SELECT id FROM t1 WHERE id = 5 FOR UPDATE;
+--connection default
+SET SESSION innodb_lock_wait_timeout = 1;
+--error ER_LOCK_WAIT_TIMEOUT
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+--error ER_LOCK_WAIT_TIMEOUT
+UPDATE t1 SET id = 55 WHERE id = 5;
+--echo # A gap lock blocks an INSERT.
+--connection blocker
+SELECT id FROM t1 WHERE id BETWEEN 100 AND 200 FOR UPDATE;
+--connection default
+--error ER_LOCK_WAIT_TIMEOUT
+INSERT INTO t1 VALUES (150, STRING_TO_VECTOR('[150,0,0,0]'));
+--connection blocker
+ROLLBACK;
+--connection default
+SET SESSION innodb_lock_wait_timeout = DEFAULT;
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (5, 55, 150) ORDER BY id;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+--echo # Retries succeed.
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+INSERT INTO t1 VALUES (150, STRING_TO_VECTOR('[150,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[150,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # ---- two graph writers, one parked mid-write ----
+--connect (w1, localhost, root,,)
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL w1_parked WAIT_FOR w1_go';
+--send INSERT INTO t1 VALUES (300, STRING_TO_VECTOR('[10.5,0,0,0]'))
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR w1_parked';
+SET SESSION innodb_lock_wait_timeout = 1;
+--echo # REVIEW: a neighbour write that meets w1's aux locks times out, or
+--echo # (with the label assigned but no aux write yet) succeeds.
+--error 0,ER_LOCK_WAIT_TIMEOUT
+INSERT INTO t1 VALUES (301, STRING_TO_VECTOR('[10.6,0,0,0]'));
+--echo # got: $mysql_errname ($mysql_errno)
+SET SESSION innodb_lock_wait_timeout = DEFAULT;
+SET DEBUG_SYNC = 'now SIGNAL w1_go';
+--connection w1
+--reap
+--disconnect w1
+--connection default
+SET DEBUG_SYNC = 'RESET';
+INSERT IGNORE INTO t1 VALUES (301, STRING_TO_VECTOR('[10.6,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+if ($vq_aux_hold_point)
+{
+  --echo # ---- aux-row lock held inside a sub-transaction ----
+  --connect (w1, localhost, root,,)
+  eval SET DEBUG_SYNC = '$vq_aux_hold_point SIGNAL w1_parked WAIT_FOR w1_go';
+  --send INSERT INTO t1 VALUES (400, STRING_TO_VECTOR('[11.5,0,0,0]'))
+  --connection default
+  SET DEBUG_SYNC = 'now WAIT_FOR w1_parked';
+  SET SESSION innodb_lock_wait_timeout = 1;
+  --error ER_LOCK_WAIT_TIMEOUT
+  INSERT INTO t1 VALUES (401, STRING_TO_VECTOR('[11.6,0,0,0]'));
+  SET SESSION innodb_lock_wait_timeout = DEFAULT;
+  SELECT COUNT(*) FROM t1 WHERE id = 401;
+  SET DEBUG_SYNC = 'now SIGNAL w1_go';
+  --connection w1
+  --reap
+  --disconnect w1
+  --connection default
+  SET DEBUG_SYNC = 'RESET';
+  INSERT INTO t1 VALUES (401, STRING_TO_VECTOR('[11.6,0,0,0]'));
+}
+--disconnect blocker
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+DROP TABLE t1;

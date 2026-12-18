@@ -1,0 +1,97 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-03: memory cap during ADD VECTOR INDEX (COPY and INPLACE).
+--echo # The ALTER fails, the index is not created, no aux is left behind. v8
+--echo # parallel build: exactly one ER_CAPACITY_EXCEEDED condition, no generic
+--echo # "check ulimit" error.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL);
+--let $vq_dim = 8
+--let $vq_rows = 3000
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 65536;
+--let $vq_algo_n = 4
+while ($vq_algo_n)
+{
+  if ($vq_algo_n == 4)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE
+  }
+  if ($vq_algo_n == 3)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY
+  }
+  if ($vq_algo_n == 2)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8)
+  }
+  if ($vq_algo_n == 1)
+  {
+    --let $vq_stmt = CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8)
+  }
+  --echo # $vq_stmt
+  --error ER_CAPACITY_EXCEEDED
+  eval $vq_stmt;
+  SHOW WARNINGS;
+  SHOW CREATE TABLE t1;
+  --source ../include/qa_ncols.inc
+  --source ../include/qa_aux.inc
+  --source ../include/qa_files.inc
+  --dec $vq_algo_n
+}
+--echo # Parallel build: more threads, still one condition.
+SET SESSION innodb_parallel_read_threads = 8;
+SET SESSION innodb_ddl_threads = 8;
+--error ER_CAPACITY_EXCEEDED
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+SHOW WARNINGS;
+SET SESSION innodb_parallel_read_threads = DEFAULT;
+SET SESSION innodb_ddl_threads = DEFAULT;
+--echo # Replacing an existing index under the cap keeps the old one.
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--echo # The build is parallel, so which row gets which label varies: compare
+--echo # the label -> row pairs before and after the refused replace.
+--let $vq_dump_prev =
+--source ../include/qa_dump_same.inc
+SET GLOBAL innodb_hnsw_max_memory = 65536;
+--error ER_CAPACITY_EXCEEDED
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+SHOW CREATE TABLE t1;
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+--source ../include/qa_dump_same.inc
+--echo # The table is unchanged and the build now succeeds.
+--let $vq_now = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_now' = '$vq_checksum'`
+--echo table_unchanged: $vq_ok
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+--source ../include/qa_invariant.inc
+--echo # The error log has no "ulimit" message.
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_ne_03
+--let $assert_select = ulimit
+--let $assert_count = 0
+--let $assert_text = No generic out-of-memory / ulimit error
+--source include/assert_grep.inc
+DROP TABLE t1;

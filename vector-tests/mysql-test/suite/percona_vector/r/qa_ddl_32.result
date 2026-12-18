@@ -1,0 +1,135 @@
+#
+# DDL-32: DISCARD TABLESPACE and a restart (developer request on CR-21).
+# (a) DISCARD on a table with a vector index is refused (DDL-23). The
+#     refusal must change nothing: base and aux .ibd files stay, the
+#     tablespaces stay "normal", labels and graph unchanged, ANN works,
+#     before and after a restart.
+# (b) After the last DROP INDEX the aux is gone and DISCARD works. A
+#     restart with the table discarded must not crash or recreate an aux;
+#     ADD VECTOR INDEX stays refused until IMPORT; then the index can be
+#     added and ANN works.
+# (c) A discarded ordinary table next to a vector table across a restart.
+#
+# ==== (a) DISCARD refused on a table with a vector index ====
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+vec_aux_dump: count=31 max_id=30
+# Files before.
+t1.ibd
+percona_vec_hnsw_<TID>_<IID>.ibd
+ALTER TABLE t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `test/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+# Under LOCK TABLES as well.
+LOCK TABLES t1 WRITE;
+ALTER TABLE t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `test/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+UNLOCK TABLES;
+# Nothing changed: files, tablespace state, labels, graph.
+t1.ibd
+percona_vec_hnsw_<TID>_<IID>.ibd
+SELECT name, state FROM information_schema.innodb_tablespaces
+WHERE name = 'test/t1' OR name LIKE 'test/percona\\_vec\\_hnsw\\_%' ORDER BY name;
+name	state
+test/percona_vec_hnsw_<TID>_<IID>	normal
+test/t1	normal
+vec_aux_dump: count=31 max_id=30
+label_pk_pairs_unchanged: 1
+invariant_ok rows=30
+self_top1_within_tolerance: 1
+# The same after a restart.
+# restart
+t1.ibd
+percona_vec_hnsw_<TID>_<IID>.ibd
+SELECT name, state FROM information_schema.innodb_tablespaces
+WHERE name = 'test/t1' OR name LIKE 'test/percona\\_vec\\_hnsw\\_%' ORDER BY name;
+name	state
+test/percona_vec_hnsw_<TID>_<IID>	normal
+test/t1	normal
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+vec_aux_dump: count=31 max_id=30
+label_pk_pairs_unchanged: 1
+invariant_ok rows=30
+self_top1_within_tolerance: 1
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+100
+DELETE FROM t1 WHERE id = 100;
+# ==== (b) DISCARD after the last DROP INDEX, then a restart ====
+ALTER TABLE t1 DROP INDEX vk;
+# The aux is gone with the index.
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+# Base .ibd removed, no aux.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR HY000: Tablespace is discarded for table, 'test/t1'
+# Restart with the table discarded.
+# restart
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+Warnings:
+Warning	1814	InnoDB: Tablespace is discarded for table, 't1'
+SELECT COUNT(*) FROM t1;
+ERROR HY000: Tablespace is discarded for table, 't1'
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ERROR HY000: Tablespace is discarded for table, 't1'
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR HY000: Tablespace is discarded for table, 'test/t1'
+# Still no aux, nothing half-created by the refused ADD.
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT name, state FROM information_schema.innodb_tablespaces
+WHERE name = 'test/t1' OR name LIKE 'test/percona\\_vec\\_hnsw\\_%' ORDER BY name;
+name	state
+test/t1	discarded
+# Listing queries do not crash.
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SHOW TABLE STATUS FROM test;
+# IMPORT, then the index comes back.
+ALTER TABLE t1 IMPORT TABLESPACE;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+30
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+percona_vec_hnsw_<TID>_<IID>.ibd
+invariant_ok rows=30
+self_top1_within_tolerance: 1
+# restart
+self_top1_within_tolerance: 1
+ALTER TABLE t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `test/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+# ==== (c) a discarded ordinary table next to a vector table ====
+CREATE TABLE t2 (id INT PRIMARY KEY, c INT);
+INSERT INTO t2 VALUES (1, 1);
+ALTER TABLE t2 DISCARD TABLESPACE;
+# restart
+SELECT * FROM t2;
+ERROR HY000: Tablespace is discarded for table, 't2'
+self_top1_within_tolerance: 1
+percona_vec_hnsw_<TID>_<IID>.ibd
+DROP TABLE t2;
+DROP TABLE t1;
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0

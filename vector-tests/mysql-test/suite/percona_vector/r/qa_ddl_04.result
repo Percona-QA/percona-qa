@@ -1,0 +1,95 @@
+#
+# DDL-04: parameter and metric refusals (updated for PS-11612, PS-11618).
+#
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE no_such_type);
+ERROR HY000: The index type no_such_type is not supported for vector indexes.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (bogus = 1));
+ERROR HY000: Illegal index construction parameter: bogus.
+# ef_construction is settable since PS-11612 (1..4096); bounds are in
+# qa_ps11612. max_elements is still refused.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (ef_construction = 400));
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `v` (`v`) USING `hnsw` (`M`=25, `ef_construction`=400, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tp;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (max_elements = 5));
+ERROR HY000: Illegal index construction parameter: max_elements.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = nosuchmetric));
+ERROR HY000: Illegal index construction parameter value: nosuchmetric.
+# EUCLIDEAN and COSINE can be built (COSINE since PS-11618); other
+# metrics are refused.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = cosine));
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `v` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`cosine`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tp;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = dot));
+ERROR 42000: This version of MySQL doesn't yet support 'HNSW indexes on anything but the EUCLIDEAN or COSINE metric'
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = manhattan));
+ERROR 42000: This version of MySQL doesn't yet support 'HNSW indexes on anything but the EUCLIDEAN or COSINE metric'
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = euclidean_squared));
+ERROR 42000: This version of MySQL doesn't yet support 'HNSW indexes on anything but the EUCLIDEAN or COSINE metric'
+# Keys, the type token and the metric value are case-insensitive.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = Euclidean));
+DROP TABLE tp;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE HNSW (METRIC = EUCLIDEAN));
+DROP TABLE tp;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE Hnsw (m = 6, metric = euclidean));
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `v` (`v`) USING `Hnsw` (`M`=6, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tp;
+# The same through ALTER and CREATE VECTOR INDEX.
+CREATE TABLE t0 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (metric = cosine);
+ALTER TABLE t0 DROP INDEX vk;
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (metric = dot);
+ERROR 42000: This version of MySQL doesn't yet support 'HNSW indexes on anything but the EUCLIDEAN or COSINE metric'
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (ef_construction = 400);
+ALTER TABLE t0 DROP INDEX vk;
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (ef_runtime = 10);
+ERROR HY000: Illegal index construction parameter: ef_runtime.
+CREATE VECTOR INDEX vk ON t0 (v) TYPE no_such_type;
+ERROR HY000: The index type no_such_type is not supported for vector indexes.
+DROP TABLE t0;
+# A repeated option is refused (PS-11588, fixed), whatever its case,
+# in CREATE TABLE, CREATE INDEX and ALTER TABLE ... ADD.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (M = 8, M = 16));
+ERROR HY000: Duplicate index construction parameter: M.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (m = 16, M = 8));
+ERROR HY000: Duplicate index construction parameter: M.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (m = 8, M = 16));
+ERROR HY000: Duplicate index construction parameter: M.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = cosine, metric = euclidean));
+ERROR HY000: Duplicate index construction parameter: metric.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (ef_construction = 100, EF_CONSTRUCTION = 100));
+ERROR HY000: Duplicate index construction parameter: EF_CONSTRUCTION.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+CREATE VECTOR INDEX vk ON tp (v) TYPE hnsw (M = 8, m = 8);
+ERROR HY000: Duplicate index construction parameter: m.
+ALTER TABLE tp ADD VECTOR KEY vk (v) TYPE hnsw (Metric = cosine, metric = COSINE);
+ERROR HY000: Duplicate index construction parameter: metric.
+# Nothing was created by the refused statements.
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tp;

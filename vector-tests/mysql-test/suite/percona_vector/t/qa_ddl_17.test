@@ -1,0 +1,104 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-17: a vector index beside FULLTEXT, SPATIAL and secondary indexes.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+--echo # ---- FULLTEXT + VECTOR: both hidden columns coexist ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 d VARCHAR(40), FULLTEXT KEY fd (d),
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+UPDATE t1 SET d = CONCAT('doc', id, ' common');
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_ncols.inc
+--source ../include/qa_aux.inc
+SELECT COUNT(*) FROM t1 WHERE MATCH(d) AGAINST ('common');
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('doc42');
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--echo # Drop FULLTEXT first, then VECTOR; then the reverse order.
+ALTER TABLE t1 DROP KEY fd;
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_verify.inc
+ALTER TABLE t1 DROP KEY vk;
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_ncols.inc
+DROP TABLE t1;
+
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 d VARCHAR(40), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+UPDATE t1 SET d = CONCAT('doc', id, ' common');
+ALTER TABLE t1 ADD FULLTEXT KEY fd (d);
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_dump.inc
+ALTER TABLE t1 DROP KEY vk;
+--source ../include/qa_hidden_col.inc
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('doc42');
+--source include/restart_mysqld.inc
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('doc42');
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- SPATIAL + VECTOR ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 p POINT NOT NULL SRID 0, SPATIAL KEY sp (p),
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), ST_SRID(POINT(n, n), 0) FROM seq;
+--let $vq_rows = 100
+SELECT COUNT(*) FROM t1 WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'), p);
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--echo # A surviving SPATIAL index makes the last DROP refuse LOCK=NONE.
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=SHARED;
+--source ../include/qa_ncols.inc
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_verify.inc
+ALTER TABLE t1 DROP KEY sp;
+--source ../include/qa_verify.inc
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- secondary indexes + VECTOR ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 c INT, s VARCHAR(20), KEY kc (c), UNIQUE KEY us (s),
+                 KEY kcs (c, s), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+UPDATE t1 SET c = id % 10, s = CONCAT('s', id);
+SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c = 3;
+SELECT id FROM t1 WHERE s = 's77';
+--echo # Vector query with a filter on an indexed column.
+SELECT id FROM t1 WHERE c = 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ALTER TABLE t1 DROP KEY kc, ADD KEY kc2 (c), ALGORITHM=INPLACE;
+--source ../include/qa_dump.inc
+ALTER TABLE t1 DROP KEY us, DROP KEY kcs;
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+CHECK TABLE t1;
+DROP TABLE t1;

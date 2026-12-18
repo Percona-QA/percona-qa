@@ -1,0 +1,68 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # RD-15 (N6): search is deterministic, build is not.
+--echo # Same ANN query twice: identical. After an index replace or a dump and
+--echo # reload the top-1 is stable and only the tail may differ.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--source ../include/qa_procs.inc
+CALL vq_fill_random(2000, 8, 23);
+ANALYZE TABLE t1;
+SET @vq_q = STRING_TO_VECTOR('[10,20,30,40,50,60,70,80]');
+--let $vq_r1 = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20) d`
+--let $vq_r2 = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20) d`
+--let $vq_same = `SELECT '$vq_r1' = '$vq_r2'`
+--echo same_graph_identical: $vq_same
+--echo # From another session too.
+--connect (con1, localhost, root,,)
+SET @vq_q = STRING_TO_VECTOR('[10,20,30,40,50,60,70,80]');
+--let $vq_r3 = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20) d`
+--disconnect con1
+--connection default
+--let $vq_same = `SELECT '$vq_r1' = '$vq_r3'`
+--echo other_session_identical: $vq_same
+--echo # After a restart (the graph is reloaded from the aux, same graph).
+--source include/restart_mysqld.inc
+SET @vq_q = STRING_TO_VECTOR('[10,20,30,40,50,60,70,80]');
+--let $vq_r4 = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20) d`
+--let $vq_same = `SELECT '$vq_r1' = '$vq_r4'`
+--echo after_restart_identical: $vq_same
+--let $vq_top1 = `SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+--echo # Replace the index (a new, differently-random graph).
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 4);
+--let $vq_r5 = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20) d`
+--let $vq_t5 = `SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+--let $vq_ok = `SELECT $vq_t5 = $vq_top1`
+--echo after_rebuild_top1_stable: $vq_ok
+--let $vq_ov = `SELECT COUNT(*) FROM JSON_TABLE(CONCAT('[', '$vq_r1', ']'), '$[*]' COLUMNS (x INT PATH '$')) a JOIN JSON_TABLE(CONCAT('[', '$vq_r5', ']'), '$[*]' COLUMNS (y INT PATH '$')) b ON a.x = b.y`
+--let $vq_ok = `SELECT $vq_ov >= 16`
+--echo after_rebuild_top20_overlap_ge_16: $vq_ok
+--echo # Dump and reload.
+--let $vq_dump = $MYSQLTEST_VARDIR/tmp/vq_rd15.sql
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --hex-blob test t1 > $vq_dump
+DROP TABLE t1;
+--exec $MYSQL test < $vq_dump
+--remove_file $vq_dump
+SHOW CREATE TABLE t1;
+--let $vq_t6 = `SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+--let $vq_ok = `SELECT $vq_t6 = $vq_top1`
+--echo after_reload_top1_stable: $vq_ok
+--source ../include/qa_procs_drop.inc
+DROP TABLE t1;

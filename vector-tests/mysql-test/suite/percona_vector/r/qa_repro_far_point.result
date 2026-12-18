@@ -1,0 +1,41 @@
+#
+# Repro (qa_ddl_28, qa_cr_14; compare PS-11888): rows on [1..1002,0,0,0],
+# and row 2 moved far away to [5000,0,0,0]. An index built by
+# ALTER ... ADD VECTOR KEY usually does not return row 2 for [5000],
+# and leaves a few other rows unreachable too (9.7, 4 Nov: row 2 missed
+# in 8 of 9 builds, 1-9 unfindable rows per build). The same rows
+# inserted into an existing index are all found.
+#   (1) DDL-28's rows and DML, then ADD VECTOR KEY (M = 8);
+#   (2) only row 2 moved, then ADD (M = 8);
+#   (3) as (2) with M = 16;
+#   (4) as (2) with innodb_parallel_read_threads = 1 (one build thread);
+#   (5) as (2) with ALGORITHM=COPY (every row through the INSERT path);
+#   (6) index first, then the UPDATE (DML path; DDL-28's control);
+#   (7) UPDATE of row 2 to [5000] during an online DROP, old index;
+#   (8) as (7) but to [500.5] (between rows 500 and 501, not far).
+# Each case also asks again with innodb_hnsw_ef_search = 1000.
+# Expected everywhere: the index returns 2, like the exact path, and
+# every row is top-1 for its own vector (unfindable_rows: 0).
+#
+(1) DDL-28's rows and DML, then ADD VECTOR KEY: nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+unfindable_rows: 0
+(2) row 2 at [5000], then ADD VECTOR KEY (M = 8): nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+unfindable_rows: 0
+(3) row 2 at [5000], then ADD VECTOR KEY (M = 16): nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+unfindable_rows: 0
+(4) as (2), innodb_parallel_read_threads = 1: nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+unfindable_rows: 0
+(5) as (2), ALGORITHM=COPY: nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+unfindable_rows: 0
+(6) index first, then UPDATE row 2 to [5000]: nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+unfindable_rows: 0
+(7) UPDATE row 2 to [5000] during an online DROP, old index: nearest to [5000,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2
+(8) UPDATE row 2 to [500.5] during an online DROP, old index: nearest to [500.5,0,0,0]: index 2, exact 2
+with innodb_hnsw_ef_search = 1000: index 2

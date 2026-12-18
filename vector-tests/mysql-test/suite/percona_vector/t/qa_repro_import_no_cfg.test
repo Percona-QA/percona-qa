@@ -1,0 +1,81 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+#
+# Repro (PS-12165): crash on the next open of a table from another
+# connection after ALTER TABLE ... IMPORT TABLESPACE is refused because the
+# .cfg is missing.
+#
+# A general InnoDB bug (also in Percona Server 8.4.11-11 and 9.7.1-1; the
+# upstream report is linked from PS-12165), kept here because vector-indexed
+# tables always reach it: their .ibd carries the hidden column
+# percona_vec_aux_id, so it never matches a target table the user can create,
+# and DISCARD is refused while the target has the vector index. With the
+# .cfg present, vector tables are refused cleanly (1808 "IMPORT TABLESPACE is
+# not supported for such tables", qa_rb_11).
+#
+# The exported .ibd has one more column than the target table, so IMPORT is
+# refused with ER_TABLE_SCHEMA_MISMATCH (1808). A new connection that then
+# opens the table (SHOW CREATE TABLE) hits
+#   Assertion failure: dict0dict.cc:1892: table->get_ref_count() == 0
+#   dict_table_remove_from_cache_low <- ha_innobase::open
+# The same statement in the importing session does not crash.
+# Expected: the IMPORT is refused and the table stays usable and droppable
+# from any connection. Listed in known_failures.txt; once fixed, run it with
+# --record and remove the line.
+#
+--source include/not_valgrind.inc
+
+call mtr.add_suppression("Apparent corruption in space");
+call mtr.add_suppression("In page .* of index");
+call mtr.add_suppression("Summed data size");
+call mtr.add_suppression("Index root in InnoDB");
+
+let $datadir = `SELECT @@datadir`;
+
+--echo # Source table: one column more than the target
+CREATE TABLE t_src (id BIGINT UNSIGNED PRIMARY KEY, v VARBINARY(16) NOT NULL, c INT,
+                    extra BIGINT UNSIGNED NOT NULL DEFAULT 7);
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO t_src (id, v, c)
+  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+  SELECT i, RANDOM_BYTES(16), i FROM n;
+
+--echo # Target table without the extra column, tablespace discarded
+CREATE TABLE t_dst (id BIGINT UNSIGNED PRIMARY KEY, v VARBINARY(16) NOT NULL, c INT);
+ALTER TABLE t_dst DISCARD TABLESPACE;
+
+--echo # Export: copy only the .ibd, not the .cfg
+FLUSH TABLES t_src FOR EXPORT;
+--copy_file $datadir/test/t_src.ibd $datadir/test/t_dst.ibd
+UNLOCK TABLES;
+
+--echo # Connection 1: IMPORT is refused (no .cfg, schema mismatch)
+--connect (con_imp,localhost,root,,test)
+--error ER_TABLE_SCHEMA_MISMATCH
+ALTER TABLE t_dst IMPORT TABLESPACE;
+--disconnect con_imp
+
+--echo # Connection 2: the next open of the table
+--connect (con_show,localhost,root,,test)
+SHOW CREATE TABLE t_dst;
+--disconnect con_show
+
+--connection default
+DROP TABLE t_dst;
+--echo # The copied .ibd is not removed by DROP TABLE of a discarded table
+--remove_files_wildcard $datadir/test t_dst.ibd
+DROP TABLE t_src;

@@ -1,0 +1,118 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-19 (new, spec section 21): a failed aux drop leaves an orphan.
+--echo # vec_aux_drop_force_error / vec_aux_dd_drop_force_error on DROP INDEX
+--echo # and on the index replace: warning 1088 "Failed to drop the auxiliary
+--echo # table ... may require manual cleanup" plus an error-log line. The index
+--echo # is gone and the orphan aux is visible. Whether DROP TABLE, DROP DATABASE
+--echo # and a restart clean it up is recorded; no query that lists tables may
+--echo # crash.
+--echo #
+--disable_query_log
+call mtr.add_suppression("Failed to drop vector aux table .*percona_vec_hnsw_");
+call mtr.add_suppression("Tablespace .*percona_vec_hnsw_.* is missing");
+call mtr.add_suppression("percona_vec_hnsw_");
+--enable_query_log
+--let $vq_n = 4
+while ($vq_n)
+{
+  if ($vq_n == 4)
+  {
+    --let $vq_hook = vec_aux_drop_force_error
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_hook = vec_aux_drop_force_error
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8)
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_hook = vec_aux_dd_drop_force_error
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_hook = vec_aux_dd_drop_force_error
+    --let $vq_stmt = DROP TABLE t1
+  }
+  --echo # ---- $vq_hook on: $vq_stmt ----
+  CREATE DATABASE db1;
+  USE db1;
+  CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                   VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+  eval SET SESSION debug = '+d,$vq_hook';
+  --replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+  eval $vq_stmt;
+  --replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+  SHOW WARNINGS;
+  eval SET SESSION debug = '-d,$vq_hook';
+  --error 0,ER_NO_SUCH_TABLE
+  SHOW CREATE TABLE t1;
+  --echo # got: $mysql_errname ($mysql_errno)
+  --echo # The orphan is visible in InnoDB's dictionary.
+  --replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+  SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'db1/%' ORDER BY name;
+  --echo # Listing queries do not crash.
+  --disable_result_log
+  SELECT * FROM information_schema.tables WHERE table_schema = 'db1';
+  SELECT * FROM information_schema.innodb_tables;
+  SELECT * FROM information_schema.innodb_tablespaces;
+  SELECT * FROM information_schema.innodb_datafiles;
+  SHOW TABLE STATUS FROM db1;
+  --enable_result_log
+  --echo # The table (if still there) works.
+  --disable_result_log
+  --error 0,ER_NO_SUCH_TABLE
+  SELECT * FROM t1;
+  --echo # got: $mysql_errname ($mysql_errno)
+  --enable_result_log
+  --echo # REVIEW: does DROP DATABASE clean up the orphan?
+  USE test;
+  DROP DATABASE db1;
+  --replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+  SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'db1/%' ORDER BY name;
+  --let $vq_datadir = `SELECT @@datadir`
+  --error 0,1
+  --list_files $vq_datadir/db1
+  --echo # got: $mysql_errname ($mysql_errno)
+  --echo # REVIEW: does a restart clean it up?
+  --echo # BUG (vector-mvp, first iteration): DROP DATABASE leaves the orphan
+  --echo # aux and the old table's #sql-ib*.ibd behind; after the restart this
+  --echo # SELECT hits the debug assertion `schema_rec` in
+  --echo # dd::Table_impl::load_foreign_key_parents (via
+  --echo # dd_table_open_on_id). Until fixed the server crashes here.
+  --source include/restart_mysqld.inc
+  --replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+  SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'db1/%' ORDER BY name;
+  --disable_result_log
+  SELECT * FROM information_schema.innodb_tables;
+  --enable_result_log
+  --dec $vq_n
+}
+--echo # The error log names the orphan.
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_ne_19
+--let $assert_select = Failed to drop vector aux table
+--let $assert_match = Failed to drop vector aux table
+--let $assert_count =
+--let $assert_text = Orphan aux drop failures are logged
+--source include/assert_grep.inc
+--source include/force_restart.inc

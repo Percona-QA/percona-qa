@@ -1,0 +1,562 @@
+#
+# DDL-10: replacing a vector index.
+# (a) DROP + ADD under a new name in one ALTER keeps the hidden column,
+#     so rows keep their labels; readers are allowed while it runs, writers
+#     wait (LOCK=SHARED is the most permissive lock with a vector index).
+# (b) Same name and identical definition in one ALTER is a no-op.
+# (c) Separate DROP then ADD: the DROP is the last DROP, so the ADD
+#     relabels from 1.
+#
+# BUG (v8): while the in-place replace is parked, the first statement
+# that opens t1 (a plain SELECT COUNT(*)) logs ERROR MY-012281 "Failed
+# to open vector runtime for index `vk2` ... no matching vector KEY in
+# the table". It is suppressed so the rest of the test runs; the
+# errlog_matches lines count it at each step, so a fix shows up as a
+# changed result.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET v = STRING_TO_VECTOR('[1000,0,0,0]') WHERE id = 3;
+DELETE FROM t1 WHERE id = 7;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=202 max_id=201
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+id=51 base_pk=51 nb=<NB>
+id=52 base_pk=52 nb=<NB>
+id=53 base_pk=53 nb=<NB>
+id=54 base_pk=54 nb=<NB>
+id=55 base_pk=55 nb=<NB>
+id=56 base_pk=56 nb=<NB>
+id=57 base_pk=57 nb=<NB>
+id=58 base_pk=58 nb=<NB>
+id=59 base_pk=59 nb=<NB>
+id=60 base_pk=60 nb=<NB>
+id=61 base_pk=61 nb=<NB>
+id=62 base_pk=62 nb=<NB>
+id=63 base_pk=63 nb=<NB>
+id=64 base_pk=64 nb=<NB>
+id=65 base_pk=65 nb=<NB>
+id=66 base_pk=66 nb=<NB>
+id=67 base_pk=67 nb=<NB>
+id=68 base_pk=68 nb=<NB>
+id=69 base_pk=69 nb=<NB>
+id=70 base_pk=70 nb=<NB>
+id=71 base_pk=71 nb=<NB>
+id=72 base_pk=72 nb=<NB>
+id=73 base_pk=73 nb=<NB>
+id=74 base_pk=74 nb=<NB>
+id=75 base_pk=75 nb=<NB>
+id=76 base_pk=76 nb=<NB>
+id=77 base_pk=77 nb=<NB>
+id=78 base_pk=78 nb=<NB>
+id=79 base_pk=79 nb=<NB>
+id=80 base_pk=80 nb=<NB>
+id=81 base_pk=81 nb=<NB>
+id=82 base_pk=82 nb=<NB>
+id=83 base_pk=83 nb=<NB>
+id=84 base_pk=84 nb=<NB>
+id=85 base_pk=85 nb=<NB>
+id=86 base_pk=86 nb=<NB>
+id=87 base_pk=87 nb=<NB>
+id=88 base_pk=88 nb=<NB>
+id=89 base_pk=89 nb=<NB>
+id=90 base_pk=90 nb=<NB>
+id=91 base_pk=91 nb=<NB>
+id=92 base_pk=92 nb=<NB>
+id=93 base_pk=93 nb=<NB>
+id=94 base_pk=94 nb=<NB>
+id=95 base_pk=95 nb=<NB>
+id=96 base_pk=96 nb=<NB>
+id=97 base_pk=97 nb=<NB>
+id=98 base_pk=98 nb=<NB>
+id=99 base_pk=99 nb=<NB>
+id=100 base_pk=100 nb=<NB>
+id=101 base_pk=101 nb=<NB>
+id=102 base_pk=102 nb=<NB>
+id=103 base_pk=103 nb=<NB>
+id=104 base_pk=104 nb=<NB>
+id=105 base_pk=105 nb=<NB>
+id=106 base_pk=106 nb=<NB>
+id=107 base_pk=107 nb=<NB>
+id=108 base_pk=108 nb=<NB>
+id=109 base_pk=109 nb=<NB>
+id=110 base_pk=110 nb=<NB>
+id=111 base_pk=111 nb=<NB>
+id=112 base_pk=112 nb=<NB>
+id=113 base_pk=113 nb=<NB>
+id=114 base_pk=114 nb=<NB>
+id=115 base_pk=115 nb=<NB>
+id=116 base_pk=116 nb=<NB>
+id=117 base_pk=117 nb=<NB>
+id=118 base_pk=118 nb=<NB>
+id=119 base_pk=119 nb=<NB>
+id=120 base_pk=120 nb=<NB>
+id=121 base_pk=121 nb=<NB>
+id=122 base_pk=122 nb=<NB>
+id=123 base_pk=123 nb=<NB>
+id=124 base_pk=124 nb=<NB>
+id=125 base_pk=125 nb=<NB>
+id=126 base_pk=126 nb=<NB>
+id=127 base_pk=127 nb=<NB>
+id=128 base_pk=128 nb=<NB>
+id=129 base_pk=129 nb=<NB>
+id=130 base_pk=130 nb=<NB>
+id=131 base_pk=131 nb=<NB>
+id=132 base_pk=132 nb=<NB>
+id=133 base_pk=133 nb=<NB>
+id=134 base_pk=134 nb=<NB>
+id=135 base_pk=135 nb=<NB>
+id=136 base_pk=136 nb=<NB>
+id=137 base_pk=137 nb=<NB>
+id=138 base_pk=138 nb=<NB>
+id=139 base_pk=139 nb=<NB>
+id=140 base_pk=140 nb=<NB>
+id=141 base_pk=141 nb=<NB>
+id=142 base_pk=142 nb=<NB>
+id=143 base_pk=143 nb=<NB>
+id=144 base_pk=144 nb=<NB>
+id=145 base_pk=145 nb=<NB>
+id=146 base_pk=146 nb=<NB>
+id=147 base_pk=147 nb=<NB>
+id=148 base_pk=148 nb=<NB>
+id=149 base_pk=149 nb=<NB>
+id=150 base_pk=150 nb=<NB>
+id=151 base_pk=151 nb=<NB>
+id=152 base_pk=152 nb=<NB>
+id=153 base_pk=153 nb=<NB>
+id=154 base_pk=154 nb=<NB>
+id=155 base_pk=155 nb=<NB>
+id=156 base_pk=156 nb=<NB>
+id=157 base_pk=157 nb=<NB>
+id=158 base_pk=158 nb=<NB>
+id=159 base_pk=159 nb=<NB>
+id=160 base_pk=160 nb=<NB>
+id=161 base_pk=161 nb=<NB>
+id=162 base_pk=162 nb=<NB>
+id=163 base_pk=163 nb=<NB>
+id=164 base_pk=164 nb=<NB>
+id=165 base_pk=165 nb=<NB>
+id=166 base_pk=166 nb=<NB>
+id=167 base_pk=167 nb=<NB>
+id=168 base_pk=168 nb=<NB>
+id=169 base_pk=169 nb=<NB>
+id=170 base_pk=170 nb=<NB>
+id=171 base_pk=171 nb=<NB>
+id=172 base_pk=172 nb=<NB>
+id=173 base_pk=173 nb=<NB>
+id=174 base_pk=174 nb=<NB>
+id=175 base_pk=175 nb=<NB>
+id=176 base_pk=176 nb=<NB>
+id=177 base_pk=177 nb=<NB>
+id=178 base_pk=178 nb=<NB>
+id=179 base_pk=179 nb=<NB>
+id=180 base_pk=180 nb=<NB>
+id=181 base_pk=181 nb=<NB>
+id=182 base_pk=182 nb=<NB>
+id=183 base_pk=183 nb=<NB>
+id=184 base_pk=184 nb=<NB>
+id=185 base_pk=185 nb=<NB>
+id=186 base_pk=186 nb=<NB>
+id=187 base_pk=187 nb=<NB>
+id=188 base_pk=188 nb=<NB>
+id=189 base_pk=189 nb=<NB>
+id=190 base_pk=190 nb=<NB>
+id=191 base_pk=191 nb=<NB>
+id=192 base_pk=192 nb=<NB>
+id=193 base_pk=193 nb=<NB>
+id=194 base_pk=194 nb=<NB>
+id=195 base_pk=195 nb=<NB>
+id=196 base_pk=196 nb=<NB>
+id=197 base_pk=197 nb=<NB>
+id=198 base_pk=198 nb=<NB>
+id=199 base_pk=199 nb=<NB>
+id=200 base_pk=200 nb=<NB>
+id=201 base_pk=3 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=202
+# ---- (a) replace under a new name, with concurrent sessions ----
+SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL downgraded WAIT_FOR go';
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE, LOCK=SHARED;
+SET DEBUG_SYNC = 'now WAIT_FOR downgraded TIMEOUT 60';
+errlog_matches[before_reader]: 0
+# A reader is not blocked.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+199
+errlog_matches[after_count_reader]: 0
+# An ANN query at this point crashes a debug server (assertion
+# !other->is_vector() in vec_index_of, vec0aux.cc:211): the table has
+# both vk and the half-built vk2. It lives in qa_repro_replace_ann
+# until fixed, so the rest of this test can run.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1000,0,0,0]'),'EUCLIDEAN') limit 1
+errlog_matches[after_ann_explain]: 0
+# A writer waits for the metadata lock.
+INSERT INTO t1 VALUES (5000, STRING_TO_VECTOR('[5000,0,0,0]'));
+errlog_matches[writer_waiting]: 0
+SET DEBUG_SYNC = 'now SIGNAL go';
+SET DEBUG_SYNC = 'RESET';
+errlog_matches[after_alter_and_writer]: 0
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+# Old labels kept; the INSERT after the rebuild took the next label.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=201 max_id=203
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+id=51 base_pk=51 nb=<NB>
+id=52 base_pk=52 nb=<NB>
+id=53 base_pk=53 nb=<NB>
+id=54 base_pk=54 nb=<NB>
+id=55 base_pk=55 nb=<NB>
+id=56 base_pk=56 nb=<NB>
+id=57 base_pk=57 nb=<NB>
+id=58 base_pk=58 nb=<NB>
+id=59 base_pk=59 nb=<NB>
+id=60 base_pk=60 nb=<NB>
+id=61 base_pk=61 nb=<NB>
+id=62 base_pk=62 nb=<NB>
+id=63 base_pk=63 nb=<NB>
+id=64 base_pk=64 nb=<NB>
+id=65 base_pk=65 nb=<NB>
+id=66 base_pk=66 nb=<NB>
+id=67 base_pk=67 nb=<NB>
+id=68 base_pk=68 nb=<NB>
+id=69 base_pk=69 nb=<NB>
+id=70 base_pk=70 nb=<NB>
+id=71 base_pk=71 nb=<NB>
+id=72 base_pk=72 nb=<NB>
+id=73 base_pk=73 nb=<NB>
+id=74 base_pk=74 nb=<NB>
+id=75 base_pk=75 nb=<NB>
+id=76 base_pk=76 nb=<NB>
+id=77 base_pk=77 nb=<NB>
+id=78 base_pk=78 nb=<NB>
+id=79 base_pk=79 nb=<NB>
+id=80 base_pk=80 nb=<NB>
+id=81 base_pk=81 nb=<NB>
+id=82 base_pk=82 nb=<NB>
+id=83 base_pk=83 nb=<NB>
+id=84 base_pk=84 nb=<NB>
+id=85 base_pk=85 nb=<NB>
+id=86 base_pk=86 nb=<NB>
+id=87 base_pk=87 nb=<NB>
+id=88 base_pk=88 nb=<NB>
+id=89 base_pk=89 nb=<NB>
+id=90 base_pk=90 nb=<NB>
+id=91 base_pk=91 nb=<NB>
+id=92 base_pk=92 nb=<NB>
+id=93 base_pk=93 nb=<NB>
+id=94 base_pk=94 nb=<NB>
+id=95 base_pk=95 nb=<NB>
+id=96 base_pk=96 nb=<NB>
+id=97 base_pk=97 nb=<NB>
+id=98 base_pk=98 nb=<NB>
+id=99 base_pk=99 nb=<NB>
+id=100 base_pk=100 nb=<NB>
+id=101 base_pk=101 nb=<NB>
+id=102 base_pk=102 nb=<NB>
+id=103 base_pk=103 nb=<NB>
+id=104 base_pk=104 nb=<NB>
+id=105 base_pk=105 nb=<NB>
+id=106 base_pk=106 nb=<NB>
+id=107 base_pk=107 nb=<NB>
+id=108 base_pk=108 nb=<NB>
+id=109 base_pk=109 nb=<NB>
+id=110 base_pk=110 nb=<NB>
+id=111 base_pk=111 nb=<NB>
+id=112 base_pk=112 nb=<NB>
+id=113 base_pk=113 nb=<NB>
+id=114 base_pk=114 nb=<NB>
+id=115 base_pk=115 nb=<NB>
+id=116 base_pk=116 nb=<NB>
+id=117 base_pk=117 nb=<NB>
+id=118 base_pk=118 nb=<NB>
+id=119 base_pk=119 nb=<NB>
+id=120 base_pk=120 nb=<NB>
+id=121 base_pk=121 nb=<NB>
+id=122 base_pk=122 nb=<NB>
+id=123 base_pk=123 nb=<NB>
+id=124 base_pk=124 nb=<NB>
+id=125 base_pk=125 nb=<NB>
+id=126 base_pk=126 nb=<NB>
+id=127 base_pk=127 nb=<NB>
+id=128 base_pk=128 nb=<NB>
+id=129 base_pk=129 nb=<NB>
+id=130 base_pk=130 nb=<NB>
+id=131 base_pk=131 nb=<NB>
+id=132 base_pk=132 nb=<NB>
+id=133 base_pk=133 nb=<NB>
+id=134 base_pk=134 nb=<NB>
+id=135 base_pk=135 nb=<NB>
+id=136 base_pk=136 nb=<NB>
+id=137 base_pk=137 nb=<NB>
+id=138 base_pk=138 nb=<NB>
+id=139 base_pk=139 nb=<NB>
+id=140 base_pk=140 nb=<NB>
+id=141 base_pk=141 nb=<NB>
+id=142 base_pk=142 nb=<NB>
+id=143 base_pk=143 nb=<NB>
+id=144 base_pk=144 nb=<NB>
+id=145 base_pk=145 nb=<NB>
+id=146 base_pk=146 nb=<NB>
+id=147 base_pk=147 nb=<NB>
+id=148 base_pk=148 nb=<NB>
+id=149 base_pk=149 nb=<NB>
+id=150 base_pk=150 nb=<NB>
+id=151 base_pk=151 nb=<NB>
+id=152 base_pk=152 nb=<NB>
+id=153 base_pk=153 nb=<NB>
+id=154 base_pk=154 nb=<NB>
+id=155 base_pk=155 nb=<NB>
+id=156 base_pk=156 nb=<NB>
+id=157 base_pk=157 nb=<NB>
+id=158 base_pk=158 nb=<NB>
+id=159 base_pk=159 nb=<NB>
+id=160 base_pk=160 nb=<NB>
+id=161 base_pk=161 nb=<NB>
+id=162 base_pk=162 nb=<NB>
+id=163 base_pk=163 nb=<NB>
+id=164 base_pk=164 nb=<NB>
+id=165 base_pk=165 nb=<NB>
+id=166 base_pk=166 nb=<NB>
+id=167 base_pk=167 nb=<NB>
+id=168 base_pk=168 nb=<NB>
+id=169 base_pk=169 nb=<NB>
+id=170 base_pk=170 nb=<NB>
+id=171 base_pk=171 nb=<NB>
+id=172 base_pk=172 nb=<NB>
+id=173 base_pk=173 nb=<NB>
+id=174 base_pk=174 nb=<NB>
+id=175 base_pk=175 nb=<NB>
+id=176 base_pk=176 nb=<NB>
+id=177 base_pk=177 nb=<NB>
+id=178 base_pk=178 nb=<NB>
+id=179 base_pk=179 nb=<NB>
+id=180 base_pk=180 nb=<NB>
+id=181 base_pk=181 nb=<NB>
+id=182 base_pk=182 nb=<NB>
+id=183 base_pk=183 nb=<NB>
+id=184 base_pk=184 nb=<NB>
+id=185 base_pk=185 nb=<NB>
+id=186 base_pk=186 nb=<NB>
+id=187 base_pk=187 nb=<NB>
+id=188 base_pk=188 nb=<NB>
+id=189 base_pk=189 nb=<NB>
+id=190 base_pk=190 nb=<NB>
+id=191 base_pk=191 nb=<NB>
+id=192 base_pk=192 nb=<NB>
+id=193 base_pk=193 nb=<NB>
+id=194 base_pk=194 nb=<NB>
+id=195 base_pk=195 nb=<NB>
+id=196 base_pk=196 nb=<NB>
+id=197 base_pk=197 nb=<NB>
+id=198 base_pk=198 nb=<NB>
+id=199 base_pk=199 nb=<NB>
+id=200 base_pk=200 nb=<NB>
+id=201 base_pk=3 nb=<NB>
+id=203 base_pk=5000 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=204
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+# Same replacement with ALGORITHM=COPY and with no clause.
+# Observed (v8): COPY writes the rows through the DML path, so it
+# relabels them from 1 and the next label drops back to rows + 1;
+# INPLACE keeps the labels. REVIEW with the developer.
+ALTER TABLE t1 DROP KEY vk2, ADD VECTOR KEY vk3 (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+errlog_matches[after_copy_replace]: 0
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=201
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+ALTER TABLE t1 DROP KEY vk3, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=202
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# ---- (b) same name, identical definition: nothing to do ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+affected rows: 0
+info: Records: 0  Duplicates: 0  Warnings: 0
+# Same name, different M: a real change, so M must become 12.
+# Fixed by PS-11617 (8437132): the index is rebuilt, SHOW CREATE TABLE
+# and vec_runtime_info show M=12 (before: a silent no-op, M stayed 8).
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+200
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_m_change;
+runtime_after_m_change
+dims=4 M=12 ef_construction=200 loaded=0 corrupted=0
+# Same name, different metric (COSINE is buildable since PS-11618).
+# Since PS-11617 a real change: metric=cosine in SHOW CREATE TABLE.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8, metric = cosine);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`cosine`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_metric_change;
+runtime_after_metric_change
+dims=4 M=8 ef_construction=200 loaded=0 corrupted=0
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# ---- (c) separate DROP, then ADD ----
+ALTER TABLE t1 DROP KEY vk;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+5
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+# Labels restart at 1: next label = row count + 1.
+SELECT COUNT(*) + 1 AS expected_next_label FROM t1;
+expected_next_label
+201
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=201
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DROP TABLE t1;

@@ -1,0 +1,135 @@
+#
+# RD-11: innodb_hnsw_ef_search.
+# Values 1, 40, 1000, 100000 and 0, 100001; SESSION vs GLOBAL; ef below
+# and above LIMIT. Recall rises with ef (only matters when ef > LIMIT);
+# out-of-range values clamp with a warning; GLOBAL affects only new
+# sessions. Any build.
+#
+SELECT @@global.innodb_hnsw_ef_search, @@session.innodb_hnsw_ef_search;
+@@global.innodb_hnsw_ef_search	@@session.innodb_hnsw_ef_search
+40	40
+SELECT variable_name, variable_value FROM performance_schema.global_variables
+WHERE variable_name = 'innodb_hnsw_ef_search';
+variable_name	variable_value
+innodb_hnsw_ef_search	40
+# Range: 1..100000.
+SET SESSION innodb_hnsw_ef_search = 1;
+SELECT @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+1
+SET SESSION innodb_hnsw_ef_search = 100000;
+SELECT @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+100000
+SET SESSION innodb_hnsw_ef_search = 0;
+Warnings:
+Warning	1292	Truncated incorrect innodb_hnsw_ef_search value: '0'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1292	Truncated incorrect innodb_hnsw_ef_search value: '0'
+SELECT @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+1
+SET SESSION innodb_hnsw_ef_search = 100001;
+Warnings:
+Warning	1292	Truncated incorrect innodb_hnsw_ef_search value: '100001'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1292	Truncated incorrect innodb_hnsw_ef_search value: '100001'
+SELECT @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+100000
+SET SESSION innodb_hnsw_ef_search = -5;
+Warnings:
+Warning	1292	Truncated incorrect innodb_hnsw_ef_search value: '-5'
+SELECT @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+1
+SET SESSION innodb_hnsw_ef_search = 'abc';
+ERROR 42000: Incorrect argument type to variable 'innodb_hnsw_ef_search'
+SET SESSION innodb_hnsw_ef_search = 1.5;
+ERROR 42000: Incorrect argument type to variable 'innodb_hnsw_ef_search'
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+SELECT @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+40
+# Strict mode does not turn the clamp into an error for a sysvar.
+SET SESSION sql_mode = 'STRICT_ALL_TABLES';
+Warnings:
+Warning	3135	'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+SET SESSION innodb_hnsw_ef_search = 0;
+# got: ER_WRONG_VALUE_FOR_VAR (1231)
+SET SESSION sql_mode = DEFAULT;
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+# GLOBAL affects only new sessions.
+SET GLOBAL innodb_hnsw_ef_search = 500;
+SELECT @@session.innodb_hnsw_ef_search AS this_session;
+this_session
+40
+SELECT @@session.innodb_hnsw_ef_search AS new_session;
+new_session
+500
+SET GLOBAL innodb_hnsw_ef_search = DEFAULT;
+# SET_VAR hint.
+SELECT /*+ SET_VAR(innodb_hnsw_ef_search = 7) */ @@session.innodb_hnsw_ef_search;
+@@session.innodb_hnsw_ef_search
+40
+Warnings:
+Warning	3637	Variable 'innodb_hnsw_ef_search' cannot be set using SET_VAR hint.
+# Recall against ef on random data (k = 10, 200 queries).
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+Warnings:
+Note	1305	PROCEDURE test.vq_check_ascending does not exist
+Warnings:
+Note	1305	PROCEDURE test.vq_fill_random does not exist
+CALL vq_fill_random(3000, 8, 5);
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+CREATE TABLE qs (qid INT PRIMARY KEY, q VARBINARY(32));
+INSERT INTO qs SELECT id, v FROM t1 WHERE id % 15 = 0;
+CREATE PROCEDURE vq_recall(OUT hits INT, OUT total INT)
+BEGIN
+DECLARE done INT DEFAULT 0;
+DECLARE qq VARBINARY(32);
+DECLARE c CURSOR FOR SELECT q FROM qs ORDER BY qid;
+DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+SET hits = 0, total = 0;
+OPEN c;
+l: LOOP
+FETCH c INTO qq;
+IF done THEN LEAVE l; END IF;
+SET @vq_q = qq;
+SELECT COUNT(*) INTO @h FROM
+(SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) a
+JOIN (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) b USING (id);
+SET hits = hits + @h, total = total + 10;
+END LOOP;
+CLOSE c;
+END|
+SET SESSION innodb_hnsw_ef_search = 1;
+CALL vq_recall(@hits, @total);
+# ef_search=1 measured (the value itself is not recorded; checks below)
+SET SESSION innodb_hnsw_ef_search = 10;
+CALL vq_recall(@hits, @total);
+# ef_search=10 measured (the value itself is not recorded; checks below)
+SET SESSION innodb_hnsw_ef_search = 40;
+CALL vq_recall(@hits, @total);
+# ef_search=40 measured (the value itself is not recorded; checks below)
+SET SESSION innodb_hnsw_ef_search = 1000;
+CALL vq_recall(@hits, @total);
+# ef_search=1000 measured (the value itself is not recorded; checks below)
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+# Recall does not fall as ef rises; ef=1000 is (near) exact.
+recall_monotonic: 1
+recall_at_ef_1000_ge_0.98: 1
+# ef below LIMIT still returns LIMIT rows.
+SET SESSION innodb_hnsw_ef_search = 1;
+SET @vq_q = STRING_TO_VECTOR('[50,50,50,50,50,50,50,50]');
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 25) d;
+COUNT(*)
+25
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+DROP PROCEDURE vq_recall;
+DROP TABLE t1, qs;

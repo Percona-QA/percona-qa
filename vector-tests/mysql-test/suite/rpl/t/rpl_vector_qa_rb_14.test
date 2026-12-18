@@ -1,0 +1,142 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-14: binlog_row_image FULL / MINIMAL / NOBLOB and PARTIAL_JSON.
+--echo # With MINIMAL the before image is the PK only and the after image holds
+--echo # only the changed columns, so an UPDATE that does not touch v carries
+--echo # no vector at all; NOBLOB drops unchanged BLOB-like columns. The
+--echo # replica must keep the node of a row whose v did not change, re-index
+--echo # a row whose v did, and remove nothing it should keep. Checked per row
+--echo # image: base tables identical, every replica row top-1 for its own
+--echo # vector, vec_aux_verify clean on the replica.
+--echo #
+--source include/rpl/init_source_replica.inc
+
+--let $vq_img_n = 3
+while ($vq_img_n)
+{
+  if ($vq_img_n == 3)
+  {
+    --let $vq_img = FULL
+    --let $vq_tbl = t_full
+  }
+  if ($vq_img_n == 2)
+  {
+    --let $vq_img = MINIMAL
+    --let $vq_tbl = t_min
+  }
+  if ($vq_img_n == 1)
+  {
+    --let $vq_img = NOBLOB
+    --let $vq_tbl = t_noblob
+  }
+  --echo # ==== binlog_row_image = $vq_img ====
+  --source include/rpl/connection_source.inc
+  eval SET SESSION binlog_row_image = $vq_img;
+  SET SESSION binlog_row_value_options = PARTIAL_JSON;
+  eval CREATE TABLE $vq_tbl (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                   c INT, u INT, j JSON, b BLOB, UNIQUE KEY uk (u),
+                   VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  --disable_query_log
+  eval INSERT INTO $vq_tbl (id, v, c, u, j, b)
+    WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+    SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), n, n,
+           JSON_OBJECT('k', n), REPEAT('x', 100) FROM seq;
+  --enable_query_log
+  --echo # Non-vector columns only: the event carries no v under MINIMAL/NOBLOB.
+  eval UPDATE $vq_tbl SET c = c + 1000 WHERE id <= 50;
+  eval UPDATE $vq_tbl SET j = JSON_SET(j, '$.k', 0) WHERE id BETWEEN 51 AND 60;
+  eval UPDATE $vq_tbl SET b = 'changed' WHERE id BETWEEN 61 AND 70;
+  --echo # Located through the unique key, not the PK.
+  eval UPDATE $vq_tbl SET c = -1 WHERE u BETWEEN 71 AND 80;
+  --echo # The vector itself.
+  eval UPDATE $vq_tbl SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id BETWEEN 81 AND 100;
+  --echo # The vector and other columns together.
+  eval UPDATE $vq_tbl SET v = STRING_TO_VECTOR(CONCAT('[', id + 2000, ',0,0,0]')), c = 0 WHERE id BETWEEN 101 AND 110;
+  --echo # Set v to the value it already has (no real change).
+  eval UPDATE $vq_tbl SET v = v WHERE id BETWEEN 111 AND 120;
+  --echo # Primary key change.
+  eval UPDATE $vq_tbl SET id = id + 5000 WHERE id BETWEEN 121 AND 125;
+  eval DELETE FROM $vq_tbl WHERE id BETWEEN 126 AND 135;
+  eval REPLACE INTO $vq_tbl (id, v, c, u) VALUES (136, STRING_TO_VECTOR('[3136,0,0,0]'), 0, 136);
+  eval INSERT INTO $vq_tbl (id, v, c, u) VALUES (137, STRING_TO_VECTOR('[137,0,0,0]'), 0, 137)
+    ON DUPLICATE KEY UPDATE c = 7;
+  eval INSERT INTO $vq_tbl (id, v, c, u) VALUES (138, STRING_TO_VECTOR('[138,0,0,0]'), 0, 138)
+    ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[4138,0,0,0]');
+  --echo # Multi-statement transaction mixing both kinds.
+  BEGIN;
+  eval UPDATE $vq_tbl SET c = c + 1 WHERE id BETWEEN 139 AND 150;
+  eval UPDATE $vq_tbl SET v = STRING_TO_VECTOR(CONCAT('[', id + 3000, ',0,0,0]')) WHERE id BETWEEN 145 AND 155;
+  COMMIT;
+  SET SESSION binlog_row_image = DEFAULT;
+  SET SESSION binlog_row_value_options = DEFAULT;
+  --source include/rpl/sync_to_replica.inc
+  --echo # Replica.
+  --let $diff_tables = master:$vq_tbl, slave:$vq_tbl
+  --source include/diff_tables.inc
+  --let $vq_tn = test/$vq_tbl
+  --let $vq_table = $vq_tbl
+  --let $vq_allow_orphans = 1
+  --source suite/percona_vector/include/qa_invariant.inc
+  --source suite/percona_vector/include/qa_all_findable.inc
+  --echo # Graph size on the replica vs the source (REVIEW: a larger replica
+  --echo # graph means the replica re-indexed rows whose v did not change).
+  --disable_query_log
+  eval SET SESSION innodb_interpreter = 'vec_aux_verify test/$vq_tbl';
+  --let $vq_rep_nodes = `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(@@session.innodb_interpreter_output, 'nodes=', -1), ' ', 1)`
+  --source include/rpl/connection_source.inc
+  eval SET SESSION innodb_interpreter = 'vec_aux_verify test/$vq_tbl';
+  --let $vq_src_nodes = `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(@@session.innodb_interpreter_output, 'nodes=', -1), ' ', 1)`
+  --enable_query_log
+  --let $vq_same = `SELECT $vq_rep_nodes = $vq_src_nodes`
+  --echo replica_nodes_equal_source_nodes: $vq_same
+  if (!$vq_same)
+  {
+    --echo # source nodes $vq_src_nodes, replica nodes $vq_rep_nodes
+  }
+  --dec $vq_img_n
+}
+
+--echo # ==== a vector table without an explicit primary key ====
+--source include/rpl/connection_source.inc
+SET SESSION binlog_row_image = MINIMAL;
+--error 0,ER_REQUIRES_PRIMARY_KEY,ER_TABLE_CANT_HANDLE_INDEX,ER_NOT_SUPPORTED_YET
+CREATE TABLE t_nopk (v VECTOR(4) NOT NULL, c INT, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--echo # got: $mysql_errname ($mysql_errno)
+--let $vq_nopk = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't_nopk'`
+if ($vq_nopk)
+{
+  INSERT INTO t_nopk VALUES (STRING_TO_VECTOR('[1,0,0,0]'), 1), (STRING_TO_VECTOR('[2,0,0,0]'), 2),
+                            (STRING_TO_VECTOR('[3,0,0,0]'), 3);
+  UPDATE t_nopk SET c = 10 WHERE c = 1;
+  UPDATE t_nopk SET v = STRING_TO_VECTOR('[20,0,0,0]') WHERE c = 2;
+  DELETE FROM t_nopk WHERE c = 3;
+  SET SESSION binlog_row_image = DEFAULT;
+  --source include/rpl/sync_to_replica.inc
+  --let $diff_tables = master:t_nopk, slave:t_nopk
+  --source include/diff_tables.inc
+  SELECT c FROM t_nopk ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  --source include/rpl/connection_source.inc
+  DROP TABLE t_nopk;
+}
+SET SESSION binlog_row_image = DEFAULT;
+
+--source include/rpl/connection_source.inc
+DROP TABLE t_full, t_min, t_noblob;
+--source include/rpl/deinit.inc

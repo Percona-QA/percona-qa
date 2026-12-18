@@ -1,0 +1,58 @@
+#
+# CR-02: crash in the middle of an insert's graph write.
+# The user transaction never committed: the base row is absent after
+# recovery; any orphan node is harmless; committed rows never go missing.
+#
+# Crash point: 'vec_id_record_committed' (the label is assigned and
+# logged, the node row is not yet written). The exact window of the plan
+# (after the node row commits, before the neighbour updates) needs a
+# sync point inside vec0dml.cc that the branch does not have yet; set
+# the variable vq_crash_point to it once added (see README, hooks requested).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=51
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes';
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25.5,0,0,0]'));
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SELECT COUNT(*) FROM t1 WHERE id = 1000;
+COUNT(*)
+0
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+26
+25
+# All 50 committed rows are findable; no NODE_LOST.
+invariant_ok rows=50
+self_top1_within_tolerance: 1
+# The counter did not go back below the labels in use before the crash.
+next label not below the labels in use before the crash: 1
+# Inserts after recovery work.
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[25.5,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+# The same crash during an UPDATE of the vector.
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes';
+UPDATE t1 SET v = STRING_TO_VECTOR('[9999,0,0,0]') WHERE id = 10;
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id = 10;
+id	VECTOR_TO_STRING(v)
+10	[1.00000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+10
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9999,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+invariant_ok rows=51
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

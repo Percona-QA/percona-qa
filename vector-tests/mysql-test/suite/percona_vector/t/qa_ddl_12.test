@@ -1,0 +1,104 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-12: ALGORITHM=INSTANT on a table with a vector index.
+--echo # Column add/drop INSTANT is refused while the index exists (an instant
+--echo # row version would not carry the hidden column's labels). After the
+--echo # last DROP everything INSTANT is allowed again.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD COLUMN c INT, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD COLUMN c INT FIRST, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD COLUMN c INT AFTER id, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP COLUMN g, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD COLUMN c INT, ADD KEY kc (c), ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD COLUMN vg INT GENERATED ALWAYS AS (g + 1) VIRTUAL, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), ALGORITHM=INSTANT;
+
+--echo # Metadata-only changes. Observed (v8): INSTANT is refused for all of
+--echo # them on a vector-indexed table, although upstream InnoDB does these
+--echo # instantly. REVIEW with the developer: intended or too broad?
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 RENAME COLUMN g TO g2, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ALTER COLUMN g SET DEFAULT 5, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 RENAME INDEX vk TO vk_r, ALGORITHM=INSTANT;
+--echo # A table rename is done by the server and is accepted.
+ALTER TABLE t1 RENAME TO t1r, ALGORITHM=INSTANT;
+RENAME TABLE t1r TO t1;
+
+--echo # The same changes with ALGORITHM=INPLACE must keep the index, its aux
+--echo # table (same index id) and every label.
+--source ../include/qa_dump.inc
+--let $vq_aux_before = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona_vec_hnsw_%'`
+ALTER TABLE t1 RENAME COLUMN g TO g2, ALGORITHM=INPLACE;
+ALTER TABLE t1 ALTER COLUMN g2 SET DEFAULT 5, ALGORITHM=INPLACE;
+ALTER TABLE t1 RENAME INDEX vk TO vk_r, ALGORITHM=INPLACE;
+ALTER TABLE t1 RENAME INDEX vk_r TO vk, ALGORITHM=INPLACE;
+ALTER TABLE t1 RENAME COLUMN g2 TO g, ALGORITHM=INPLACE;
+ALTER TABLE t1 ALTER COLUMN g DROP DEFAULT, ALGORITHM=INPLACE;
+--let $vq_aux_after = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona_vec_hnsw_%'`
+--let $vq_same_aux = `SELECT '$vq_aux_before' = '$vq_aux_after' AND '$vq_aux_before' <> ''`
+--echo same aux table after the INPLACE metadata changes: $vq_same_aux
+--source ../include/qa_dump.inc
+--echo # Each INPLACE change is expected to be metadata-only: no instant row
+--echo # version and no relabel (the two dumps above must match).
+SHOW CREATE TABLE t1;
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--echo # The table still has no instant row versions.
+SELECT total_row_versions FROM information_schema.innodb_tables WHERE name = 'test/t1';
+
+--echo # After the last DROP, INSTANT works.
+ALTER TABLE t1 DROP KEY vk;
+--source ../include/qa_ncols.inc
+ALTER TABLE t1 ADD COLUMN c INT, ALGORITHM=INSTANT;
+ALTER TABLE t1 ADD COLUMN c0 INT FIRST, ALGORITHM=INSTANT;
+ALTER TABLE t1 DROP COLUMN c, ALGORITHM=INSTANT;
+SELECT total_row_versions FROM information_schema.innodb_tables WHERE name = 'test/t1';
+
+--echo # A first ADD on a table with instant row versions: the rebuild clears them.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT total_row_versions FROM information_schema.innodb_tables WHERE name = 'test/t1';
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_self_top1.inc
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP COLUMN c0, ALGORITHM=INSTANT;
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+CHECK TABLE t1;
+DROP TABLE t1;

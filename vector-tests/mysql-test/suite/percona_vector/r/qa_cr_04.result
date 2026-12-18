@@ -1,0 +1,44 @@
+#
+# CR-04: crash on the very first insert into an empty index.
+# Record 0 may not exist yet. The index loads as empty; later inserts
+# work and every committed row is returned.
+#
+# Crash point: 'vec_id_record_committed' (before any aux write). The
+# exact window (node row written, record 0 not yet) needs the hook
+# 'vec_aux_before_entry_point_upsert' (README).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes';
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+# The index loads as empty (or with one orphan node) and answers.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=0 distinct_ids=0 distinct_base_pks=0 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Later inserts work; all committed rows are returned.
+invariant_ok rows=20
+self_top1_within_tolerance: 1
+# restart
+self_top1_within_tolerance: 1
+# The same with a crash on the first insert after a TRUNCATE.
+TRUNCATE TABLE t1;
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes';
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+INSERT INTO t1 VALUES (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+2
+DROP TABLE t1;

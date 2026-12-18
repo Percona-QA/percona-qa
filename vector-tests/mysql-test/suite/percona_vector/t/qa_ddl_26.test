@@ -1,0 +1,91 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # DDL-26: how the vector index is shown, and that the shown DDL
+--echo # round-trips. Any build.
+--echo #
+CREATE TABLE docs (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                   title VARCHAR(20),
+                   vector key   `Vk`   ( v )   type   HNSW   ( m = 12 , METRIC = Euclidean ));
+--echo # Normalised spelling: keyword case, spacing, parameter names and values.
+SHOW CREATE TABLE docs;
+--echo # Default M (omitted): see the M-default bug; record what is printed.
+CREATE TABLE docs_default (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                           VECTOR KEY vk (v) TYPE hnsw);
+SHOW CREATE TABLE docs_default;
+
+--echo # Other surfaces.
+--replace_column 7 #
+SHOW INDEXES FROM docs;
+--replace_column 7 #
+SHOW INDEX FROM docs WHERE key_name = 'Vk';
+SELECT index_name, seq_in_index, column_name, non_unique, nullable, index_type,
+       sub_part, is_visible, index_comment
+  FROM information_schema.statistics
+ WHERE table_schema = 'test' AND table_name = 'docs' ORDER BY index_name, seq_in_index;
+SELECT column_name, column_type, is_nullable, column_key
+  FROM information_schema.columns
+ WHERE table_schema = 'test' AND table_name = 'docs' ORDER BY ordinal_position;
+SELECT COUNT(*) AS aux_in_tables FROM information_schema.tables
+ WHERE table_name LIKE 'percona\\_vec\\_hnsw\\_%';
+
+--echo # ANSI_QUOTES and other sql_modes change quoting only.
+--echo # Observed (v8): in the ANSI combined mode (a "foreign DB" mode) the
+--echo # parameters are dropped but USING "HNSW" is kept, so DDL taken in
+--echo # this mode recreates an HNSW index with the default M. Upstream drops
+--echo # all MySQL-specific key options in this mode; REVIEW whether the type
+--echo # should then be dropped too, or the parameters kept with it.
+SET SESSION sql_mode = 'ANSI';
+SHOW CREATE TABLE docs;
+SET SESSION sql_mode = 'ANSI_QUOTES';
+SHOW CREATE TABLE docs;
+SET SESSION sql_mode = DEFAULT;
+SET SESSION sql_quote_show_create = 0;
+SHOW CREATE TABLE docs;
+SET SESSION sql_quote_show_create = 1;
+
+--echo # Round trip: the printed DDL recreates an identical table.
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE docs, Create Table, 1)
+DROP TABLE docs;
+eval $vq_ddl;
+SHOW CREATE TABLE docs;
+INSERT INTO docs (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                                (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM docs ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE docs_default, Create Table, 1)
+DROP TABLE docs_default;
+eval $vq_ddl;
+SHOW CREATE TABLE docs_default;
+
+--echo # After ALTERs the definition is still shown correctly.
+ALTER TABLE docs ADD COLUMN c INT FIRST;
+ALTER TABLE docs RENAME INDEX Vk TO vk2;
+ALTER TABLE docs CHANGE v emb VECTOR(4) NOT NULL;
+SHOW CREATE TABLE docs;
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE docs, Create Table, 1)
+DROP TABLE docs;
+eval $vq_ddl;
+SHOW CREATE TABLE docs;
+
+--echo # mysqldump of the table (definition only).
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --compact --no-data test docs docs_default
+--echo # Survives a restart unchanged.
+--source include/restart_mysqld.inc
+SHOW CREATE TABLE docs;
+SHOW CREATE TABLE docs_default;
+DROP TABLE docs, docs_default;

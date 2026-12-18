@@ -1,0 +1,80 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/big_test.inc
+--echo #
+--echo # RD-07: ascending order guarantee.
+--echo # 1000 random queries on random data: returned distances never decrease.
+--echo # Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--source ../include/qa_procs.inc
+CALL vq_fill_random(3000, 8, 11);
+ANALYZE TABLE t1;
+--disable_query_log
+--disable_result_log
+CREATE TEMPORARY TABLE res (q INT, n INT, bad INT);
+DELIMITER |;
+CREATE PROCEDURE vq_many(IN nq INT, IN k INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE done INT DEFAULT 0;
+  DECLARE d DOUBLE;
+  DECLARE prev DOUBLE;
+  DECLARE n INT;
+  DECLARE bad INT;
+  DECLARE c CURSOR FOR
+    SELECT DISTANCE(v, @vq_q, 'EUCLIDEAN') FROM t1
+     ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT k;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  WHILE i < nq DO
+    SET @vq_q = STRING_TO_VECTOR(CONCAT('[', RAND()*100, ',', RAND()*100, ',', RAND()*100, ',', RAND()*100, ',',
+                                         RAND()*100, ',', RAND()*100, ',', RAND()*100, ',', RAND()*100, ']'));
+    SET done = 0, prev = NULL, n = 0, bad = 0;
+    OPEN c;
+    rd: LOOP
+      FETCH c INTO d;
+      IF done THEN LEAVE rd; END IF;
+      SET n = n + 1;
+      IF prev IS NOT NULL AND d < prev THEN SET bad = bad + 1; END IF;
+      SET prev = d;
+    END LOOP;
+    CLOSE c;
+    INSERT INTO res VALUES (i, n, bad);
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+CALL vq_many(1000, 20);
+--enable_result_log
+--enable_query_log
+SELECT COUNT(*) AS queries, SUM(n <> 20) AS short_results, SUM(bad) AS order_violations FROM res;
+--echo # The same through the cursor with ef_search at its minimum (1).
+SET SESSION innodb_hnsw_ef_search = 1;
+--disable_result_log
+DELETE FROM res;
+CALL vq_many(200, 20);
+--enable_result_log
+SELECT COUNT(*) AS queries, SUM(bad) AS order_violations FROM res;
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+--echo # Plan of the cursor query (must be the index path).
+SET @vq_q = STRING_TO_VECTOR('[1,2,3,4,5,6,7,8]');
+--replace_column 10 # 11 #
+EXPLAIN SELECT DISTANCE(v, @vq_q, 'EUCLIDEAN') FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20;
+DROP PROCEDURE vq_many;
+--source ../include/qa_procs_drop.inc
+DROP TABLE t1;

@@ -1,0 +1,74 @@
+#
+# CR-03: crash between a node row and the record-0 (entry point) upsert.
+# When a new top layer is drawn, the node row commits first, then record 0
+# is updated. A crash in between leaves the entry point at most one layer
+# low: a debug validate() may warn, release is fine, and the next higher
+# insert fixes it.
+#
+# No sync point exists between the two writes yet (README: hooks
+# requested, 'vec_aux_before_entry_point_upsert'). Until then this test
+# crashes at the label assignment of many inserts in a row, which hits
+# that window statistically (M=2 draws new top layers often), and
+# checks the recovered graph.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 2));
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes EXECUTE 1';
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+# Recovery 1: graph consistent, all committed rows findable.
+invariant_ok rows=30
+self_top1_within_tolerance: 1
+# A committed higher insert works and is found.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+101
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes EXECUTE 1';
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+# Recovery 2: graph consistent, all committed rows findable.
+invariant_ok rows=31
+self_top1_within_tolerance: 1
+# A committed higher insert works and is found.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[200,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+201
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes EXECUTE 1';
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+# Recovery 3: graph consistent, all committed rows findable.
+invariant_ok rows=32
+self_top1_within_tolerance: 1
+# A committed higher insert works and is found.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[300,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+301
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes EXECUTE 1';
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+# Recovery 4: graph consistent, all committed rows findable.
+invariant_ok rows=33
+self_top1_within_tolerance: 1
+# A committed higher insert works and is found.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[400,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+401
+SET DEBUG_SYNC = 'vec_id_record_committed SIGNAL at_crash WAIT_FOR never_comes EXECUTE 1';
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+# Kill and restart
+Got one of the listed errors
+# Recovery 5: graph consistent, all committed rows findable.
+invariant_ok rows=34
+self_top1_within_tolerance: 1
+# A committed higher insert works and is found.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+501
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

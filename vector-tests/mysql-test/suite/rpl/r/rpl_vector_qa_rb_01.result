@@ -1,0 +1,65 @@
+#
+# RB-01: the aux is never binlogged.
+# Source/replica, ROW format; DDL + DML on a vector table; mysqlbinlog of
+# the source log has only base-table row events and index DDL, no event
+# for percona_vec_hnsw_*. The replica builds its own aux.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+FLUSH BINARY LOGS;
+include/rpl/save_binlog_file_position.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')),
+(3, STRING_TO_VECTOR('[3,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[30,0,0,0]') WHERE id = 3;
+UPDATE t1 SET id = 20 WHERE id = 2;
+UPDATE t1 SET c = 1;
+DELETE FROM t1 WHERE id = 1;
+BEGIN;
+INSERT INTO t1 (id, v) VALUES (99, STRING_TO_VECTOR('[99,0,0,0]'));
+ROLLBACK;
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16);
+ALTER TABLE t1 FORCE;
+TRUNCATE TABLE t1;
+INSERT INTO t1 (id, v) VALUES (5, STRING_TO_VECTOR('[5,0,0,0]'));
+ALTER TABLE t1 DROP KEY vk2;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+# A refused statement is not logged either.
+ALTER TABLE t1 ADD VECTOR KEY vk3 (c) TYPE hnsw;
+Got one of the listed errors
+# got: ER_NOT_SUPPORTED_YET (1235)
+include/rpl/sync_to_replica.inc
+[connection master]
+include/assert_grep.inc [No binlog event names an aux table]
+include/assert_grep.inc [No binlog event carries the hidden column]
+# Table maps name only t1.
+include/assert_grep.inc [Row events map test.t1]
+# Row images have exactly the user columns (@1..@3, never @4).
+include/assert_grep.inc [No fourth column in any row image]
+# DDL statements as written to the binlog (first line of each).
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+ALTER TABLE t1 FORCE
+TRUNCATE TABLE t1
+ALTER TABLE t1 DROP KEY vk2
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8)
+# The replica has its own aux and graph.
+[connection slave]
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=1 distinct_ids=1 distinct_base_pks=1 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT COUNT(*) AS replica_aux FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+replica_aux
+1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+# The replica's own binlog (log_replica_updates) has no aux events either.
+include/assert_grep.inc [Replica binlog has no aux events]
+[connection master]
+DROP TABLE t1;
+include/rpl/deinit.inc

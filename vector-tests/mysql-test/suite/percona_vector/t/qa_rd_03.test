@@ -1,0 +1,97 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-03: forms of the query vector.
+--echo # Literal, user variable, prepared-statement parameter, scalar subquery,
+--echo # stored-function result, TO_VECTOR / hex literal. Constant forms use the
+--echo # index and non-constant ones fall back; results are correct either way.
+--echo # The plan for each is recorded. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE q (id INT PRIMARY KEY, qv VECTOR(4));
+--let $vq_table = t1
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+INSERT INTO q VALUES (1, STRING_TO_VECTOR('[42,0,0,0]'));
+ANALYZE TABLE t1;
+DELIMITER |;
+CREATE FUNCTION fq() RETURNS VARBINARY(16) DETERMINISTIC NO SQL
+  RETURN STRING_TO_VECTOR('[42,0,0,0]')|
+CREATE FUNCTION fq_nd() RETURNS VARBINARY(16) NOT DETERMINISTIC NO SQL
+  RETURN STRING_TO_VECTOR('[42,0,0,0]')|
+DELIMITER ;|
+
+--echo # Literal.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # TO_VECTOR alias and a hex literal.
+SELECT id FROM t1 ORDER BY DISTANCE(v, TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET @hex = HEX(STRING_TO_VECTOR('[42,0,0,0]'));
+SELECT @hex;
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'00002842000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+--echo # User variable.
+SET @q = STRING_TO_VECTOR('[42,0,0,0]');
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
+--echo # Prepared statement parameter.
+PREPARE s FROM 'SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 1';
+EXECUTE s USING @q;
+SET @q2 = STRING_TO_VECTOR('[77,0,0,0]');
+EXECUTE s USING @q2;
+PREPARE e FROM 'EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 1';
+--replace_column 10 # 11 #
+EXECUTE e USING @q;
+DEALLOCATE PREPARE s;
+DEALLOCATE PREPARE e;
+--echo # Scalar subquery.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, (SELECT qv FROM q WHERE id = 1), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, (SELECT qv FROM q WHERE id = 1), 'EUCLIDEAN') LIMIT 1;
+--echo # Stored function, deterministic and not.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, fq(), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, fq(), 'EUCLIDEAN') LIMIT 1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, fq_nd(), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, fq_nd(), 'EUCLIDEAN') LIMIT 1;
+--echo # Expression over a literal.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', 40 + 2, ',0,0,0]')), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', 40 + 2, ',0,0,0]')), 'EUCLIDEAN') LIMIT 1;
+--echo # Correlated (per-row) query vector from a join: exact path.
+--replace_column 10 # 11 #
+EXPLAIN SELECT t1.id FROM t1, q ORDER BY DISTANCE(t1.v, q.qv, 'EUCLIDEAN') LIMIT 1;
+SELECT t1.id FROM t1, q ORDER BY DISTANCE(t1.v, q.qv, 'EUCLIDEAN') LIMIT 1;
+--echo # Wrong-dimension query vector (3-d against 4-d).
+--echo # BUG PS-11580: the index path returns a row instead of the error the
+--echo # exact path raises. When fixed, both statements below fail alike.
+--error 0,ER_WRONG_ARGUMENTS,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_INCORRECT_TYPE,ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_WRONG_ARGUMENTS,ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_INCORRECT_TYPE,ER_DATA_OUT_OF_RANGE
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # A non-vector string as the query vector.
+--error ER_WRONG_ARGUMENTS,ER_INCORRECT_TYPE,ER_DATA_OUT_OF_RANGE,ER_TO_VECTOR_CONVERSION
+SELECT id FROM t1 ORDER BY DISTANCE(v, 'abc', 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+DROP FUNCTION fq;
+DROP FUNCTION fq_nd;
+DROP TABLE t1, q;

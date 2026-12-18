@@ -1,0 +1,73 @@
+#
+# RB-04: STATEMENT and MIXED binlog formats.
+# RB-02 repeated with binlog_format=STATEMENT and MIXED: the base tables
+# converge; no unsafe-statement warnings come from the hidden column.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+# ---- binlog_format = STATEMENT ----
+SET SESSION binlog_format = 'STATEMENT';
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')),
+(3, STRING_TO_VECTOR('[3,0,0,0]')), (4, STRING_TO_VECTOR('[4,0,0,0]'));
+INSERT INTO t1 (id, v) SELECT id + 100, STRING_TO_VECTOR(CONCAT('[', id + 100, ',0,0,0]')) FROM t1;
+UPDATE t1 SET v = STRING_TO_VECTOR('[40,0,0,0]') WHERE id = 4;
+UPDATE t1 SET id = 30 WHERE id = 3;
+UPDATE t1 SET c = 7 WHERE id > 100;
+DELETE FROM t1 WHERE id = 1;
+REPLACE INTO t1 (id, v) VALUES (2, STRING_TO_VECTOR('[22,0,0,0]'));
+INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[0,1,0,0]')) ON DUPLICATE KEY UPDATE v = VALUES(v);
+Warnings:
+Warning	1287	'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+# A statement that is deterministic but orders by distance.
+DELETE FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[104,0,0,0]'), 'EUCLIDEAN'), id LIMIT 1;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it uses a system function that may return a different value on the replica.
+UPDATE t1 SET c = 9 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN'), id LIMIT 2;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it uses a system function that may return a different value on the replica.
+# (Warnings are printed after each statement above: none may mention the hidden column.)
+include/rpl/sync_to_replica.inc
+include/diff_tables.inc [master:t1, slave:t1]
+invariant_ok rows=6
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+4
+[connection master]
+DROP TABLE t1;
+# ---- binlog_format = MIXED ----
+SET SESSION binlog_format = 'MIXED';
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')),
+(3, STRING_TO_VECTOR('[3,0,0,0]')), (4, STRING_TO_VECTOR('[4,0,0,0]'));
+INSERT INTO t1 (id, v) SELECT id + 100, STRING_TO_VECTOR(CONCAT('[', id + 100, ',0,0,0]')) FROM t1;
+UPDATE t1 SET v = STRING_TO_VECTOR('[40,0,0,0]') WHERE id = 4;
+UPDATE t1 SET id = 30 WHERE id = 3;
+UPDATE t1 SET c = 7 WHERE id > 100;
+DELETE FROM t1 WHERE id = 1;
+REPLACE INTO t1 (id, v) VALUES (2, STRING_TO_VECTOR('[22,0,0,0]'));
+INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[0,1,0,0]')) ON DUPLICATE KEY UPDATE v = VALUES(v);
+Warnings:
+Warning	1287	'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+# A statement that is deterministic but orders by distance.
+DELETE FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[104,0,0,0]'), 'EUCLIDEAN'), id LIMIT 1;
+UPDATE t1 SET c = 9 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN'), id LIMIT 2;
+# (Warnings are printed after each statement above: none may mention the hidden column.)
+include/rpl/sync_to_replica.inc
+include/diff_tables.inc [master:t1, slave:t1]
+invariant_ok rows=6
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+4
+[connection master]
+DROP TABLE t1;
+SET SESSION binlog_format = DEFAULT;
+# No unsafe-statement warning names the hidden column or the aux.
+include/assert_grep.inc [No unsafe-statement warnings about the hidden column]
+include/assert_grep.inc [REVIEW: DISTANCE() with LIMIT flagged unsafe for STATEMENT format]
+include/rpl/deinit.inc

@@ -1,0 +1,933 @@
+#
+# NE-21: the same aux-drop faults for FULLTEXT and vector indexes
+# (developer request on NE-19: compare with ordinary aux .ibds).
+# NE-19 used vector-only hooks. Here both index types get the same,
+# generic faults, so any difference is the vector code's:
+#   dd: debug point fail_while_dropping_dd_object (upstream; makes the
+#       DD tablespace drop fail - FTS and vector aux drops both go
+#       through dd_drop_aux_table -> dd_drop_tablespace).
+# A plain table (no aux) runs the same faults as the control.
+#   fs: the schema directory is made read-only, so the aux .ibd cannot
+#       be unlinked (a realistic permission/disk fault, no hook). Needs
+#       a non-root mysqld; skipped as root.
+# Each case records the statement's outcome, what is left in InnoDB's
+# dictionary and on disk, DROP DATABASE, and an INNODB_TABLES listing
+# after a restart. Outcomes are recorded, not asserted (REVIEW).
+#
+# ==== dd: fail_while_dropping_dd_object ====
+# Run 1 (vector-mvp, 8 Oct): FULLTEXT DROP INDEX asserted at
+# dict0dd.cc:6973 (ut_a in dd_drop_aux_table, from fts_drop_dd_tables);
+# vector DROP INDEX did not crash but returned ER_LOCK_WAIT_TIMEOUT plus
+# 1815 "InnoDB can't drop tablespace object". The plain-table and
+# FORCE cases show which of that is upstream behaviour.
+# Run 2 (8 Oct): the plain table gets the same ER_LOCK_WAIT_TIMEOUT +
+# 1815 + 1030 on FORCE as vector does on FORCE and DROP INDEX, so that
+# is upstream behaviour for this debug point. Every crash (FULLTEXT
+# FORCE / DROP INDEX / DROP TABLE, vector DROP TABLE) is the same
+# ut_a(!error) at dict0dd.cc:6973 in the shared dd_drop_aux_table, and
+# every case recovers to a consistent dictionary.
+
+# ---- plain table, fault dd, statement: ALTER TABLE t1 FORCE ----
+CREATE DATABASE ne21_dd_plain_force;
+USE ne21_dd_plain_force;
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT);
+INSERT INTO t1 VALUES (1, 1), (2, 2);
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_force/%';
+name
+ne21_dd_plain_force/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 FORCE;
+# outcome: ER_LOCK_WAIT_TIMEOUT (1205)
+SHOW WARNINGS;
+Level	Code	Message
+Error	1205	Lock wait timeout exceeded; try restarting transaction
+Error	1815	Internal error:  InnoDB can't drop tablespace object
+Error	1030	Got error 11 - 'InnoDB error' from storage engine
+SET SESSION debug = '-d,fail_while_dropping_dd_object';
+# What is left.
+USE ne21_dd_plain_force;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_force/%';
+name
+ne21_dd_plain_force/t1
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_plain_force;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_plain_force;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_force/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_force/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- fulltext table, fault dd, statement: ALTER TABLE t1 FORCE ----
+CREATE DATABASE ne21_dd_ft_force;
+USE ne21_dd_ft_force;
+CREATE TABLE t1 (id INT PRIMARY KEY, d TEXT, FULLTEXT KEY ix (d));
+INSERT INTO t1 VALUES (1, 'alpha beta'), (2, 'gamma delta');
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_force/%';
+name
+ne21_dd_ft_force/fts_<TID>_<IID>_index_1
+ne21_dd_ft_force/fts_<TID>_<IID>_index_2
+ne21_dd_ft_force/fts_<TID>_<IID>_index_3
+ne21_dd_ft_force/fts_<TID>_<IID>_index_4
+ne21_dd_ft_force/fts_<TID>_<IID>_index_5
+ne21_dd_ft_force/fts_<TID>_<IID>_index_6
+ne21_dd_ft_force/fts_<TID>_being_deleted
+ne21_dd_ft_force/fts_<TID>_being_deleted_cache
+ne21_dd_ft_force/fts_<TID>_config
+ne21_dd_ft_force/fts_<TID>_deleted
+ne21_dd_ft_force/fts_<TID>_deleted_cache
+ne21_dd_ft_force/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 FORCE;
+# outcome: SERVER CRASHED (see the error log); restarting
+# What is left.
+USE ne21_dd_ft_force;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `d` text,
+  PRIMARY KEY (`id`),
+  FULLTEXT KEY `ix` (`d`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_force/%';
+name
+ne21_dd_ft_force/fts_<TID>_<IID>_index_1
+ne21_dd_ft_force/fts_<TID>_<IID>_index_2
+ne21_dd_ft_force/fts_<TID>_<IID>_index_3
+ne21_dd_ft_force/fts_<TID>_<IID>_index_4
+ne21_dd_ft_force/fts_<TID>_<IID>_index_5
+ne21_dd_ft_force/fts_<TID>_<IID>_index_6
+ne21_dd_ft_force/fts_<TID>_being_deleted
+ne21_dd_ft_force/fts_<TID>_being_deleted_cache
+ne21_dd_ft_force/fts_<TID>_config
+ne21_dd_ft_force/fts_<TID>_deleted
+ne21_dd_ft_force/fts_<TID>_deleted_cache
+ne21_dd_ft_force/t1
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_ft_force;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_ft_force;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_force/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_force/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- vector table, fault dd, statement: ALTER TABLE t1 FORCE ----
+CREATE DATABASE ne21_dd_vec_force;
+USE ne21_dd_vec_force;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY ix (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_force/%';
+name
+ne21_dd_vec_force/percona_vec_hnsw_<AUX>
+ne21_dd_vec_force/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 FORCE;
+# outcome: ER_LOCK_WAIT_TIMEOUT (1205)
+SHOW WARNINGS;
+Level	Code	Message
+Error	1205	Lock wait timeout exceeded; try restarting transaction
+Error	1815	Internal error:  InnoDB can't drop tablespace object
+Error	1030	Got error 11 - 'InnoDB error' from storage engine
+SET SESSION debug = '-d,fail_while_dropping_dd_object';
+# What is left.
+USE ne21_dd_vec_force;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `ix` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_force/%';
+name
+ne21_dd_vec_force/percona_vec_hnsw_<AUX>
+ne21_dd_vec_force/t1
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_vec_force;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_vec_force;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_force/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_force/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- fulltext table, fault dd, statement: ALTER TABLE t1 DROP INDEX ix ----
+CREATE DATABASE ne21_dd_ft_dropidx;
+USE ne21_dd_ft_dropidx;
+CREATE TABLE t1 (id INT PRIMARY KEY, d TEXT, FULLTEXT KEY ix (d));
+INSERT INTO t1 VALUES (1, 'alpha beta'), (2, 'gamma delta');
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_dropidx/%';
+name
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_1
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_2
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_3
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_4
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_5
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_6
+ne21_dd_ft_dropidx/fts_<TID>_being_deleted
+ne21_dd_ft_dropidx/fts_<TID>_being_deleted_cache
+ne21_dd_ft_dropidx/fts_<TID>_config
+ne21_dd_ft_dropidx/fts_<TID>_deleted
+ne21_dd_ft_dropidx/fts_<TID>_deleted_cache
+ne21_dd_ft_dropidx/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 DROP INDEX ix;
+# outcome: SERVER CRASHED (see the error log); restarting
+# What is left.
+USE ne21_dd_ft_dropidx;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `d` text,
+  PRIMARY KEY (`id`),
+  FULLTEXT KEY `ix` (`d`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_dropidx/%';
+name
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_1
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_2
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_3
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_4
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_5
+ne21_dd_ft_dropidx/fts_<TID>_<IID>_index_6
+ne21_dd_ft_dropidx/fts_<TID>_being_deleted
+ne21_dd_ft_dropidx/fts_<TID>_being_deleted_cache
+ne21_dd_ft_dropidx/fts_<TID>_config
+ne21_dd_ft_dropidx/fts_<TID>_deleted
+ne21_dd_ft_dropidx/fts_<TID>_deleted_cache
+ne21_dd_ft_dropidx/t1
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_ft_dropidx;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_ft_dropidx;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_dropidx/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_dropidx/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- vector table, fault dd, statement: ALTER TABLE t1 DROP INDEX ix ----
+CREATE DATABASE ne21_dd_vec_dropidx;
+USE ne21_dd_vec_dropidx;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY ix (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_dropidx/%';
+name
+ne21_dd_vec_dropidx/percona_vec_hnsw_<AUX>
+ne21_dd_vec_dropidx/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 DROP INDEX ix;
+# outcome: ER_LOCK_WAIT_TIMEOUT (1205)
+SHOW WARNINGS;
+Level	Code	Message
+Error	1205	Lock wait timeout exceeded; try restarting transaction
+Error	1815	Internal error:  InnoDB can't drop tablespace object
+Error	1030	Got error 11 - 'InnoDB error' from storage engine
+SET SESSION debug = '-d,fail_while_dropping_dd_object';
+# What is left.
+USE ne21_dd_vec_dropidx;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `ix` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_dropidx/%';
+name
+ne21_dd_vec_dropidx/percona_vec_hnsw_<AUX>
+ne21_dd_vec_dropidx/t1
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_vec_dropidx;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_vec_dropidx;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_dropidx/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_dropidx/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- plain table, fault dd, statement: DROP TABLE t1 ----
+CREATE DATABASE ne21_dd_plain_droptbl;
+USE ne21_dd_plain_droptbl;
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT);
+INSERT INTO t1 VALUES (1, 1), (2, 2);
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_droptbl/%';
+name
+ne21_dd_plain_droptbl/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+DROP TABLE t1;
+# outcome: ER_LOCK_WAIT_TIMEOUT (1205)
+SHOW WARNINGS;
+Level	Code	Message
+Error	1205	Lock wait timeout exceeded; try restarting transaction
+Error	1815	Internal error:  InnoDB can't drop tablespace object
+Warning	1030	Got error 168 - 'Unknown (generic) error from engine' from storage engine
+Error	3604	Storage engine can't drop table 'ne21_dd_plain_droptbl.t1'
+SET SESSION debug = '-d,fail_while_dropping_dd_object';
+# What is left.
+USE ne21_dd_plain_droptbl;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_droptbl/%';
+name
+ne21_dd_plain_droptbl/t1
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_plain_droptbl;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_plain_droptbl;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_droptbl/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_plain_droptbl/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- fulltext table, fault dd, statement: DROP TABLE t1 ----
+CREATE DATABASE ne21_dd_ft_droptbl;
+USE ne21_dd_ft_droptbl;
+CREATE TABLE t1 (id INT PRIMARY KEY, d TEXT, FULLTEXT KEY ix (d));
+INSERT INTO t1 VALUES (1, 'alpha beta'), (2, 'gamma delta');
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_droptbl/%';
+name
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_1
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_2
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_3
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_4
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_5
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_6
+ne21_dd_ft_droptbl/fts_<TID>_being_deleted
+ne21_dd_ft_droptbl/fts_<TID>_being_deleted_cache
+ne21_dd_ft_droptbl/fts_<TID>_config
+ne21_dd_ft_droptbl/fts_<TID>_deleted
+ne21_dd_ft_droptbl/fts_<TID>_deleted_cache
+ne21_dd_ft_droptbl/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+DROP TABLE t1;
+# outcome: SERVER CRASHED (see the error log); restarting
+# What is left.
+USE ne21_dd_ft_droptbl;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `d` text,
+  PRIMARY KEY (`id`),
+  FULLTEXT KEY `ix` (`d`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_droptbl/%';
+name
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_1
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_2
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_3
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_4
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_5
+ne21_dd_ft_droptbl/fts_<TID>_<IID>_index_6
+ne21_dd_ft_droptbl/fts_<TID>_being_deleted
+ne21_dd_ft_droptbl/fts_<TID>_being_deleted_cache
+ne21_dd_ft_droptbl/fts_<TID>_config
+ne21_dd_ft_droptbl/fts_<TID>_deleted
+ne21_dd_ft_droptbl/fts_<TID>_deleted_cache
+ne21_dd_ft_droptbl/t1
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_ft_droptbl;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_ft_droptbl;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_droptbl/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_ft_droptbl/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- vector table, fault dd, statement: DROP TABLE t1 ----
+CREATE DATABASE ne21_dd_vec_droptbl;
+USE ne21_dd_vec_droptbl;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY ix (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_droptbl/%';
+name
+ne21_dd_vec_droptbl/percona_vec_hnsw_<AUX>
+ne21_dd_vec_droptbl/t1
+SET SESSION debug = '+d,fail_while_dropping_dd_object';
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+DROP TABLE t1;
+# outcome: SERVER CRASHED (see the error log); restarting
+# What is left.
+USE ne21_dd_vec_droptbl;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `ix` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_droptbl/%';
+name
+ne21_dd_vec_droptbl/percona_vec_hnsw_<AUX>
+ne21_dd_vec_droptbl/t1
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_dd_vec_droptbl;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_dd_vec_droptbl;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_droptbl/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_dd_vec_droptbl/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+# ==== fs: schema directory read-only ====
+
+# ---- fulltext table, fault fs, statement: ALTER TABLE t1 DROP INDEX ix ----
+CREATE DATABASE ne21_fs_ft_dropidx;
+USE ne21_fs_ft_dropidx;
+CREATE TABLE t1 (id INT PRIMARY KEY, d TEXT, FULLTEXT KEY ix (d));
+INSERT INTO t1 VALUES (1, 'alpha beta'), (2, 'gamma delta');
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_dropidx/%';
+name
+ne21_fs_ft_dropidx/fts_<TID>_<IID>_index_1
+ne21_fs_ft_dropidx/fts_<TID>_<IID>_index_2
+ne21_fs_ft_dropidx/fts_<TID>_<IID>_index_3
+ne21_fs_ft_dropidx/fts_<TID>_<IID>_index_4
+ne21_fs_ft_dropidx/fts_<TID>_<IID>_index_5
+ne21_fs_ft_dropidx/fts_<TID>_<IID>_index_6
+ne21_fs_ft_dropidx/fts_<TID>_being_deleted
+ne21_fs_ft_dropidx/fts_<TID>_being_deleted_cache
+ne21_fs_ft_dropidx/fts_<TID>_config
+ne21_fs_ft_dropidx/fts_<TID>_deleted
+ne21_fs_ft_dropidx/fts_<TID>_deleted_cache
+ne21_fs_ft_dropidx/t1
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 DROP INDEX ix;
+# outcome:  (0)
+SHOW WARNINGS;
+Level	Code	Message
+# What is left.
+USE ne21_fs_ft_dropidx;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `d` text,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_dropidx/%';
+name
+ne21_fs_ft_dropidx/fts_<TID>_being_deleted
+ne21_fs_ft_dropidx/fts_<TID>_being_deleted_cache
+ne21_fs_ft_dropidx/fts_<TID>_config
+ne21_fs_ft_dropidx/fts_<TID>_deleted
+ne21_fs_ft_dropidx/fts_<TID>_deleted_cache
+ne21_fs_ft_dropidx/t1
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_fs_ft_dropidx;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_fs_ft_dropidx;
+Warnings:
+Warning	3607	Problem while dropping database. Can't remove database directory (Error dropping database (can't rmdir './ne21_fs_ft_dropidx/', errno: 39 - Directory not empty)). Please remove it manually.
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_dropidx/%';
+name
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_dropidx/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+# Clean up by hand so the next case starts fresh.
+
+# ---- vector table, fault fs, statement: ALTER TABLE t1 DROP INDEX ix ----
+CREATE DATABASE ne21_fs_vec_dropidx;
+USE ne21_fs_vec_dropidx;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY ix (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_dropidx/%';
+name
+ne21_fs_vec_dropidx/percona_vec_hnsw_<AUX>
+ne21_fs_vec_dropidx/t1
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+ALTER TABLE t1 DROP INDEX ix;
+# outcome: ER_GET_ERRNO (1030)
+SHOW WARNINGS;
+Level	Code	Message
+Error	1030	Got error 11 - 'InnoDB error' from storage engine
+# What is left.
+USE ne21_fs_vec_dropidx;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `ix` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_dropidx/%';
+name
+ne21_fs_vec_dropidx/percona_vec_hnsw_<AUX>
+ne21_fs_vec_dropidx/t1
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+# got:  (0)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_fs_vec_dropidx;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_fs_vec_dropidx;
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_dropidx/%';
+name
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_dropidx/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+# Clean up by hand so the next case starts fresh.
+
+# ---- plain table, fault fs, statement: DROP TABLE t1 ----
+CREATE DATABASE ne21_fs_plain_droptbl;
+USE ne21_fs_plain_droptbl;
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT);
+INSERT INTO t1 VALUES (1, 1), (2, 2);
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_plain_droptbl/%';
+name
+ne21_fs_plain_droptbl/t1
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+DROP TABLE t1;
+# outcome:  (0)
+SHOW WARNINGS;
+Level	Code	Message
+# What is left.
+USE ne21_fs_plain_droptbl;
+SHOW CREATE TABLE t1;
+# got: ER_NO_SUCH_TABLE (1146)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_plain_droptbl/%';
+name
+t1.ibd
+SELECT COUNT(*) FROM t1;
+# got: ER_NO_SUCH_TABLE (1146)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_fs_plain_droptbl;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_fs_plain_droptbl;
+Warnings:
+Warning	3607	Problem while dropping database. Can't remove database directory (Error dropping database (can't rmdir './ne21_fs_plain_droptbl/', errno: 39 - Directory not empty)). Please remove it manually.
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_plain_droptbl/%';
+name
+t1.ibd
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_plain_droptbl/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+t1.ibd
+# Clean up by hand so the next case starts fresh.
+
+# ---- fulltext table, fault fs, statement: DROP TABLE t1 ----
+CREATE DATABASE ne21_fs_ft_droptbl;
+USE ne21_fs_ft_droptbl;
+CREATE TABLE t1 (id INT PRIMARY KEY, d TEXT, FULLTEXT KEY ix (d));
+INSERT INTO t1 VALUES (1, 'alpha beta'), (2, 'gamma delta');
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_droptbl/%';
+name
+ne21_fs_ft_droptbl/fts_<TID>_<IID>_index_1
+ne21_fs_ft_droptbl/fts_<TID>_<IID>_index_2
+ne21_fs_ft_droptbl/fts_<TID>_<IID>_index_3
+ne21_fs_ft_droptbl/fts_<TID>_<IID>_index_4
+ne21_fs_ft_droptbl/fts_<TID>_<IID>_index_5
+ne21_fs_ft_droptbl/fts_<TID>_<IID>_index_6
+ne21_fs_ft_droptbl/fts_<TID>_being_deleted
+ne21_fs_ft_droptbl/fts_<TID>_being_deleted_cache
+ne21_fs_ft_droptbl/fts_<TID>_config
+ne21_fs_ft_droptbl/fts_<TID>_deleted
+ne21_fs_ft_droptbl/fts_<TID>_deleted_cache
+ne21_fs_ft_droptbl/t1
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+DROP TABLE t1;
+# outcome:  (0)
+SHOW WARNINGS;
+Level	Code	Message
+# What is left.
+USE ne21_fs_ft_droptbl;
+SHOW CREATE TABLE t1;
+# got: ER_NO_SUCH_TABLE (1146)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_droptbl/%';
+name
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+# got: ER_NO_SUCH_TABLE (1146)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_fs_ft_droptbl;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_fs_ft_droptbl;
+Warnings:
+Warning	3607	Problem while dropping database. Can't remove database directory (Error dropping database (can't rmdir './ne21_fs_ft_droptbl/', errno: 39 - Directory not empty)). Please remove it manually.
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_droptbl/%';
+name
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_ft_droptbl/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+fts_<TID>_<IID>_index_1.ibd
+fts_<TID>_<IID>_index_2.ibd
+fts_<TID>_<IID>_index_3.ibd
+fts_<TID>_<IID>_index_4.ibd
+fts_<TID>_<IID>_index_5.ibd
+fts_<TID>_<IID>_index_6.ibd
+fts_<TID>_being_deleted.ibd
+fts_<TID>_being_deleted_cache.ibd
+fts_<TID>_config.ibd
+fts_<TID>_deleted.ibd
+fts_<TID>_deleted_cache.ibd
+t1.ibd
+# Clean up by hand so the next case starts fresh.
+
+# ---- vector table, fault fs, statement: DROP TABLE t1 ----
+CREATE DATABASE ne21_fs_vec_droptbl;
+USE ne21_fs_vec_droptbl;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY ix (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# Aux tables before the fault.
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_droptbl/%';
+name
+ne21_fs_vec_droptbl/percona_vec_hnsw_<AUX>
+ne21_fs_vec_droptbl/t1
+SET SESSION innodb_lock_wait_timeout = 5;
+SET SESSION lock_wait_timeout = 5;
+DROP TABLE t1;
+# outcome:  (0)
+SHOW WARNINGS;
+Level	Code	Message
+# What is left.
+USE ne21_fs_vec_droptbl;
+SHOW CREATE TABLE t1;
+# got: ER_NO_SUCH_TABLE (1146)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_droptbl/%';
+name
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+SELECT COUNT(*) FROM t1;
+# got: ER_NO_SUCH_TABLE (1146)
+# Listings (results hidden; an error here means a lock was left behind).
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM ne21_fs_vec_droptbl;
+# INNODB_TABLES: [] INNODB_TABLESPACES: [] SHOW TABLE STATUS: []
+# DROP DATABASE.
+USE test;
+DROP DATABASE ne21_fs_vec_droptbl;
+Warnings:
+Warning	3607	Problem while dropping database. Can't remove database directory (Error dropping database (can't rmdir './ne21_fs_vec_droptbl/', errno: 39 - Directory not empty)). Please remove it manually.
+# got:  (0)
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_droptbl/%';
+name
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+# Restart, then list INNODB_TABLES (NE-19 crashed here for vector).
+# restart
+SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'ne21_fs_vec_droptbl/%';
+name
+# outcome after restart: listing works
+SELECT * FROM information_schema.innodb_tables;
+# Files still on disk after the restart.
+percona_vec_hnsw_<AUX>.ibd
+t1.ibd
+# Clean up by hand so the next case starts fresh.

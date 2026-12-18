@@ -1,0 +1,78 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # NE-04: innodb_hnsw_max_memory = 0 (unlimited).
+--echo # Load many rows with no refusals (50k here, 1M in the performance runs).
+--echo # The load runs in 10 batches. Per-batch seconds go to
+--echo # var/log/qa_ne_04_timing.log (not the result). An earlier version
+--echo # loaded 50k rows in one statement and did not finish in 90 minutes on
+--echo # a debug build, so the batches show whether inserts slow down as the
+--echo # graph grows.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 0;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_total = 50000
+--let $vq_batch = 5000
+--let $vq_timing = $MYSQLTEST_VARDIR/log/qa_ne_04_timing.log
+--exec echo "NE-04: $vq_total rows in batches of $vq_batch (VECTOR(16), M=16)" > $vq_timing
+--let $vq_b = 0
+--let $vq_first_secs = 0
+--let $vq_last_secs = 0
+while ($vq_b < 10)
+{
+  --let $vq_t0 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+  --let $vq_dim = 16
+  --let $vq_rows = $vq_batch
+  --let $vq_start = `SELECT $vq_b * $vq_batch + 1`
+  --source ../include/qa_fill.inc
+  --let $vq_secs = `SELECT ROUND(UNIX_TIMESTAMP(NOW(6)) - $vq_t0, 1)`
+  --exec echo "batch $vq_b: $vq_secs s" >> $vq_timing
+  if ($vq_b == 0)
+  {
+    --let $vq_first_secs = $vq_secs
+  }
+  --let $vq_last_secs = $vq_secs
+  --inc $vq_b
+}
+--let $vq_dim = 4
+--let $vq_rows = $vq_total
+--let $vq_growth = `SELECT ROUND($vq_last_secs / GREATEST($vq_first_secs, 0.1), 1)`
+--exec echo "last/first batch time: $vq_growth" >> $vq_timing
+--let $vq_growth_ok = `SELECT $vq_growth < 8`
+--echo batch_time_growth_ok: $vq_growth_ok
+if (!$vq_growth_ok)
+{
+  --echo # REVIEW: the last batch took $vq_growth x the first (see the timing log).
+}
+SELECT COUNT(*) FROM t1;
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--echo # A cold load of the whole graph with no limit.
+--source include/restart_mysqld.inc
+SET GLOBAL innodb_hnsw_max_memory = 0;
+--source ../include/qa_self_top1.inc
+--echo # A rebuild with no limit.
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+--source ../include/qa_invariant.inc
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+DROP TABLE t1;

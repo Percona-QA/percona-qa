@@ -1,0 +1,138 @@
+#
+# DML-13: ROLLBACK.
+# The base row is gone and the orphan node stays. The row is never
+# returned by ANN or by an exact scan (spec F4). Labels are not reissued.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=31
+# ---- INSERT, ROLLBACK ----
+BEGIN;
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+INSERT INTO t1 VALUES (101, STRING_TO_VECTOR('[101,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+100
+ROLLBACK;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+30
+29
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+30
+29
+# Orphans: nodes = 32, rows = 30; the two labels are consumed for good.
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=32 distinct_ids=32 distinct_base_pks=32 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=34
+# ---- UPDATE, ROLLBACK: the old vector is still the answer ----
+BEGIN;
+UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 5;
+ROLLBACK;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+30
+# REVIEW (v7 behaviour): after an UPDATE rollback the row's live label
+# must be the old one again; the query above proves it is found.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=34 max_id=35
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=32 base_pk=100 nb=<NB>
+id=33 base_pk=101 nb=<NB>
+id=35 base_pk=5 nb=<NB>
+
+# ---- PK UPDATE, ROLLBACK ----
+BEGIN;
+UPDATE t1 SET id = 500 WHERE id = 6;
+ROLLBACK;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+6
+# ---- statement rollback inside a committed transaction ----
+BEGIN;
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[200,0,0,0]'));
+INSERT INTO t1 VALUES (201, STRING_TO_VECTOR('[201,0,0,0]')), (1, STRING_TO_VECTOR('[1,0,0,0]'));
+ERROR 23000: Duplicate entry '1' for key 't1.PRIMARY'
+COMMIT;
+SELECT id FROM t1 WHERE id >= 200 ORDER BY id;
+id
+200
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[201,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+200
+# ---- implicit rollback: disconnect with an open transaction ----
+BEGIN;
+INSERT INTO t1 VALUES (300, STRING_TO_VECTOR('[300,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[7000,0,0,0]') WHERE id = 7;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[300,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+200
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+# ---- a big rolled-back transaction ----
+BEGIN;
+ROLLBACK;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+31
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+200
+invariant_ok rows=31
+# Orphans persist over restart and are still never returned.
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+200
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+30
+29
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=2038 distinct_ids=2038 distinct_base_pks=2036 dup_ids=0 dup_base_pks=2 labels_contiguous_from_1=0
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=2042
+DROP TABLE t1;

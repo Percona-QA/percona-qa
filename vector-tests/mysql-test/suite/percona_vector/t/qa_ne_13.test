@@ -1,0 +1,86 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # NE-13: dead-node growth.
+--echo # Update the same 100 rows many times (10k in the plan; 100 x 100 here).
+--echo # The aux grows by one node per update (known). ANN stays correct. v8:
+--echo # purge frees old versions of aux rows, so the aux file should stop
+--echo # growing between updates of the same neighbours. File sizes are
+--echo # recorded as ratios for review; latency and memory are measured in the
+--echo # performance runs.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_datadir = `SELECT @@datadir`
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_dim = 8
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--let $vq_aux = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+--let $vq_round = 1
+while ($vq_round <= 100)
+{
+  --disable_query_log
+  eval UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + $vq_round / 1000, ',', $vq_round % 7, ',0,0,0,0,0,0]'));
+  --enable_query_log
+  if ($vq_round == 50)
+  {
+    SET GLOBAL innodb_purge_run_now = ON;
+    --let $wait_timeout = 900
+    --source include/wait_innodb_all_purged.inc
+    --let $vq_size_50 = `SELECT file_size FROM information_schema.innodb_tablespaces WHERE name = 'test/$vq_aux'`
+  }
+  --inc $vq_round
+}
+--echo # Every vector UPDATE commits one aux sub-transaction per callback, so
+--echo # 10k updates leave ~300k transactions for purge (the default 30 s
+--echo # wait timed out once). Wait up to 15 minutes.
+SET GLOBAL innodb_purge_run_now = ON;
+--let $wait_timeout = 900
+--source include/wait_innodb_all_purged.inc
+--let $vq_size_100 = `SELECT file_size FROM information_schema.innodb_tablespaces WHERE name = 'test/$vq_aux'`
+--echo # Nodes: 100 live + 10000 dead (one per update).
+--source ../include/qa_verify.inc
+--echo # REVIEW: aux file growth from update round 50 to 100 (1.0 = stopped growing).
+--let $vq_ok = `SELECT $vq_size_100 <= 2 * $vq_size_50`
+--echo aux_growth_bounded: $vq_ok
+--echo # ANN is still correct.
+--let $vq_miss = 0
+--let $vq_i = 1
+--disable_query_log
+while ($vq_i <= 100)
+{
+  eval SELECT v INTO @vq_q FROM t1 WHERE id = $vq_i;
+  --let $vq_got = `SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+  if ($vq_got != $vq_i)
+  {
+    --inc $vq_miss
+  }
+  --inc $vq_i
+}
+--enable_query_log
+--echo self_top1_misses: $vq_miss
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50.1,2,0,0,0,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # A rebuild drops the dead nodes.
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8);
+--source ../include/qa_verify.inc
+DROP TABLE t1;

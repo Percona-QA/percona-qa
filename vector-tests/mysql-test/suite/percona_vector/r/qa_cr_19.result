@@ -1,0 +1,74 @@
+#
+# CR-19: downgrade (MTR part).
+# Starting the base binary on this datadir is outside MTR (one binary
+# per run; see README for the manual procedure). This test checks what
+# the downgrade path relies on: after the last DROP INDEX (v8) a table
+# carries no hidden column, no aux table, no aux tablespace and no
+# vector metadata in its DD entry, so an older server should open it.
+# With the index present the DD entry does carry vector metadata, which
+# an older server must refuse with a clear error (manual check).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# With the index: vector metadata in the DD entry (values masked).
+SET SESSION debug = '+d,skip_dd_table_access_check';
+SELECT t.name, t.se_private_data FROM mysql.tables t JOIN mysql.schemata s ON s.id = t.schema_id
+WHERE s.name = 'test' AND t.name = 't1';
+name	se_private_data
+t1	NULL
+SELECT i.name, i.type, i.se_private_data, i.options FROM mysql.indexes i
+JOIN mysql.tables t ON t.id = i.table_id JOIN mysql.schemata s ON s.id = t.schema_id
+WHERE s.name = 'test' AND t.name = 't1' ORDER BY i.ordinal_position;
+name	type	se_private_data	options
+PRIMARY	PRIMARY	id=#;root=#;space_id=#;table_id=#;trx_id=#;	flags=#;
+vk	MULTIPLE	id=#;root=#;space_id=#;table_id=#;trx_id=#;	PS_is_vector_index=#;PS_vector_index_params=M\=8\;ef_construction\=200\;metric\=euclidean\;;PS_vector_index_type=hnsw;flags=#;
+SET SESSION debug = '-d,skip_dd_table_access_check';
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+percona_vec_aux_id	3
+ALTER TABLE t1 DROP INDEX vk;
+# After the last DROP: nothing vector-specific remains.
+SET SESSION debug = '+d,skip_dd_table_access_check';
+SELECT t.name, t.se_private_data FROM mysql.tables t JOIN mysql.schemata s ON s.id = t.schema_id
+WHERE s.name = 'test' AND t.name = 't1';
+name	se_private_data
+t1	NULL
+SELECT i.name, i.type, i.options FROM mysql.indexes i
+JOIN mysql.tables t ON t.id = i.table_id JOIN mysql.schemata s ON s.id = t.schema_id
+WHERE s.name = 'test' AND t.name = 't1' ORDER BY i.ordinal_position;
+name	type	options
+PRIMARY	PRIMARY	flags=#;
+SET SESSION debug = '-d,skip_dd_table_access_check';
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+5
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+SELECT name FROM information_schema.innodb_tablespaces WHERE name LIKE 'test/%' ORDER BY name;
+name
+test/t1
+# The table looks like one created without an index.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+SELECT name, n_cols, flag, row_format FROM information_schema.innodb_tables
+WHERE name IN ('test/t1', 'test/t2') ORDER BY name;
+name	n_cols	flag	row_format
+test/t1	5	33	Dynamic
+test/t2	5	33	Dynamic
+DROP TABLE t1, t2;

@@ -1,0 +1,318 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-22 (new): can a crash alone produce PS-11784 (the index in the
+--echo # dictionary, its aux .ibd missing)? kill -9 deletes no file, so only a
+--echo # DDL that creates, drops or moves an aux tablespace can leave the
+--echo # dictionary and the files disagreeing. CR-09..12 and CR-20 crash ADD,
+--echo # DROP INDEX, replace, TRUNCATE, same-schema RENAME, DROP TABLE, OPTIMIZE
+--echo # and FORCE at the free-tree, delete-space, rename-space and drop log
+--echo # steps; all recover consistently. This test covers what they do not:
+--echo #   statements: CREATE TABLE with a vector key, RENAME TABLE to another
+--echo #   schema, DROP DATABASE, ADD COLUMN (a rebuild), plus ADD / replace /
+--echo #   last DROP INDEX / FORCE / DROP TABLE / TRUNCATE again with the two
+--echo #   points they skipped (a table takes one vector index: a second is
+--echo #   refused with ER_NOT_SUPPORTED_YET);
+--echo #   crash points: before/after every InnoDB DDL-log step, including
+--echo #   rename-table and remove-cache, at every occurrence (_1, _2, ...);
+--echo #   after each recovery: vector keys in the dictionary = aux tables in
+--echo #   the dictionary = aux .ibd files, no "is missing" warning for an aux
+--echo #   tablespace, and a vector search on the recovered table (PS-11784
+--echo #   crashes there).
+--echo # Expected: 0 mismatches for every statement. Each crash and its
+--echo # counts go to var/log/qa_cr22_crash_matrix.log.
+--echo #
+--disable_query_log
+call mtr.add_suppression("percona_vec_hnsw_");
+call mtr.add_suppression("Tablespace .* is missing");
+call mtr.add_suppression("Operating system error number 2 in a file operation");
+call mtr.add_suppression("Cannot open datafile");
+call mtr.add_suppression("The error means the system cannot find the path specified");
+call mtr.add_suppression("Could not find a valid tablespace file");
+call mtr.add_suppression("Ignoring tablespace .* because it could not be opened");
+--let $vq_log = $MYSQLTEST_VARDIR/log/qa_cr22_crash_matrix.log
+--let $vq_cols = (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL, c INT
+--let $vq_rows = WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 30) SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), STRING_TO_VECTOR(CONCAT('[0,', n, ',0,0]')), n FROM s
+CREATE DATABASE db2;
+--source ../include/qa_cr22_state.inc
+--let $vq_missing_seen = $vq_missing_total
+
+--let $vq_stmt_n = 12
+while ($vq_stmt_n)
+{
+  # $vq_setup: 0 = nothing, 1 = test.t1 with vk,
+  # 3 = test.t1 without a vector index, 4 = db3.t1 with vk
+  --let $vq_setup = 1
+  if ($vq_stmt_n == 12)
+  {
+    --let $vq_setup = 0
+    --let $vq_stmt = CREATE TABLE test.t1 $vq_cols, VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  }
+  if ($vq_stmt_n == 11)
+  {
+    --let $vq_setup = 3
+    --let $vq_stmt = ALTER TABLE test.t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8)
+  }
+  if ($vq_stmt_n == 10)
+  {
+    --let $vq_stmt = ALTER TABLE test.t1 FORCE
+  }
+  if ($vq_stmt_n == 9)
+  {
+    --let $vq_stmt = ALTER TABLE test.t1 DROP INDEX vk
+  }
+  if ($vq_stmt_n == 8)
+  {
+    --let $vq_stmt = ALTER TABLE test.t1 DROP INDEX vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+  }
+  if ($vq_stmt_n == 7)
+  {
+    --let $vq_stmt = ALTER TABLE test.t1 ADD COLUMN c2 INT
+  }
+  if ($vq_stmt_n == 6)
+  {
+    --let $vq_stmt = TRUNCATE TABLE test.t1
+  }
+  if ($vq_stmt_n == 5)
+  {
+    --let $vq_stmt = RENAME TABLE test.t1 TO test.t2
+  }
+  if ($vq_stmt_n == 4)
+  {
+    --let $vq_stmt = RENAME TABLE test.t1 TO db2.t1
+  }
+  if ($vq_stmt_n == 3)
+  {
+    --let $vq_stmt = DROP TABLE test.t1
+  }
+  if ($vq_stmt_n == 2)
+  {
+    --let $vq_setup = 4
+    --let $vq_stmt = DROP DATABASE db3
+  }
+  if ($vq_stmt_n == 1)
+  {
+    --let $vq_stmt = ALTER TABLE test.t1 FORCE, ALGORITHM=COPY
+  }
+  --let $vq_mism = 0
+  --let $vq_msgs = 0
+  --let $vq_ann_bad = 0
+  --let $vq_point_n = 12
+  while ($vq_point_n)
+  {
+    --let $vq_point = ddl_log_crash_before_free_tree_log
+    if ($vq_point_n == 11)
+    {
+      --let $vq_point = ddl_log_crash_after_free_tree_log
+    }
+    if ($vq_point_n == 10)
+    {
+      --let $vq_point = ddl_log_crash_before_delete_space_log
+    }
+    if ($vq_point_n == 9)
+    {
+      --let $vq_point = ddl_log_crash_after_delete_space_log
+    }
+    if ($vq_point_n == 8)
+    {
+      --let $vq_point = ddl_log_crash_before_rename_space_log
+    }
+    if ($vq_point_n == 7)
+    {
+      --let $vq_point = ddl_log_crash_after_rename_space_log
+    }
+    if ($vq_point_n == 6)
+    {
+      --let $vq_point = ddl_log_crash_before_drop_log
+    }
+    if ($vq_point_n == 5)
+    {
+      --let $vq_point = ddl_log_crash_after_drop_log
+    }
+    if ($vq_point_n == 4)
+    {
+      --let $vq_point = ddl_log_crash_before_rename_table_log
+    }
+    if ($vq_point_n == 3)
+    {
+      --let $vq_point = ddl_log_crash_after_rename_table_log
+    }
+    if ($vq_point_n == 2)
+    {
+      --let $vq_point = ddl_log_crash_before_remove_cache_log
+    }
+    if ($vq_point_n == 1)
+    {
+      --let $vq_point = ddl_log_crash_after_remove_cache_log
+    }
+    --let $vq_count = 1
+    --let $vq_did_crash = 1
+    while ($vq_did_crash)
+    {
+      # ---- setup
+      if ($vq_setup == 1)
+      {
+        eval CREATE TABLE test.t1 $vq_cols, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+      }
+      if ($vq_setup == 3)
+      {
+        eval CREATE TABLE test.t1 $vq_cols);
+      }
+      if ($vq_setup == 4)
+      {
+        CREATE DATABASE db3;
+        eval CREATE TABLE db3.t1 $vq_cols, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+        eval INSERT INTO db3.t1 $vq_rows;
+      }
+      if ($vq_setup)
+      {
+        if ($vq_setup != 4)
+        {
+          eval INSERT INTO test.t1 $vq_rows;
+        }
+      }
+      # ---- the statement, crashed at the n-th occurrence of the point
+      --let $vq_dbug = `SELECT CONCAT('$vq_point', '_', $vq_count)`
+      SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+      eval SET SESSION debug = '+d,$vq_dbug';
+      --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      --disable_result_log
+      --error 0,CR_SERVER_LOST
+      eval $vq_stmt;
+      --enable_result_log
+      --let $vq_did_crash = 0
+      if ($mysql_errno == 2013)
+      {
+        --let $vq_did_crash = 1
+        --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+        --source include/wait_until_connected_again.inc
+        --disable_query_log
+        # ---- state after recovery
+        --source ../include/qa_cr22_state.inc
+        --let $vq_missing_new = `SELECT $vq_missing_total - $vq_missing_seen`
+        --let $vq_missing_seen = $vq_missing_total
+        --let $vq_state = consistent
+        # Startup messages alone (the cross-schema RENAME: "not in a sub-directory
+        # named for the schema" / "is missing!" before the rollback moves the file
+        # back) are counted separately; a mismatch is a lost or stray aux.
+        if ($vq_missing_new)
+        {
+          --inc $vq_msgs
+        }
+        if (`SELECT NOT ($vq_keys = $vq_auxdd AND $vq_auxdd = $vq_auxpath AND $vq_auxpath = $vq_auxfiles)`)
+        {
+          --let $vq_state = MISMATCH
+          if (`SELECT $vq_keys > $vq_auxpath`)
+          {
+            --let $vq_state = MISMATCH-MISSING-AUX (PS-11784 pattern)
+          }
+          if (`SELECT $vq_auxfiles > $vq_keys OR $vq_auxdd > $vq_keys`)
+          {
+            --let $vq_state = MISMATCH-ORPHAN-AUX
+          }
+          --inc $vq_mism
+        }
+        # ---- a vector search on whichever table carries the key, when consistent
+        --let $vq_ann = -
+        if ($vq_state == consistent)
+        {
+          # $vq_keys = 0: no vector table survived the crash (e.g. CREATE rolled back)
+          --let $vq_tbl = none
+          if ($vq_keys)
+          {
+            --let $vq_tbl = `SELECT IFNULL((SELECT CONCAT(table_schema, '.', table_name) FROM information_schema.statistics WHERE table_schema IN ('test', 'db2', 'db3') AND index_name = 'vk' LIMIT 1), (SELECT CONCAT(table_schema, '.', table_name) FROM information_schema.statistics WHERE table_schema IN ('test', 'db2', 'db3') AND index_name = 'vk2' LIMIT 1))`
+          }
+          if ($vq_tbl != none)
+          {
+            --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+            SET @vq_ann = 'error';
+            --error 0,CR_SERVER_LOST,ER_INDEX_CORRUPT,ER_INNODB_INDEX_CORRUPT,ER_TABLESPACE_MISSING
+            eval SELECT IFNULL(MAX(id), 'none') INTO @vq_ann FROM (SELECT id FROM $vq_tbl ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1) x;
+            --let $vq_ann_errno = $mysql_errno
+            if ($vq_ann_errno != 2013)
+            {
+              --let $vq_ann = `SELECT @vq_ann`
+            }
+            if ($vq_ann_errno == 2013)
+            {
+              --let $vq_ann = CRASHED
+              --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+              --source include/wait_until_connected_again.inc
+              --disable_query_log
+            }
+            if ($vq_ann_errno != 2013)
+            {
+              --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+            }
+            if ($vq_ann != 7)
+            {
+              --inc $vq_ann_bad
+            }
+          }
+        }
+        --exec echo "$vq_stmt @ $vq_dbug: keys $vq_keys, aux in DD $vq_auxdd, aux file at its DD path $vq_auxpath, aux files on disk $vq_auxfiles, new 'is missing' $vq_missing_new, search [7] -> $vq_ann: $vq_state" >> $vq_log
+      }
+      if (!$vq_did_crash)
+      {
+        --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+        eval SET SESSION debug = '-d,$vq_dbug';
+      }
+      # ---- cleanup (allowed to crash: a mismatched aux may not drop cleanly)
+      --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      --disable_warnings
+      --error 0,CR_SERVER_LOST,ER_DB_DROP_EXISTS,ER_BAD_DB_ERROR
+      DROP TABLE IF EXISTS test.t1, test.t2, db2.t1;
+      --let $vq_drop_errno = $mysql_errno
+      --enable_warnings
+      if ($vq_drop_errno == 2013)
+      {
+        --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+        --source include/wait_until_connected_again.inc
+        --disable_query_log
+        --exec echo "  cleanup DROP TABLE crashed after $vq_stmt @ $vq_dbug" >> $vq_log
+      }
+      if ($vq_drop_errno != 2013)
+      {
+        --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      }
+      --disable_warnings
+      DROP DATABASE IF EXISTS db3;
+      --enable_warnings
+      --inc $vq_count
+      if ($vq_count > 8)
+      {
+        --let $vq_did_crash = 0
+      }
+    }
+    --dec $vq_point_n
+  }
+  --echo $vq_stmt: dictionary/file mismatches after a crash: $vq_mism, failed searches: $vq_ann_bad
+  if ($vq_msgs)
+  {
+    --echo   REVIEW: recoveries with missing-tablespace messages at startup: $vq_msgs
+  }
+  --dec $vq_stmt_n
+}
+DROP DATABASE db2;
+--enable_query_log
+--let $vq_tn = test/t1
+--source ../include/qa_no_leftovers.inc
+--disable_query_log
+--enable_query_log

@@ -1,0 +1,87 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-04: STATEMENT and MIXED binlog formats.
+--echo # RB-02 repeated with binlog_format=STATEMENT and MIXED: the base tables
+--echo # converge; no unsafe-statement warnings come from the hidden column.
+--echo #
+--source include/rpl/init_source_replica.inc
+--disable_query_log
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+--enable_query_log
+--disable_warnings
+--let $vq_fmt_n = 2
+while ($vq_fmt_n)
+{
+  if ($vq_fmt_n == 2)
+  {
+    --let $vq_fmt = STATEMENT
+  }
+  if ($vq_fmt_n == 1)
+  {
+    --let $vq_fmt = MIXED
+  }
+  --echo # ---- binlog_format = $vq_fmt ----
+  eval SET SESSION binlog_format = '$vq_fmt';
+  --enable_warnings
+  CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                   VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')),
+                                (3, STRING_TO_VECTOR('[3,0,0,0]')), (4, STRING_TO_VECTOR('[4,0,0,0]'));
+  INSERT INTO t1 (id, v) SELECT id + 100, STRING_TO_VECTOR(CONCAT('[', id + 100, ',0,0,0]')) FROM t1;
+  UPDATE t1 SET v = STRING_TO_VECTOR('[40,0,0,0]') WHERE id = 4;
+  UPDATE t1 SET id = 30 WHERE id = 3;
+  UPDATE t1 SET c = 7 WHERE id > 100;
+  DELETE FROM t1 WHERE id = 1;
+  REPLACE INTO t1 (id, v) VALUES (2, STRING_TO_VECTOR('[22,0,0,0]'));
+  INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[0,1,0,0]')) ON DUPLICATE KEY UPDATE v = VALUES(v);
+  --echo # A statement that is deterministic but orders by distance.
+  DELETE FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[104,0,0,0]'), 'EUCLIDEAN'), id LIMIT 1;
+  UPDATE t1 SET c = 9 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN'), id LIMIT 2;
+  --echo # (Warnings are printed after each statement above: none may mention the hidden column.)
+  --disable_warnings
+  --source include/rpl/sync_to_replica.inc
+  --let $diff_tables = master:t1, slave:t1
+  --source include/diff_tables.inc
+  --let $vq_tn = test/t1
+  --let $vq_table = t1
+  --let $vq_allow_orphans = 1
+  --source suite/percona_vector/include/qa_invariant.inc
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  --source include/rpl/connection_source.inc
+  DROP TABLE t1;
+  --dec $vq_fmt_n
+}
+SET SESSION binlog_format = DEFAULT;
+--enable_warnings
+--echo # No unsafe-statement warning names the hidden column or the aux.
+# By design, every statement that calls DISTANCE() is unsafe for SBR
+# (Item_func_vector_distance::do_itemize: the SIMD kernel, and so the
+# float result, can differ between source and replica). Under STATEMENT
+# the two ORDER BY DISTANCE statements warn; under MIXED they go as rows.
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_select = Unsafe statement written to the binary log.*(percona_vec|hidden)
+--let $assert_count = 0
+--let $assert_text = No unsafe-statement warnings about the hidden column
+--source include/assert_grep.inc
+--let $assert_select = Unsafe statement written to the binary log.*ORDER BY DISTANCE
+--let $assert_count = 2
+--let $assert_text = REVIEW: DISTANCE() with LIMIT flagged unsafe for STATEMENT format
+--source include/assert_grep.inc
+--source include/rpl/deinit.inc

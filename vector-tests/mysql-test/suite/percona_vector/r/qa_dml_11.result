@@ -1,0 +1,116 @@
+#
+# DML-11: PK reuse.
+# Delete id 7, insert a new id 7 with a different vector. The old node
+# is skipped by the label check; the new row appears at its true
+# distance and only once.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+DELETE FROM t1 WHERE id = 7;
+INSERT INTO t1 VALUES (7, STRING_TO_VECTOR('[700,0,0,0]'));
+# Old position: 7 is not returned (the old node still names pk 7).
+# LIMIT 2: rows 5 and 9 tie for third place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+6
+8
+# New position.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[700,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+# Returned once, never twice, for any LIMIT.
+SELECT COUNT(*) AS times_returned FROM
+(SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d
+WHERE id = 7;
+times_returned
+0
+# Two nodes name pk 7; only the newest label is live.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=52 max_id=51
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+id=51 base_pk=7 nb=<NB>
+
+# Same in one transaction, and reusing the same vector.
+BEGIN;
+DELETE FROM t1 WHERE id = 8;
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[8,0,0,0]'));
+COMMIT;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[8,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+8
+SELECT COUNT(*) AS times_returned FROM
+(SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[8,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d
+WHERE id = 8;
+times_returned
+1
+# Reuse many times.
+SELECT id, VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	VECTOR_TO_STRING(v)
+9	[2.05000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT COUNT(*) AS times_returned FROM
+(SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d
+WHERE id = 9;
+times_returned
+1
+invariant_ok rows=50
+# restart
+# LIMIT 2: rows 5 and 9 tie for third place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+6
+8
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[700,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+DROP TABLE t1;

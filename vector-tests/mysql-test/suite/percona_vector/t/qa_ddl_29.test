@@ -1,0 +1,124 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-29: same-name DROP + ADD, and repairing a corrupt index.
+--echo # An identical same-name DROP+ADD in one statement is not a change: the
+--echo # aux is kept, so it does NOT repair a corrupt index. FORCE, or a
+--echo # DROP+ADD under a new name (or with different parameters), rebuilds it.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+
+--echo # ---- the no-op ----
+--let $vq_aux_before = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+--source ../include/qa_dump.inc
+--enable_info
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 4);
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE HNSW (m = 4);
+--disable_info
+--let $vq_aux_after = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+if ($vq_aux_before != $vq_aux_after)
+{
+  --echo ERROR: identical DROP+ADD recreated the aux
+}
+--source ../include/qa_dump.inc
+
+--echo # ---- corrupt the index ----
+--source include/restart_mysqld.inc
+SET SESSION DEBUG = '+d,vec_aux_node_missing';
+--replace_regex /names node [0-9]+/names node <ENTRY>/
+--error ER_INNODB_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET SESSION DEBUG = '-d,vec_aux_node_missing';
+--echo # Sticky.
+--error ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # The base table is fine.
+SELECT COUNT(*) FROM t1 FORCE INDEX (PRIMARY);
+--echo # REVIEW: CHECK TABLE on a table whose vector index is flagged corrupt.
+CHECK TABLE t1;
+--echo # DML while corrupt.
+--echo # REVIEW: record whether INSERT is refused or accepted while corrupt.
+--error 0,ER_INDEX_CORRUPT,ER_INNODB_INDEX_CORRUPT
+INSERT INTO t1 VALUES (51, STRING_TO_VECTOR('[51,0,0,0]'));
+--echo # got: $mysql_errname ($mysql_errno)
+
+--echo # ---- the identical DROP+ADD does not repair ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 4);
+--error ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # ---- repair 1: ALTER TABLE ... FORCE ----
+--echo # REVIEW: FORCE copies the hidden column; whether it rebuilds the graph
+--echo # (and clears the corrupt flag) is not specified.
+--error 0,ER_INDEX_CORRUPT,ER_INNODB_INDEX_CORRUPT
+ALTER TABLE t1 FORCE;
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+
+--echo # ---- repair 2: DROP+ADD under a new name ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 4);
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--echo # ---- repair 3: same name, different parameters ----
+--source include/restart_mysqld.inc
+SET SESSION DEBUG = '+d,vec_aux_node_missing';
+--replace_regex /names node [0-9]+/names node <ENTRY>/
+--error ER_INNODB_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET SESSION DEBUG = '-d,vec_aux_node_missing';
+--echo # PS-11617 (fixed by 8437132): a same-name DROP+ADD with different
+--echo # parameters rebuilds the index, so it applies M = 6 and repairs it.
+--echo # Expected: the SELECT returns 1 and SHOW CREATE TABLE shows M=6.
+ALTER TABLE t1 DROP KEY vk2, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 6);
+--error 0,ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE t1;
+--echo # Repair with FORCE so the rest of the test runs.
+ALTER TABLE t1 FORCE;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_verify.inc
+
+--echo # ---- repair 4: separate DROP then ADD (labels restart) ----
+--source include/restart_mysqld.inc
+SET SESSION DEBUG = '+d,vec_aux_node_missing';
+--replace_regex /names node [0-9]+/names node <ENTRY>/
+--error ER_INNODB_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SET SESSION DEBUG = '-d,vec_aux_node_missing';
+ALTER TABLE t1 DROP KEY vk2;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 4);
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--echo # The corrupt flag does not survive the repair across a restart.
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_verify.inc
+DROP TABLE t1;

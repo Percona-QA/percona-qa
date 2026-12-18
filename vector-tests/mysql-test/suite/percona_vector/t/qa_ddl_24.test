@@ -1,0 +1,102 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-24: the reserved hidden column name percona_vec_aux_id.
+--echo # A user column may not take it, on any table (with or without a vector
+--echo # index), in any letter case, by CREATE, ADD, CHANGE or RENAME COLUMN.
+--echo #
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 percona_vec_aux_id BIGINT, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, percona_vec_aux_id BIGINT);
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, PERCONA_VEC_AUX_ID INT);
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, `Percona_Vec_Aux_Id` INT);
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 (percona_vec_aux_id BIGINT UNSIGNED PRIMARY KEY);
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY,
+                 percona_vec_aux_id INT GENERATED ALWAYS AS (id + 1) VIRTUAL);
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t1 AS SELECT 1 AS id, 2 AS percona_vec_aux_id;
+--error ER_WRONG_COLUMN_NAME
+CREATE TEMPORARY TABLE t1 (id INT PRIMARY KEY, percona_vec_aux_id INT);
+
+--echo # Look-alikes are fine.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 percona_vec_aux_id2 INT, percona_vec_aux INT, vec_aux_id INT,
+                 VECTOR KEY vk (v) TYPE hnsw);
+SHOW CREATE TABLE t1;
+
+--echo # ALTER paths, with the vector index present.
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 ADD COLUMN percona_vec_aux_id INT;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 ADD COLUMN Percona_Vec_Aux_Id INT, ALGORITHM=COPY;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 CHANGE vec_aux_id percona_vec_aux_id INT;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 RENAME COLUMN vec_aux_id TO percona_vec_aux_id;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 RENAME COLUMN vec_aux_id TO PERCONA_VEC_AUX_ID, ALGORITHM=INPLACE;
+--echo # The hidden column itself cannot be addressed.
+--error ER_CANT_DROP_FIELD_OR_KEY,ER_BAD_FIELD_ERROR
+ALTER TABLE t1 DROP COLUMN percona_vec_aux_id;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_BAD_FIELD_ERROR,ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 RENAME COLUMN percona_vec_aux_id TO x;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_BAD_FIELD_ERROR,ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 MODIFY percona_vec_aux_id INT;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_KEY_COLUMN_DOES_NOT_EXITS,ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 ADD KEY k (percona_vec_aux_id);
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_BAD_FIELD_ERROR
+SELECT percona_vec_aux_id FROM t1;
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 (id, v, percona_vec_aux_id) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 5);
+--error ER_BAD_FIELD_ERROR
+UPDATE t1 SET percona_vec_aux_id = 5;
+--echo # SELECT * never shows it.
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SELECT * FROM t1;
+
+--echo # ALTER paths after the last DROP (no hidden column any more): still reserved.
+ALTER TABLE t1 DROP KEY vk;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 ADD COLUMN percona_vec_aux_id INT;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t1 RENAME COLUMN vec_aux_id TO percona_vec_aux_id;
+DROP TABLE t1;
+
+--echo # On a plain table.
+CREATE TABLE t2 (id INT PRIMARY KEY, c INT);
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t2 ADD COLUMN percona_vec_aux_id INT;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t2 CHANGE c percona_vec_aux_id INT;
+--echo # REVIEW: views and derived tables are not stored tables.
+--error 0,ER_WRONG_COLUMN_NAME
+CREATE VIEW v2 AS SELECT id AS percona_vec_aux_id FROM t2;
+--echo # got: $mysql_errname ($mysql_errno)
+DROP VIEW IF EXISTS v2;
+SELECT percona_vec_aux_id FROM (SELECT id AS percona_vec_aux_id FROM t2) dt;
+DROP TABLE t2;

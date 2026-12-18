@@ -1,0 +1,674 @@
+#
+# DDL-14: table rebuilds that keep the vector index.
+# INPLACE rebuilds copy the hidden label column with the rows: the
+# label -> pk pairs stay identical (stale nodes of deleted/updated rows
+# are dropped) and the counter advances only by the probes (+1 per
+# next_id probe).
+# Observed (v8): COPY rebuilds (ALGORITHM=COPY, a column type change,
+# ORDER BY) relabel 1..N in PK order and reset the counter to N+1, so
+# labels already handed out are issued again. REVIEW with the developer.
+# Either way the index must answer the same.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+c INT, e INT, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET c = id, e = id;
+# Leave holes and an updated vector, so labels are not just 1..N.
+DELETE FROM t1 WHERE id IN (4, 9);
+UPDATE t1 SET v = STRING_TO_VECTOR('[100,0,0,0]') WHERE id = 12;
+# Baseline.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=32 max_id=31
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=12 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=32
+# ---- ALTER TABLE t1 FORCE ----
+ALTER TABLE t1 FORCE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=31
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=12 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=33
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 FORCE, ALGORITHM=COPY ----
+ALTER TABLE t1 FORCE, ALGORITHM=COPY;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=29
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 ENGINE=InnoDB ----
+ALTER TABLE t1 ENGINE=InnoDB;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=30
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 ADD COLUMN d INT DEFAULT 7, ALGORITHM=INPLACE ----
+ALTER TABLE t1 ADD COLUMN d INT DEFAULT 7, ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=31
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 DROP COLUMN d, ALGORITHM=INPLACE ----
+ALTER TABLE t1 DROP COLUMN d, ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=32
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 MODIFY COLUMN e INT AFTER id, ALGORITHM=INPLACE ----
+ALTER TABLE t1 MODIFY COLUMN e INT AFTER id, ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=33
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 MODIFY COLUMN e BIGINT, ALGORITHM=COPY ----
+ALTER TABLE t1 MODIFY COLUMN e BIGINT, ALGORITHM=COPY;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=29
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 ROW_FORMAT=COMPACT ----
+ALTER TABLE t1 ROW_FORMAT=COMPACT;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=30
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 ROW_FORMAT=DYNAMIC, ALGORITHM=INPLACE ----
+ALTER TABLE t1 ROW_FORMAT=DYNAMIC, ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=31
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 ADD KEY kc (c), ALGORITHM=INPLACE ----
+ALTER TABLE t1 ADD KEY kc (c), ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=32
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- ALTER TABLE t1 DROP KEY kc, ADD UNIQUE KEY uc (c) ----
+ALTER TABLE t1 DROP KEY kc, ADD UNIQUE KEY uc (c);
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=33
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ---- OPTIMIZE TABLE t1 ----
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=34
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+12
+# ALTER TABLE ... ORDER BY is a COPY rebuild in a different row order.
+# REVIEW: ORDER BY is ignored by InnoDB with a PK; labels must not change.
+ALTER TABLE t1 ORDER BY c DESC;
+Warnings:
+Warning	1105	ORDER BY ignored as there is a user-defined clustered index in the table 't1'
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=29
+# Restart and compare again.
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=29 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=5 nb=<NB>
+id=5 base_pk=6 nb=<NB>
+id=6 base_pk=7 nb=<NB>
+id=7 base_pk=8 nb=<NB>
+id=8 base_pk=10 nb=<NB>
+id=9 base_pk=11 nb=<NB>
+id=10 base_pk=12 nb=<NB>
+id=11 base_pk=13 nb=<NB>
+id=12 base_pk=14 nb=<NB>
+id=13 base_pk=15 nb=<NB>
+id=14 base_pk=16 nb=<NB>
+id=15 base_pk=17 nb=<NB>
+id=16 base_pk=18 nb=<NB>
+id=17 base_pk=19 nb=<NB>
+id=18 base_pk=20 nb=<NB>
+id=19 base_pk=21 nb=<NB>
+id=20 base_pk=22 nb=<NB>
+id=21 base_pk=23 nb=<NB>
+id=22 base_pk=24 nb=<NB>
+id=23 base_pk=25 nb=<NB>
+id=24 base_pk=26 nb=<NB>
+id=25 base_pk=27 nb=<NB>
+id=26 base_pk=28 nb=<NB>
+id=27 base_pk=29 nb=<NB>
+id=28 base_pk=30 nb=<NB>
+
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=30
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=28 distinct_ids=28 distinct_base_pks=28 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

@@ -1,0 +1,95 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # PS-11588 verification: a repeated HNSW option is refused with
+--echo # ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER. Complements the developer's
+--echo # syntax test and qa_ddl_04 / qa_ps11612 with: the same value repeated,
+--echo # three occurrences, a quoted key, the order of checks against value and
+--echo # name errors, a same-name DROP + ADD (the old index must stay), and a
+--echo # prepared statement.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')),
+                      (3, STRING_TO_VECTOR('[3,0,0,0]')), (4, STRING_TO_VECTOR('[4,0,0,0]'));
+
+--echo # ---- the same value twice, and three occurrences ----
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, M = 8));
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (metric = cosine, metric = cosine));
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE HNSW (M = 8, ef_construction = 100, m = 8, M = 8));
+
+--echo # ---- a quoted key is the same key ----
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER,ER_PARSE_ERROR
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (`M` = 8, M = 16));
+--echo # got: $mysql_errname
+
+--echo # ---- order of checks: options are read left to right ----
+--echo # A bad first value is reported before the duplicate.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 1, M = 8));
+--echo # A duplicate is reported before a bad second value.
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, M = 1));
+--echo # An unknown key, repeated, is reported as unknown.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (foo = 1, foo = 1));
+--echo # An unknown key between two M is reported first.
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, foo = 1, M = 8));
+--disable_query_log
+--let $vq_t2 = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't2'`
+--enable_query_log
+--echo t2_created_by_any_refused_statement: $vq_t2
+
+--echo # ---- same-name DROP + ADD with a duplicate: refused, old index kept ----
+--disable_query_log
+--let $vq_iid = SELECT i.INDEX_ID FROM information_schema.INNODB_INDEXES i JOIN information_schema.INNODB_TABLES t USING (TABLE_ID) WHERE t.NAME = 'test/t1' AND i.NAME = 'vk'
+--let $vq_before = `$vq_iid`
+--enable_query_log
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, m = 12);
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12, m = 12), ALGORITHM=COPY;
+--disable_query_log
+--let $vq_after = `$vq_iid`
+--let $vq_same = `SELECT '$vq_before' = '$vq_after'`
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE t1, Create Table, 1)
+--let $vq_params = `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX('$vq_ddl', 'USING ', -1), ')', 1)`
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3.1,0,0,0]'), 'EUCLIDEAN') LIMIT 1", type, 1)
+--let $vq_t = `SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3.1,0,0,0]'), 'EUCLIDEAN') LIMIT 1`
+--enable_query_log
+--echo index_kept: $vq_same params=$vq_params) plan=$vq_p top1=$vq_t
+
+--echo # ---- prepared statement, executed twice ----
+PREPARE s FROM 'CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (ef_construction = 64, EF_Construction = 64))';
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+EXECUTE s;
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+--echo # ---- the options without duplicates still work ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (m = 8, EF_CONSTRUCTION = 64, Metric = COSINE));
+--disable_query_log
+--let $vq_ddl = query_get_value(SHOW CREATE TABLE t2, Create Table, 1)
+--let $vq_params = `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX('$vq_ddl', 'USING ', -1), ')', 1)`
+--enable_query_log
+--echo t2 params=$vq_params)
+DROP TABLE t1, t2;

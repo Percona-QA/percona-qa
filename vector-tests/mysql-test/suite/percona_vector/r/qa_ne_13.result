@@ -1,0 +1,34 @@
+#
+# NE-13: dead-node growth.
+# Update the same 100 rows many times (10k in the plan; 100 x 100 here).
+# The aux grows by one node per update (known). ANN stays correct. v8:
+# purge frees old versions of aux rows, so the aux file should stop
+# growing between updates of the same neighbours. File sizes are
+# recorded as ratios for review; latency and memory are measured in the
+# performance runs.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SET GLOBAL innodb_purge_run_now = ON;
+# Every vector UPDATE commits one aux sub-transaction per callback, so
+# 10k updates leave ~300k transactions for purge (the default 30 s
+# wait timed out once). Wait up to 15 minutes.
+SET GLOBAL innodb_purge_run_now = ON;
+# Nodes: 100 live + 10000 dead (one per update).
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=10100 distinct_ids=10100 distinct_base_pks=100 dup_ids=0 dup_base_pks=10000 labels_contiguous_from_1=1
+# REVIEW: aux file growth from update round 50 to 100 (1.0 = stopped growing).
+aux_growth_bounded: 1
+# ANN is still correct.
+self_top1_misses: 0
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50.1,2,0,0,0,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+50
+# A rebuild drops the dead nodes.
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8);
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+DROP TABLE t1;

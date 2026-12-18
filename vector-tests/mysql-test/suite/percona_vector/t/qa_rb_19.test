@@ -1,0 +1,169 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_clone_plugin.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # RB-19: backups taken while vector DDL and DML run.
+--echo # (a) CLONE LOCAL while ADD VECTOR INDEX is parked mid-build: the clone
+--echo #     either waits for the DDL or copies a consistent state - on the
+--echo #     cloned datadir the table has the index with a clean graph, or no
+--echo #     index and no aux; never a half-built aux.
+--echo # (b) The same while a DROP INDEX + ADD replace is parked.
+--echo # (c) mysqldump --single-transaction under concurrent vector writes:
+--echo #     the dump is one snapshot (a counter row written in the same
+--echo #     transaction as each insert must match the rows dumped), and the
+--echo #     reload builds a clean graph.
+--echo #
+--disable_query_log
+call mtr.add_suppression("\\[Warning\\] .*MY-\\d+.* Non innodb table: .* is not cloned and is empty.");
+call mtr.add_suppression("\\[Warning\\] .*MY-\\d+.* Clone removing all user data for provisioning: .*");
+--enable_query_log
+--replace_result $CLONE_PLUGIN CLONE_PLUGIN
+--eval INSTALL PLUGIN clone SONAME '$CLONE_PLUGIN'
+--let $CLONE_DATADIR = $MYSQL_TMP_DIR/vq_clone19
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_mask = /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+
+--let $vq_case = 2
+while ($vq_case)
+{
+  CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+  --let $vq_rows = 3000
+  --source ../include/qa_fill.inc
+  if ($vq_case == 2)
+  {
+    --echo # ---- (a) clone during ADD VECTOR INDEX ----
+    --let $vq_stmt = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8)
+  }
+  if ($vq_case == 1)
+  {
+    --echo # ---- (b) clone during DROP INDEX + ADD replace ----
+    ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16)
+  }
+  --connect (ddl, localhost, root,,test)
+  SET DEBUG_SYNC = 'alter_table_inplace_after_lock_downgrade SIGNAL in_ddl WAIT_FOR go';
+  --send_eval $vq_stmt
+  --connection default
+  SET DEBUG_SYNC = 'now WAIT_FOR in_ddl TIMEOUT 60';
+  --echo # The DDL is parked. Start the clone; it may wait for the DDL.
+  --connect (cl, localhost, root,,test)
+  --replace_result $CLONE_DATADIR CLONE_DATADIR
+  --send_eval CLONE LOCAL DATA DIRECTORY = '$CLONE_DATADIR'
+  --connection default
+  --echo # Let the clone run or block for a moment, then release the DDL.
+  --sleep 3
+  SET DEBUG_SYNC = 'now SIGNAL go';
+  --connection ddl
+  --reap
+  --disconnect ddl
+  --connection cl
+  --error 0,ER_CLONE_DDL_IN_PROGRESS,ER_LOCK_WAIT_TIMEOUT
+  --reap
+  --let $vq_clone_err = $mysql_errname
+  --disconnect cl
+  --connection default
+  SET DEBUG_SYNC = 'RESET';
+  --echo # clone outcome: [$vq_clone_err]
+  --let $vq_have_clone = `SELECT '$vq_clone_err' = ''`
+  if ($vq_have_clone)
+  {
+    --let $restart_parameters = restart: --datadir=$CLONE_DATADIR
+    --replace_result $CLONE_DATADIR CLONE_DATADIR
+    --source include/restart_mysqld.inc
+    --echo # On the clone: one consistent state.
+    --replace_regex $vq_mask
+    SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/%' ORDER BY name;
+    --let $vq_idx = `SELECT COUNT(*) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+    --let $vq_ddkey = `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = 'test' AND table_name = 't1' AND index_name IN ('vk', 'vk2')`
+    --let $vq_consistent = `SELECT $vq_idx = $vq_ddkey`
+    --echo aux_matches_index_definition: $vq_consistent
+    SELECT COUNT(*) FROM t1;
+    CHECK TABLE t1;
+    if ($vq_idx)
+    {
+      --source ../include/qa_invariant.inc
+      --source ../include/qa_self_top1.inc
+    }
+    --let $restart_parameters = restart:
+    --source include/restart_mysqld.inc
+    --force-rmdir $CLONE_DATADIR
+  }
+  --echo # On the donor, after the DDL finished.
+  SHOW CREATE TABLE t1;
+  --source ../include/qa_invariant.inc
+  DROP TABLE t1;
+  --dec $vq_case
+}
+
+--echo # ---- (c) mysqldump --single-transaction under concurrent writes ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE cnt (k INT PRIMARY KEY, n INT);
+INSERT INTO cnt VALUES (1, 0);
+--let $vq_rows = 1000
+--source ../include/qa_fill.inc
+UPDATE cnt SET n = 1000;
+DELIMITER |;
+CREATE PROCEDURE wl()
+BEGIN
+  DECLARE i INT DEFAULT 1001;
+  WHILE i <= 6000 DO
+    START TRANSACTION;
+    INSERT INTO t1 VALUES (i, STRING_TO_VECTOR(CONCAT('[', i, ',0,0,0]')));
+    UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', i - 1000, ',7,7,7]')) WHERE id = i - 1000;
+    UPDATE cnt SET n = i WHERE k = 1;
+    COMMIT;
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+--connect (w1, localhost, root,,test)
+--send CALL wl()
+--connection default
+let $wait_condition = SELECT n >= 2000 FROM cnt;
+--source include/wait_condition.inc
+--exec $MYSQL_DUMP --single-transaction --set-gtid-purged=OFF --skip-routines test t1 cnt > $MYSQLTEST_VARDIR/tmp/qa_rb_19.sql
+--connection w1
+--reap
+--disconnect w1
+--connection default
+CREATE DATABASE db2;
+--exec $MYSQL db2 < $MYSQLTEST_VARDIR/tmp/qa_rb_19.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/qa_rb_19.sql
+--echo # One snapshot: the counter equals the newest row dumped.
+SELECT (SELECT n FROM db2.cnt) = (SELECT MAX(id) FROM db2.t1) AS dump_is_one_snapshot;
+--echo # And every row reflects that snapshot's vector update.
+SELECT COUNT(*) AS rows_inconsistent FROM db2.t1
+ WHERE id <= (SELECT n FROM db2.cnt) - 1000
+   AND v <> STRING_TO_VECTOR(CONCAT('[', id, ',7,7,7]'));
+--let $vq_tn = db2/t1
+--let $vq_table = db2.t1
+# The row count depends on how far the writer got before the dump.
+--let $vq_inv_hide_rows = 1
+--source ../include/qa_invariant.inc
+--let $vq_inv_hide_rows =
+--let $vq_rows = 6000
+--source ../include/qa_self_top1.inc
+DROP DATABASE db2;
+DROP PROCEDURE wl;
+DROP TABLE t1, cnt;
+UNINSTALL PLUGIN clone;

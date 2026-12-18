@@ -1,0 +1,28 @@
+#
+# NE-04: innodb_hnsw_max_memory = 0 (unlimited).
+# Load many rows with no refusals (50k here, 1M in the performance runs).
+# The load runs in 10 batches. Per-batch seconds go to
+# var/log/qa_ne_04_timing.log (not the result). An earlier version
+# loaded 50k rows in one statement and did not finish in 90 minutes on
+# a debug build, so the batches show whether inserts slow down as the
+# graph grows.
+#
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 0;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+batch_time_growth_ok: 1
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+50000
+invariant_ok rows=50000
+self_top1_within_tolerance: 1
+# A cold load of the whole graph with no limit.
+# restart
+SET GLOBAL innodb_hnsw_max_memory = 0;
+self_top1_within_tolerance: 1
+# A rebuild with no limit.
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+invariant_ok rows=50000
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+DROP TABLE t1;

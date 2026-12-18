@@ -1,0 +1,37 @@
+#
+# NE-25 (new): queries during an online rebuild under innodb_hnsw_max_memory.
+# A rebuild that starts with the old graph not loaded needs about one
+# graph (L), so 1.4 L is enough (NE-22). But searches still run on the
+# old index while the ALTER runs, and they load it.
+#   (1) which lock levels ALTER TABLE ... FORCE accepts on a table with a
+#       vector index: LOCK=NONE is refused (9.7.2-2), LOCK=SHARED works,
+#       so a rebuild blocks writes but not searches; a successful rebuild
+#       leaves the graph not loaded;
+#   (2) control: not loaded, limit 1.4 L, no queries: succeeds;
+#   (3) not loaded, limit 1.4 L, the ALTER parked before its build while
+#       a search loads the old graph: the build now needs about 2 L and
+#       is refused with ER_CAPACITY_EXCEEDED, table unchanged;
+#   (4) LOCK=NONE only: not loaded, limit 1.4 L, the ALTER parked after
+#       its build (before the row log is applied) while a search loads
+#       the old graph. REVIEW: record whether the search or the ALTER is
+#       refused (expected: both succeed).
+# Memory at each point goes to var/log/qa_ne25_memory.log.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+# ==== (1) lock levels for ALTER TABLE ... FORCE ====
+ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=NONE;
+LOCK=NONE accepted: 0
+ALTER TABLE t1 FORCE, ALGORITHM=INPLACE, LOCK=SHARED;
+LOCK=SHARED accepted: 1
+graph not loaded after the rebuild: 1
+# ==== (2) not loaded, limit 1.4 L, no queries ====
+ALTER TABLE t1 FORCE: ok
+# ==== (3) the ALTER parked before its build, a search loads the old graph ====
+the search loaded the old graph: 1
+ALTER TABLE t1 FORCE: ER_CAPACITY_EXCEEDED
+table data unchanged: 1
+# (4) needs LOCK=NONE (a row log): not run.
+invariant_ok rows=2000
+self_top1_within_tolerance: 1
+DROP TABLE t1;

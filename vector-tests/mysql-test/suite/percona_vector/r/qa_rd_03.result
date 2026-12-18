@@ -1,0 +1,125 @@
+#
+# RD-03: forms of the query vector.
+# Literal, user variable, prepared-statement parameter, scalar subquery,
+# stored-function result, TO_VECTOR / hex literal. Constant forms use the
+# index and non-constant ones fall back; results are correct either way.
+# The plan for each is recorded. Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE q (id INT PRIMARY KEY, qv VECTOR(4));
+INSERT INTO q VALUES (1, STRING_TO_VECTOR('[42,0,0,0]'));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+CREATE FUNCTION fq() RETURNS VARBINARY(16) DETERMINISTIC NO SQL
+RETURN STRING_TO_VECTOR('[42,0,0,0]')|
+CREATE FUNCTION fq_nd() RETURNS VARBINARY(16) NOT DETERMINISTIC NO SQL
+RETURN STRING_TO_VECTOR('[42,0,0,0]')|
+# Literal.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[42,0,0,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+42
+# TO_VECTOR alias and a hex literal.
+SELECT id FROM t1 ORDER BY DISTANCE(v, TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+42
+SET @hex = HEX(STRING_TO_VECTOR('[42,0,0,0]'));
+SELECT @hex;
+@hex
+00002842000000000000000000000000
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'00002842000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+id
+42
+# User variable.
+SET @q = STRING_TO_VECTOR('[42,0,0,0]');
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,(@`q`),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
+id
+42
+# Prepared statement parameter.
+PREPARE s FROM 'SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 1';
+EXECUTE s USING @q;
+id
+42
+SET @q2 = STRING_TO_VECTOR('[77,0,0,0]');
+EXECUTE s USING @q2;
+id
+77
+PREPARE e FROM 'EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 1';
+EXECUTE e USING @q;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,'\0\0(B\0\0\0\0\0\0\0\0\0\0\0\0','EUCLIDEAN') limit 1
+DEALLOCATE PREPARE s;
+DEALLOCATE PREPARE e;
+# Scalar subquery.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, (SELECT qv FROM q WHERE id = 1), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+2	SUBQUERY	q	NULL	const	PRIMARY	PRIMARY	4	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,(/* select#2 */ select '
+SELECT id FROM t1 ORDER BY DISTANCE(v, (SELECT qv FROM q WHERE id = 1), 'EUCLIDEAN') LIMIT 1;
+id
+42
+# Stored function, deterministic and not.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, fq(), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	vk	NULL	NULL	NULL	#	#	Using temporary; Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,`fq`(),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, fq(), 'EUCLIDEAN') LIMIT 1;
+id
+42
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, fq_nd(), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using temporary; Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,`fq_nd`(),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, fq_nd(), 'EUCLIDEAN') LIMIT 1;
+id
+42
+# Expression over a literal.
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', 40 + 2, ',0,0,0]')), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector(concat('[',(40 + 2),',0,0,0]')),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', 40 + 2, ',0,0,0]')), 'EUCLIDEAN') LIMIT 1;
+id
+42
+# Correlated (per-row) query vector from a join: exact path.
+EXPLAIN SELECT t1.id FROM t1, q ORDER BY DISTANCE(t1.v, q.qv, 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	q	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using temporary; Using filesort
+1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using join buffer (hash join)
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` join `test`.`q` order by distance(`test`.`t1`.`v`,`test`.`q`.`qv`,'EUCLIDEAN') limit 1
+SELECT t1.id FROM t1, q ORDER BY DISTANCE(t1.v, q.qv, 'EUCLIDEAN') LIMIT 1;
+id
+42
+# Wrong-dimension query vector (3-d against 4-d).
+# BUG PS-11580: the index path returns a row instead of the error the
+# exact path raises. When fixed, both statements below fail alike.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0]'), 'EUCLIDEAN') LIMIT 1;
+# got: ER_WRONG_ARGUMENTS (1210)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0]'), 'EUCLIDEAN') LIMIT 1;
+# got: ER_WRONG_ARGUMENTS (1210)
+# A non-vector string as the query vector.
+SELECT id FROM t1 ORDER BY DISTANCE(v, 'abc', 'EUCLIDEAN') LIMIT 1;
+Got one of the listed errors
+# got: ER_WRONG_ARGUMENTS (1210)
+DROP FUNCTION fq;
+DROP FUNCTION fq_nd;
+DROP TABLE t1, q;

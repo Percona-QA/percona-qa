@@ -1,0 +1,82 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # RD-12: the hidden column is never leaked.
+--echo # SELECT *, SELECT percona_vec_aux_id, DESCRIBE, SHOW COLUMNS,
+--echo # I_S.COLUMNS, SHOW CREATE, mysqldump, JSON/CSV exports, NATURAL JOIN,
+--echo # INSERT ... SELECT *, CREATE ... AS SELECT *, views.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 10), (2, STRING_TO_VECTOR('[2,0,0,0]'), 20);
+SELECT id, VECTOR_TO_STRING(v), c FROM t1 ORDER BY id;
+SELECT * FROM t1 ORDER BY id;
+--error ER_BAD_FIELD_ERROR
+SELECT percona_vec_aux_id FROM t1;
+--error ER_BAD_FIELD_ERROR
+SELECT t1.percona_vec_aux_id FROM t1;
+--error ER_BAD_FIELD_ERROR
+SELECT id FROM t1 WHERE percona_vec_aux_id = 1;
+--error ER_BAD_FIELD_ERROR
+SELECT id FROM t1 ORDER BY percona_vec_aux_id;
+--error ER_BAD_FIELD_ERROR
+SELECT `PERCONA_VEC_AUX_ID` FROM t1;
+DESCRIBE t1;
+SHOW COLUMNS FROM t1;
+SHOW FULL COLUMNS FROM t1;
+SELECT column_name, ordinal_position FROM information_schema.columns
+ WHERE table_schema = 'test' AND table_name = 't1' ORDER BY ordinal_position;
+SHOW CREATE TABLE t1;
+--echo # Column-count consumers.
+SELECT COUNT(*) AS n_columns FROM information_schema.columns
+ WHERE table_schema = 'test' AND table_name = 't1';
+CREATE TABLE t2 AS SELECT * FROM t1;
+SHOW CREATE TABLE t2;
+CREATE TABLE t3 LIKE t1;
+INSERT INTO t3 SELECT * FROM t1;
+SELECT COUNT(*) FROM t3;
+--error ER_WRONG_VALUE_COUNT_ON_ROW
+INSERT INTO t3 VALUES (9, STRING_TO_VECTOR('[9,0,0,0]'), 90, 1);
+CREATE TABLE j (id BIGINT UNSIGNED PRIMARY KEY, c INT);
+INSERT INTO j VALUES (1, 10);
+SELECT * FROM t1 NATURAL JOIN j;
+SELECT * FROM t1 JOIN j USING (id);
+CREATE VIEW vw AS SELECT * FROM t1;
+SHOW CREATE VIEW vw;
+SELECT * FROM vw ORDER BY id;
+--error ER_BAD_FIELD_ERROR
+SELECT percona_vec_aux_id FROM vw;
+--echo # SELECT ... INTO OUTFILE has exactly the user columns.
+--let $vq_file = $MYSQLTEST_VARDIR/tmp/vq_rd12.csv
+--replace_result $vq_file VQ_FILE
+eval SELECT * FROM t1 ORDER BY id INTO OUTFILE '$vq_file' FIELDS TERMINATED BY ',';
+--cat_file $vq_file
+--remove_file $vq_file
+--echo # mysqldump.
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --compact --skip-extended-insert --hex-blob test t1
+--echo # mysqldump --complete-insert.
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --compact --complete-insert --no-create-info --hex-blob test t1
+--echo # Handler statistics and PS metadata do not expose it.
+PREPARE s FROM 'SELECT * FROM t1 WHERE id = ?';
+SET @i = 1;
+EXECUTE s USING @i;
+DEALLOCATE PREPARE s;
+--echo # JSON_OBJECT over the row.
+SELECT JSON_OBJECT('id', id, 'c', c) FROM t1 ORDER BY id;
+DROP VIEW vw;
+DROP TABLE t1, t2, t3, j;

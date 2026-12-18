@@ -1,0 +1,36 @@
+#
+# NE-24 (new): innodb_hnsw_max_memory is one limit for the whole server.
+# Tables a and b have graphs of about the same size; LB = b's graph.
+# A rebuild of b with its graph loaded needs about 2 LB (NE-22).
+#   (1) a and b loaded, limit 2.5 LB: enough for b alone, but a's
+#       graph is charged too (LA + 2 LB > 2.5 LB), so ALTER TABLE b
+#       FORCE is refused with ER_CAPACITY_EXCEEDED, both tables unchanged;
+#   (2) a and b loaded, limit = memory in use + 1.5 LB: succeeds;
+#   (3) control: after a restart only b loaded, limit 2.5 LB: succeeds.
+# REVIEW: if (1) succeeds, other tables' graphs are not charged against
+# the limit (the limit would then be per index, not per server).
+# Memory per step goes to var/log/qa_ne24_memory.log.
+#
+CREATE TABLE a (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+CREATE TABLE b (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+# Measure: restart, load b only (LB), then a (LA).
+# restart
+both graphs measured, a at least half of b: 1
+# ==== (1) a and b loaded, limit 2.5 LB ====
+ALTER TABLE b FORCE;
+result: ER_CAPACITY_EXCEEDED
+table b data unchanged: 1
+graph memory unchanged (both graphs still loaded): 1
+# ==== (2) a and b loaded, limit = memory in use + 1.5 LB ====
+ALTER TABLE b FORCE;
+result: ok
+# ==== (3) control: after a restart only b loaded, limit 2.5 LB ====
+# restart
+ALTER TABLE b FORCE;
+result: ok
+table a data unchanged: 1
+invariant_ok rows=2000
+invariant_ok rows=2000
+DROP TABLE a, b;

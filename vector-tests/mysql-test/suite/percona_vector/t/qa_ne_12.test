@@ -1,0 +1,89 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-12: the label counter near its limit.
+--echo # Debug-set the counter near 2^64-1 and insert: a clear error on
+--echo # exhaustion; the label never wraps to 0 (0 is the entry-point record).
+--echo #
+--echo # The branch has no hook to set the counter yet (README: requested,
+--echo # 'vec_label_counter_set' or an interpreter command 'vec_set_next_id').
+--echo # Until then the test drives the counter with vec_next_id where it can
+--echo # and checks the persisted counter never goes backwards or to 0; the
+--echo # exhaustion part runs when the variable vq_counter_hook is set.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 5
+--source ../include/qa_fill.inc
+--echo # Label 0 is never issued.
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+if ($vq_counter_hook)
+{
+  eval SET SESSION innodb_interpreter = '$vq_counter_hook test/t1 18446744073709551613';
+  SELECT @@session.innodb_interpreter_output;
+  INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+  INSERT INTO t1 VALUES (101, STRING_TO_VECTOR('[101,0,0,0]'));
+  --echo # The next one would be 2^64-1 or wrap: must be refused clearly.
+  --error ER_CAPACITY_EXCEEDED,ER_AUTOINC_READ_FAILED,ER_WARN_DATA_OUT_OF_RANGE,ER_INTERNAL_ERROR
+  INSERT INTO t1 VALUES (102, STRING_TO_VECTOR('[102,0,0,0]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  --error ER_CAPACITY_EXCEEDED,ER_AUTOINC_READ_FAILED,ER_WARN_DATA_OUT_OF_RANGE,ER_INTERNAL_ERROR
+  UPDATE t1 SET v = STRING_TO_VECTOR('[0,1,0,0]') WHERE id = 1;
+  --echo # got: $mysql_errname ($mysql_errno)
+  --source ../include/qa_dump.inc
+  --source include/restart_mysqld.inc
+  --error ER_CAPACITY_EXCEEDED,ER_AUTOINC_READ_FAILED,ER_WARN_DATA_OUT_OF_RANGE,ER_INTERNAL_ERROR
+  INSERT INTO t1 VALUES (103, STRING_TO_VECTOR('[103,0,0,0]'));
+  --echo # got: $mysql_errname ($mysql_errno)
+  --echo # A rebuild relabels from 1 and recovers.
+  ALTER TABLE t1 DROP INDEX vk;
+  ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 4);
+  INSERT INTO t1 VALUES (103, STRING_TO_VECTOR('[103,0,0,0]'));
+}
+--echo # Without the hook: 10000 probes, the counter is strictly increasing
+--echo # and survives restarts.
+--let $vq_i = 0
+--let $vq_prev = 0
+--let $vq_bad = 0
+--disable_query_log
+while ($vq_i < 10000)
+{
+  SET SESSION innodb_interpreter = 'vec_next_id test/t1';
+  --let $vq_now = `SELECT CAST(SUBSTRING_INDEX(@@session.innodb_interpreter_output, '=', -1) AS UNSIGNED)`
+  if (`SELECT $vq_now <= $vq_prev OR $vq_now = 0`)
+  {
+    --inc $vq_bad
+  }
+  --let $vq_prev = $vq_now
+  --inc $vq_i
+}
+--enable_query_log
+--echo non_increasing_or_zero_labels: $vq_bad
+--source include/restart_mysqld.inc
+--disable_query_log
+SET SESSION innodb_interpreter = 'vec_next_id test/t1';
+--let $vq_now = `SELECT CAST(SUBSTRING_INDEX(@@session.innodb_interpreter_output, '=', -1) AS UNSIGNED)`
+--enable_query_log
+--let $vq_ok = `SELECT $vq_now > $vq_prev`
+--echo counter_ahead_after_restart: $vq_ok
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[200,0,0,0]'));
+--source ../include/qa_verify.inc
+DROP TABLE t1;

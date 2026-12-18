@@ -1,0 +1,126 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # DDL-23: DISCARD / IMPORT TABLESPACE and FLUSH ... FOR EXPORT.
+--echo # Blocked while the table has a vector index (the aux does not travel
+--echo # and the label counter would not match); allowed after the last DROP.
+--echo #
+--let $vq_datadir = `SELECT @@datadir`
+--disable_query_log
+call mtr.add_suppression("Summed data size .*, returned by func");
+call mtr.add_suppression("Apparent corruption in space .* page .* index .PRIMARY.");
+call mtr.add_suppression("In page .* of index .PRIMARY. of table .test.\\..t1.");
+--enable_query_log
+--let $vq_log_t0 = `SELECT NOW(6)`
+--let $vq_log_pattern = Apparent corruption in space
+--let $vq_exp = $MYSQL_TMP_DIR/vq_ddl23
+--mkdir $vq_exp
+
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE t1 DISCARD TABLESPACE;
+--error ER_NOT_ALLOWED_COMMAND,ER_TABLESPACE_EXISTS
+ALTER TABLE t1 IMPORT TABLESPACE;
+--echo # got: $mysql_errname ($mysql_errno)
+--let $vq_tn = test/t1
+--source ../include/qa_verify.inc
+
+--echo # FLUSH FOR EXPORT only warns.
+FLUSH TABLES t1 FOR EXPORT;
+SHOW WARNINGS;
+--copy_file $vq_datadir/test/t1.ibd $vq_exp/t1.ibd
+--copy_file $vq_datadir/test/t1.cfg $vq_exp/t1.cfg
+UNLOCK TABLES;
+DROP TABLE t1;
+
+--echo # Importing that .cfg into a table without the hidden column: refused.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t1 DISCARD TABLESPACE;
+--copy_file $vq_exp/t1.ibd $vq_datadir/test/t1.ibd
+--copy_file $vq_exp/t1.cfg $vq_datadir/test/t1.cfg
+--replace_regex /Index.*//
+--error ER_TABLE_SCHEMA_MISMATCH
+ALTER TABLE t1 IMPORT TABLESPACE;
+DROP TABLE t1;
+--remove_file $vq_datadir/test/t1.ibd
+--remove_file $vq_datadir/test/t1.cfg
+
+--echo # Importing the .ibd without a .cfg.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t1 DISCARD TABLESPACE;
+--copy_file $vq_exp/t1.ibd $vq_datadir/test/t1.ibd
+--echo # Without a .cfg the import is refused (schema mismatch), but only
+--echo # after InnoDB has parsed the 3-column records with the 2-column
+--echo # layout: it logs "Apparent corruption ... index PRIMARY" ERRORs
+--echo # (observed v8; suppressed, counted below). REVIEW: the .ibd carries
+--echo # the SDI, which names percona_vec_aux_id, so the hidden column could
+--echo # be refused up front like the .cfg path does.
+--let $vq_log_label = before_import_no_cfg
+--source ../include/qa_errlog_count.inc
+--replace_regex /Index.*// /\(.*\)//
+--error ER_TABLE_SCHEMA_MISMATCH
+ALTER TABLE t1 IMPORT TABLESPACE;
+--let $vq_log_label = after_import_no_cfg
+--source ../include/qa_errlog_count.inc
+DROP TABLE t1;
+--remove_files_wildcard $vq_datadir/test t1.*
+--remove_file $vq_exp/t1.ibd
+--remove_file $vq_exp/t1.cfg
+
+--echo # Partial / multi-table forms.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 (id INT PRIMARY KEY);
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE t1 DISCARD TABLESPACE;
+ALTER TABLE t2 DISCARD TABLESPACE;
+DROP TABLE t2;
+
+--echo # After the last DROP the table is ordinary: a full round trip works.
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+ALTER TABLE t1 DROP KEY vk;
+FLUSH TABLES t1 FOR EXPORT;
+--copy_file $vq_datadir/test/t1.ibd $vq_exp/t1.ibd
+--copy_file $vq_datadir/test/t1.cfg $vq_exp/t1.cfg
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+--error ER_TABLESPACE_DISCARDED
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--copy_file $vq_exp/t1.ibd $vq_datadir/test/t1.ibd
+--copy_file $vq_exp/t1.cfg $vq_datadir/test/t1.cfg
+ALTER TABLE t1 IMPORT TABLESPACE;
+--remove_file $vq_datadir/test/t1.cfg
+SELECT COUNT(*) FROM t1;
+CHECK TABLE t1;
+--echo # And the index can come back, labelled from 1.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE t1 DISCARD TABLESPACE;
+DROP TABLE t1;
+--remove_file $vq_exp/t1.ibd
+--remove_file $vq_exp/t1.cfg
+--rmdir $vq_exp

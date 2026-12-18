@@ -1,0 +1,51 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-09: UPDATE to an identical vector (SET v = v).
+--echo # REVIEW: intended behaviour to be confirmed - new label or not. The
+--echo # result file records it; the index must stay correct either way.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_next_id.inc
+--enable_info
+UPDATE t1 SET v = v WHERE id = 5;
+UPDATE t1 SET v = STRING_TO_VECTOR('[5,0,0,0]') WHERE id = 5;
+UPDATE t1 SET v = v, c = 1 WHERE id = 6;
+UPDATE t1 SET v = v;
+--disable_info
+--echo # Labels consumed by the four statements above (0 if identical values
+--echo # are skipped; 1 + 1 + 1 + 20 if each rewrites the node).
+--source ../include/qa_next_id.inc
+--source ../include/qa_verify.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_self_top1.inc
+--echo # Byte-identical but written differently ('5' vs '5.0').
+UPDATE t1 SET v = STRING_TO_VECTOR('[5.0,0.0,0.0,0.0]') WHERE id = 5;
+--source ../include/qa_next_id.inc
+--echo # -0.0 vs 0.0 is a different byte pattern with the same distance.
+UPDATE t1 SET v = STRING_TO_VECTOR('[5,-0.0,0,0]') WHERE id = 5;
+--source ../include/qa_next_id.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+DROP TABLE t1;

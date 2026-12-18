@@ -1,0 +1,97 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # RB-17: the replica is killed while it applies ADD VECTOR INDEX.
+--echo # The source builds the index on a 20k-row table; the replica is killed
+--echo # (SIGKILL) while its applier runs the same ALTER, then restarted. The
+--echo # DDL is atomic: after restart the replica re-applies it from the relay
+--echo # log, ends with exactly one index and one aux, no #sql leftovers, an
+--echo # empty DDL log, the base table equal to the source and a clean graph.
+--echo # Then the same for a DROP INDEX + ADD replace.
+--echo #
+--source include/rpl/init_source_replica.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16) NOT NULL, c INT);
+--let $vq_table = t1
+--let $vq_dim = 16
+--let $vq_rows = 20000
+--source suite/percona_vector/include/qa_fill.inc
+--let $vq_dim = 4
+--source include/rpl/sync_to_replica.inc
+
+--let $vq_case = 2
+while ($vq_case)
+{
+  if ($vq_case == 2)
+  {
+    --let $vq_stmt = ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8)
+    --let $vq_like = ALTER TABLE t1 ADD VECTOR%
+  }
+  if ($vq_case == 1)
+  {
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16)
+    --let $vq_like = ALTER TABLE t1 DROP INDEX vk%
+  }
+  --echo # ---- killed during: $vq_stmt ----
+  --source include/rpl/connection_source.inc
+  eval $vq_stmt;
+  --source include/rpl/connection_replica.inc
+  --echo # Wait until the applier is running the ALTER, then kill the replica.
+  let $wait_condition = SELECT COUNT(*) = 1 FROM performance_schema.threads
+    WHERE PROCESSLIST_INFO LIKE '$vq_like';
+  --let $wait_timeout = 120
+  --source include/wait_condition.inc
+  --let $rpl_server_number = 2
+  --let $rpl_force_stop = 1
+  --source include/rpl/stop_server.inc
+  --source include/rpl/start_server.inc
+  --let $rpl_force_stop = 0
+  --source include/rpl/connection_replica.inc
+  --source include/rpl/start_replica.inc
+  --source include/rpl/connection_source.inc
+  --source include/rpl/sync_to_replica.inc
+  --echo # Replica after recovery and re-apply.
+  SHOW CREATE TABLE t1;
+  SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+   WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+  SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+  --let $vq_datadir = `SELECT @@datadir`
+  --replace_regex /#sql-[0-9a-z_-]+/#sql-<TMP>/
+  --list_files $vq_datadir/test #sql*
+  --disable_query_log
+  SET SESSION debug = '+d,skip_dd_table_access_check';
+  --enable_query_log
+  SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+  --disable_query_log
+  SET SESSION debug = '-d,skip_dd_table_access_check';
+  --enable_query_log
+  --let $diff_tables = master:t1, slave:t1
+  --source include/diff_tables.inc
+  --let $vq_tn = test/t1
+  --let $vq_table = t1
+  --source suite/percona_vector/include/qa_invariant.inc
+  --let $vq_rows = 20000
+  --source suite/percona_vector/include/qa_self_top1.inc
+  --dec $vq_case
+}
+
+--source include/rpl/connection_source.inc
+DROP TABLE t1;
+--source include/rpl/deinit.inc

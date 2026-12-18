@@ -1,0 +1,131 @@
+#
+# DDL-18: table names and renames.
+# The aux name pattern percona_vec_hnsw_<hex>_<hex> is reserved; renaming
+# a base table (also across schemas) moves its aux with it.
+#
+# ---- reserved names ----
+CREATE TABLE percona_vec_hnsw_1_2 (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_1_2'
+CREATE TABLE percona_vec_hnsw_0000000000000042_0000000000000099 (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_0000000000000042_0000000000000099'
+CREATE TABLE `percona_vec_hnsw_ab_cd` (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_ab_cd'
+# Upper-case hex digits in the id fields are still reserved.
+CREATE TABLE percona_vec_hnsw_AB_CD (id INT PRIMARY KEY);
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_AB_CD'
+# The prefix is matched case-sensitively, so an upper-case prefix is an
+# ordinary name (with lower_case_table_names=0).
+CREATE TABLE PERCONA_VEC_HNSW_1_2 (id INT PRIMARY KEY);
+DROP TABLE PERCONA_VEC_HNSW_1_2;
+CREATE TABLE t_ren (id INT PRIMARY KEY);
+CREATE TABLE percona_vec_hnsw_1_2 LIKE t_ren;
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_1_2'
+CREATE TABLE percona_vec_hnsw_1_2 AS SELECT 1 AS a;
+ERROR 42000: Incorrect table name 'percona_vec_hnsw_1_2'
+# REVIEW: temporary tables never get an aux; record whether the name is refused.
+CREATE TEMPORARY TABLE percona_vec_hnsw_1_2 (id INT PRIMARY KEY);
+# got:  (0)
+DROP TEMPORARY TABLE IF EXISTS percona_vec_hnsw_1_2;
+# REVIEW: a view is not an InnoDB table; record whether the name is refused.
+CREATE VIEW percona_vec_hnsw_1_2 AS SELECT 1 AS a;
+# got:  (0)
+DROP VIEW IF EXISTS percona_vec_hnsw_1_2;
+RENAME TABLE t_ren TO percona_vec_hnsw_1_2;
+ERROR 42000: Incorrect table name './test/percona_vec_hnsw_1_2'
+ALTER TABLE t_ren RENAME TO percona_vec_hnsw_1_2;
+ERROR 42000: Incorrect table name './test/percona_vec_hnsw_1_2'
+ALTER TABLE t_ren RENAME TO percona_vec_hnsw_1_2, ALGORITHM=COPY;
+ERROR 42000: Incorrect table name './test/percona_vec_hnsw_1_2'
+# Look-alikes are ordinary names.
+RENAME TABLE t_ren TO percona_vec_hnsw_1_2xyz;
+RENAME TABLE percona_vec_hnsw_1_2xyz TO percona_vec_hnsw_notanid;
+RENAME TABLE percona_vec_hnsw_notanid TO percona_vec_1_2;
+RENAME TABLE percona_vec_1_2 TO vec_hnsw_1_2;
+DROP TABLE vec_hnsw_1_2;
+CREATE TABLE percona_vec_hnsw_1 (id INT PRIMARY KEY);
+DROP TABLE percona_vec_hnsw_1;
+# The real aux cannot be reached by name.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+Got one of the listed errors
+# got: ER_NO_SUCH_TABLE (1146)
+SHOW TABLES;
+Tables_in_test
+t1
+# ---- renaming the base table ----
+RENAME TABLE t1 TO t2;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+ALTER TABLE t2 RENAME TO t3;
+ALTER TABLE t3 RENAME TO t4, ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Rename together with a change.
+ALTER TABLE t4 RENAME TO t1, ADD COLUMN c INT;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Swap two tables in one RENAME.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT);
+RENAME TABLE t1 TO tmp, t2 TO t1, tmp TO t2;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DROP TABLE t1;
+# ---- across schemas ----
+CREATE DATABASE db2;
+RENAME TABLE test.t2 TO db2.t2;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'db2/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+db2/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+ALTER TABLE db2.t2 RENAME TO test.t2;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DROP DATABASE db2;
+DROP TABLE t2;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format

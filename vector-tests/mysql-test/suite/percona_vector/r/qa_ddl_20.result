@@ -1,0 +1,77 @@
+#
+# DDL-20: DROP TABLE and DROP DATABASE.
+# The aux goes with its base table; nothing is left in InnoDB's
+# dictionary or on disk, and DROP waits for sessions using the index.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# DROP waits for an open transaction that used the index.
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+DROP TABLE t1;
+# The reader still sees its rows while DROP waits.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+100
+COMMIT;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# DROP TABLE of several tables, some with vector indexes.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+CREATE TABLE t3 (id INT PRIMARY KEY);
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+DROP TABLE t1, t2, t3;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+DROP TABLE t1;
+ERROR 42S02: Unknown table 'test.t1'
+DROP TABLE IF EXISTS t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
+# DROP immediately after a restart, before the graph is loaded.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# restart
+DROP TABLE t1;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# DROP DATABASE.
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE db1.t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'db1/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+db1/percona_vec_hnsw_<TID>_<IID>	Dynamic
+db1/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+percona_vec_hnsw_<TID>_<IID>.ibd
+DROP DATABASE db1;
+SELECT COUNT(*) AS leftovers FROM information_schema.innodb_tables WHERE name LIKE 'db1/%';
+leftovers
+0
+# Recreate the database and the table: clean slate.
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=0 distinct_ids=0 distinct_base_pks=0 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=1
+DROP DATABASE db1;

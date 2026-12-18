@@ -1,0 +1,42 @@
+#
+# CR-22 (new): can a crash alone produce PS-11784 (the index in the
+# dictionary, its aux .ibd missing)? kill -9 deletes no file, so only a
+# DDL that creates, drops or moves an aux tablespace can leave the
+# dictionary and the files disagreeing. CR-09..12 and CR-20 crash ADD,
+# DROP INDEX, replace, TRUNCATE, same-schema RENAME, DROP TABLE, OPTIMIZE
+# and FORCE at the free-tree, delete-space, rename-space and drop log
+# steps; all recover consistently. This test covers what they do not:
+#   statements: CREATE TABLE with a vector key, RENAME TABLE to another
+#   schema, DROP DATABASE, ADD COLUMN (a rebuild), plus ADD / replace /
+#   last DROP INDEX / FORCE / DROP TABLE / TRUNCATE again with the two
+#   points they skipped (a table takes one vector index: a second is
+#   refused with ER_NOT_SUPPORTED_YET);
+#   crash points: before/after every InnoDB DDL-log step, including
+#   rename-table and remove-cache, at every occurrence (_1, _2, ...);
+#   after each recovery: vector keys in the dictionary = aux tables in
+#   the dictionary = aux .ibd files, no "is missing" warning for an aux
+#   tablespace, and a vector search on the recovered table (PS-11784
+#   crashes there).
+# Expected: 0 mismatches for every statement. Each crash and its
+# counts go to var/log/qa_cr22_crash_matrix.log.
+#
+CREATE TABLE test.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL, c INT, VECTOR KEY vk (v) TYPE hnsw (M = 8)): dictionary/file mismatches after a crash: 0, failed searches: 0
+ALTER TABLE test.t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8): dictionary/file mismatches after a crash: 0, failed searches: 0
+ALTER TABLE test.t1 FORCE: dictionary/file mismatches after a crash: 0, failed searches: 0
+ALTER TABLE test.t1 DROP INDEX vk: dictionary/file mismatches after a crash: 0, failed searches: 0
+ALTER TABLE test.t1 DROP INDEX vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16): dictionary/file mismatches after a crash: 0, failed searches: 0
+ALTER TABLE test.t1 ADD COLUMN c2 INT: dictionary/file mismatches after a crash: 0, failed searches: 0
+TRUNCATE TABLE test.t1: dictionary/file mismatches after a crash: 0, failed searches: 0
+RENAME TABLE test.t1 TO test.t2: dictionary/file mismatches after a crash: 0, failed searches: 0
+RENAME TABLE test.t1 TO db2.t1: dictionary/file mismatches after a crash: 0, failed searches: 0
+REVIEW: recoveries with missing-tablespace messages at startup: 2
+DROP TABLE test.t1: dictionary/file mismatches after a crash: 0, failed searches: 0
+DROP DATABASE db3: dictionary/file mismatches after a crash: 0, failed searches: 0
+ALTER TABLE test.t1 FORCE, ALGORITHM=COPY: dictionary/file mismatches after a crash: 0, failed searches: 0
+SELECT COUNT(*) AS aux_in_dictionary FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_in_dictionary
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0

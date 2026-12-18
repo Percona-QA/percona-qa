@@ -1,0 +1,49 @@
+#
+# RB-11: partial backup / transportable tablespace.
+# FLUSH TABLES ... FOR EXPORT + copy, then import: refused for a table
+# with a vector index (spec sections 14 and 20), documented as
+# unsupported. (XtraBackup --export uses the same .cfg path and is run
+# outside MTR.)
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+FLUSH TABLES t1 FOR EXPORT;
+Warnings:
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+# The aux .ibd is not exported (no .cfg for it).
+t1.cfg
+UNLOCK TABLES;
+Warnings:
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+# Import into a table with the same vector index: DISCARD is refused.
+CREATE DATABASE db2;
+CREATE TABLE db2.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ALTER TABLE db2.t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `db2/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+DROP TABLE db2.t1;
+# Import into a table without the index: refused by the .cfg.
+CREATE TABLE db2.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE db2.t1 DISCARD TABLESPACE;
+ALTER TABLE db2.t1 IMPORT TABLESPACE;
+ERROR HY000: Schema mismatch (The meta-data file describes a table carrying vector index metadata (column percona_vec_aux_id). IMPORT TABLESPACE is not supported for such tables.)
+DROP TABLE db2.t1;
+# Supported route: drop the index on the source, export, import, re-add.
+ALTER TABLE t1 DROP KEY vk;
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+CREATE TABLE db2.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE db2.t1 DISCARD TABLESPACE;
+ALTER TABLE db2.t1 IMPORT TABLESPACE;
+ALTER TABLE db2.t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP DATABASE db2;
+DROP TABLE t1;

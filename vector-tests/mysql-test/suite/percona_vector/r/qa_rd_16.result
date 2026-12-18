@@ -1,0 +1,48 @@
+#
+# RD-16: COSINE with a zero-length vector.
+# DISTANCE([0,0,0,0], v, 'COSINE') in SELECT and ORDER BY: SQL NULL,
+# exact path, no error or crash. Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]')),
+(3, STRING_TO_VECTOR('[0,0,0,0]')), (4, STRING_TO_VECTOR('[1,1,0,0]'));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT id, DISTANCE(STRING_TO_VECTOR('[0,0,0,0]'), v, 'COSINE') AS d FROM t1 WHERE id <= 4 ORDER BY id;
+id	d
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'COSINE') AS d FROM t1 WHERE id <= 4 ORDER BY id;
+id	d
+1	0
+2	1
+3	NULL
+4	0.29289321881345254
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(STRING_TO_VECTOR('[0,0,0,0]'), v, 'COSINE') LIMIT 3;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(to_vector('[0,0,0,0]'),`test`.`t1`.`v`,'COSINE') limit 3
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(STRING_TO_VECTOR('[0,0,0,0]'), v, 'COSINE') LIMIT 3) d;
+COUNT(*)
+3
+# NULLs sort first in ascending order.
+SELECT id FROM t1 WHERE id <= 4 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'COSINE'), id;
+id
+3
+1
+4
+2
+# EUCLIDEAN from the zero vector uses the index and is well defined.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+# DOT and COSINE on the stored zero vector.
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'DOT') AS dot, DISTANCE(v, v, 'COSINE') AS self_cos FROM t1 WHERE id = 3;
+dot	self_cos
+-0	NULL
+DROP TABLE t1;

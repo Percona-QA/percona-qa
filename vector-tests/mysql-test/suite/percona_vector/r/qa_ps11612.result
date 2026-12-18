@@ -1,0 +1,310 @@
+#
+# PS-11612 verification: the resolved HNSW parameters (M, metric,
+# ef_construction) are stored in the data dictionary at create time,
+# whatever the user wrote, and survive every path that keeps or
+# rebuilds the index. ef_construction is settable, 1..4096.
+#   (1) no options: the defaults are stored
+#   (2) restart: the same definition and runtime
+#   (3) partial options, spelling and case are canonicalised
+#   (4) SHOW CREATE TABLE round-trip, and mysqldump round-trip
+#   (5) ef_construction bounds; unknown options refused
+#   (6) ALTER ADD, CREATE VECTOR INDEX, CREATE TABLE LIKE, ALTER COPY,
+#       ALTER INPLACE FORCE, ADD COLUMN keep the stored set
+#   (7) prepared statements executed twice
+#   (8) same-name redefinition with another ef_construction (PS-11617)
+#   (9) the DD rows themselves
+# Recorded with --record; review against the points above.
+#
+# ---- (1) no options ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime;
+runtime
+dims=4 M=25 ef_construction=200 loaded=1 corrupted=0
+# ---- (2) restart ----
+# restart
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+25
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_restart;
+runtime_after_restart
+dims=4 M=25 ef_construction=200 loaded=1 corrupted=0
+# ---- (3) partial options, spelling, case ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 6));
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=6, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CREATE TABLE t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (metric = COSINE));
+SHOW CREATE TABLE t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`cosine`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CREATE TABLE t4 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE HNSW (m = 6, METRIC = Euclidean, EF_CONSTRUCTION = 100));
+SHOW CREATE TABLE t4;
+Table	Create Table
+t4	CREATE TABLE `t4` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `HNSW` (`M`=6, `ef_construction`=100, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# A value with a leading zero.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 08));
+# got:  (0)
+SHOW CREATE TABLE t5;
+Table	Create Table
+t5	CREATE TABLE `t5` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE t5;
+# A quoted value is a parse error (design: ident EQ ident | ident EQ NUM).
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (metric = 'cosine'));
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ''cosine'))' at line 2
+# Repeated option: refused (PS-11588, fixed).
+CREATE TABLE t6 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8, m = 16));
+ERROR HY000: Duplicate index construction parameter: m.
+# The type token: REVIEW whether it is canonicalised like the options
+# (run 14 Oct: TYPE HNSW is shown as USING `HNSW`).
+# ---- (4) round-trips ----
+# SHOW CREATE TABLE output re-executed gives the same definition.
+DROP TABLE t4;
+SHOW CREATE TABLE t4;
+Table	Create Table
+t4	CREATE TABLE `t4` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `HNSW` (`M`=6, `ef_construction`=100, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# mysqldump and reload.
+DROP TABLE t3;
+SHOW CREATE TABLE t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`cosine`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# ---- (5) ef_construction bounds, unknown options ----
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = 1));
+# ef_construction = 1: got  (0)
+DROP TABLE IF EXISTS te;
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = 4096));
+# ef_construction = 4096: got  (0)
+DROP TABLE IF EXISTS te;
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = 0));
+# ef_construction = 0: got ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE (7039)
+DROP TABLE IF EXISTS te;
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = 4097));
+# ef_construction = 4097: got ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE (7039)
+DROP TABLE IF EXISTS te;
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = -1));
+# ef_construction = -1: got ER_PARSE_ERROR (1064)
+DROP TABLE IF EXISTS te;
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = 1.5));
+# ef_construction = 1.5: got ER_PARSE_ERROR (1064)
+DROP TABLE IF EXISTS te;
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_construction = abc));
+# ef_construction = abc: got ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE (7039)
+DROP TABLE IF EXISTS te;
+# Expected: 1 and 4096 accepted; 0, 4097, -1, 1.5, abc refused.
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (ef_runtime = 10));
+ERROR HY000: Illegal index construction parameter: ef_runtime.
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (max_elements = 10));
+ERROR HY000: Illegal index construction parameter: max_elements.
+# ef_construction is used: a build with ef_construction = 1 works.
+CREATE TABLE te (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4, ef_construction = 1));
+SET SESSION innodb_interpreter = 'vec_runtime_info test/te';
+SELECT @@session.innodb_interpreter_output AS runtime_ef1;
+runtime_ef1
+dims=4 M=4 ef_construction=1 loaded=1 corrupted=0
+invariant_ok rows=200
+DROP TABLE te;
+# ---- (6) the other paths ----
+CREATE TABLE t7 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t7 ADD VECTOR INDEX vk (v) TYPE hnsw;
+SHOW CREATE TABLE t7;
+Table	Create Table
+t7	CREATE TABLE `t7` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE t7;
+CREATE TABLE t7 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+CREATE VECTOR INDEX vk ON t7 (v) TYPE hnsw (metric = cosine);
+SHOW CREATE TABLE t7;
+Table	Create Table
+t7	CREATE TABLE `t7` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`cosine`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE t7;
+CREATE TABLE t8 LIKE t2;
+SHOW CREATE TABLE t8;
+Table	Create Table
+t8	CREATE TABLE `t8` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=6, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE t8;
+ALTER TABLE t1 FORCE, ALGORITHM=COPY;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE t1 FORCE, ALGORITHM=INPLACE;
+# got:  (0)
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE t1 ADD COLUMN c INT;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_alters;
+runtime_after_alters
+dims=4 M=25 ef_construction=200 loaded=0 corrupted=0
+# ---- (7) prepared statements, executed twice ----
+PREPARE s FROM 'CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (m = 6))';
+EXECUTE s;
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=6, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tp;
+EXECUTE s;
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=6, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tp;
+DEALLOCATE PREPARE s;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+PREPARE s FROM 'ALTER TABLE tp ADD VECTOR INDEX vk (v) TYPE hnsw';
+EXECUTE s;
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE tp DROP INDEX vk;
+EXECUTE s;
+SHOW CREATE TABLE tp;
+Table	Create Table
+tp	CREATE TABLE `tp` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DEALLOCATE PREPARE s;
+DROP TABLE tp;
+# ---- (8) same name, another ef_construction ----
+# Since PS-11617 (8437132) a real change: ef_construction=300 is shown.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (ef_construction = 300);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=300, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS runtime_after_same_name;
+runtime_after_same_name
+dims=4 M=25 ef_construction=300 loaded=0 corrupted=0
+# ---- (9) DD rows ----
+SELECT t.name AS tbl, i.name AS idx, i.options
+FROM mysql.indexes i
+JOIN mysql.tables t ON t.id = i.table_id
+JOIN mysql.schemata s ON s.id = t.schema_id
+WHERE s.name = 'test' AND i.name = 'vk' AND i.hidden = 0
+ORDER BY t.name;
+tbl	idx	options
+t1	vk	PS_is_vector_index=1;PS_vector_index_params=M\=25\;ef_construction\=300\;metric\=euclidean\;;PS_vector_index_type=hnsw;flags=0;
+t2	vk	PS_is_vector_index=1;PS_vector_index_params=M\=6\;ef_construction\=200\;metric\=euclidean\;;PS_vector_index_type=hnsw;flags=0;
+t3	vk	PS_is_vector_index=1;PS_vector_index_params=M\=25\;ef_construction\=200\;metric\=cosine\;;PS_vector_index_type=hnsw;flags=0;
+t4	vk	PS_is_vector_index=1;PS_vector_index_params=M\=6\;ef_construction\=100\;metric\=euclidean\;;PS_vector_index_type=HNSW;flags=0;
+DROP TABLE t1, t2, t3, t4;

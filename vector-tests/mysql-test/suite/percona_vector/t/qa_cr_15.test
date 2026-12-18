@@ -1,0 +1,83 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CR-15 (F8): runtime open failure.
+--echo # vec_runtime_open_fail: ANN and DML error out (ER_OUT_OF_RESOURCES)
+--echo # instead of returning an empty result or skipping the index; retried on
+--echo # the next statement once the fault clears. v8: an aux table that
+--echo # cannot be opened (vec_aux_open_fail) fails INSERT/UPDATE with an error,
+--echo # no ib::fatal.
+--echo #
+--disable_query_log
+CALL mtr.add_suppression("A vector index's auxiliary table does not agree with its graph");
+--enable_query_log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, k INT, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--source include/restart_mysqld.inc
+SET DEBUG = '+d,vec_runtime_open_fail';
+--error ER_OUT_OF_RESOURCES
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_OUT_OF_RESOURCES
+INSERT INTO t1 (id, v) VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+--error ER_OUT_OF_RESOURCES
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+--error ER_OUT_OF_RESOURCES
+UPDATE t1 SET id = 600 WHERE id = 6;
+--error ER_OUT_OF_RESOURCES
+REPLACE INTO t1 (id, v) VALUES (7, STRING_TO_VECTOR('[700,0,0,0]'));
+--echo # Not an empty result: the exact path is only taken when asked for.
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Non-vector DML and DELETE still work.
+UPDATE t1 SET k = 1 WHERE id = 8;
+--error 0,ER_OUT_OF_RESOURCES
+DELETE FROM t1 WHERE id = 9;
+--echo # got: $mysql_errname ($mysql_errno)
+SET DEBUG = '-d,vec_runtime_open_fail';
+--echo # REVIEW (vector-mvp): not retried on the next statement; the failure
+--echo # stays until the table is reopened.
+--error 0,ER_OUT_OF_RESOURCES
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+FLUSH TABLES t1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+INSERT INTO t1 (id, v) VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # The graph is not corrupt.
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output;
+
+--echo # ---- aux table cannot be opened ----
+SET DEBUG = '+d,vec_aux_open_fail';
+--error ER_INDEX_CORRUPT
+INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[101,0,0,0]'));
+--error ER_INDEX_CORRUPT
+UPDATE t1 SET v = STRING_TO_VECTOR('[3000,0,0,0]') WHERE id = 3;
+SET DEBUG = '-d,vec_aux_open_fail';
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (3, 101) ORDER BY id;
+--echo # REVIEW: whether vec_aux_open_fail leaves the index flagged corrupt.
+--error 0,ER_INDEX_CORRUPT
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # Server alive (no ib::fatal).
+SELECT 1;
+DROP TABLE t1;

@@ -1,0 +1,94 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-19: TRUNCATE TABLE.
+--echo # InnoDB truncates by drop + create: the index definition stays, the aux
+--echo # is recreated empty, the hidden column stays.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+--source ../include/qa_next_id.inc
+--let $vq_aux_before = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+TRUNCATE TABLE t1;
+--let $vq_aux_after = `SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+if ($vq_aux_before == $vq_aux_after)
+{
+  --echo NOTE: the aux kept its name across TRUNCATE
+}
+SHOW CREATE TABLE t1;
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+--source ../include/qa_ncols.inc
+--source ../include/qa_hidden_col.inc
+--echo # Empty graph.
+--source ../include/qa_verify.inc
+--echo # REVIEW: the spec does not say whether TRUNCATE resets the label
+--echo # counter (open item). Record the value.
+--source ../include/qa_next_id.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Refill and check.
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_self_top1.inc
+
+--echo # TRUNCATE on an empty table, then again after a restart.
+TRUNCATE TABLE t1;
+TRUNCATE TABLE t1;
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_aux.inc
+
+--echo # TRUNCATE inside LOCK TABLES.
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+LOCK TABLES t1 WRITE;
+TRUNCATE TABLE t1;
+UNLOCK TABLES;
+--source ../include/qa_verify.inc
+
+--echo # TRUNCATE while another session has an open read on the table waits.
+--source include/count_sessions.inc
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--connect (con1, localhost, root,,)
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--connection default
+--send TRUNCATE TABLE t1
+--connection con1
+let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for table metadata lock' AND info = 'TRUNCATE TABLE t1';
+--source include/wait_condition.inc
+COMMIT;
+--disconnect con1
+--connection default
+--reap
+--source include/wait_until_count_sessions.inc
+--source ../include/qa_verify.inc
+DROP TABLE t1;
+--source ../include/qa_aux.inc

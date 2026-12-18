@@ -1,0 +1,69 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # DDL-31 (vector-mvp): aux metadata in INFORMATION_SCHEMA on any build.
+--echo # vector-mvp fixed a release-build gap: reading an aux table's index
+--echo # records parsed its name only inside ut_d(), so release builds never
+--echo # set the parent id. Run this on a RELEASE build as well as debug; the
+--echo # result must be the same on both. No debug-only commands here.
+--echo #
+--source include/count_sessions.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+
+let $vq_q_tables = SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS aux_name, t.row_format, t.space_type
+  FROM information_schema.innodb_tables t WHERE t.name LIKE '%/percona_vec_hnsw_%' ORDER BY aux_name;
+let $vq_q_parent = SELECT COUNT(*) AS aux_named_after_parent FROM information_schema.innodb_tables a
+  JOIN information_schema.innodb_tables p
+    ON a.name LIKE CONCAT(SUBSTRING_INDEX(p.name, '/', 1), '/percona_vec_hnsw_', LPAD(LOWER(HEX(p.table_id)), 16, '0'), '_%')
+  WHERE p.name NOT LIKE '%/percona_vec_hnsw_%';
+let $vq_q_indexes = SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS table_name, i.name AS index_name, i.n_fields
+  FROM information_schema.innodb_indexes i JOIN information_schema.innodb_tables t USING (table_id)
+  WHERE t.name LIKE '%/percona_vec_hnsw_%' OR t.name LIKE '%/t1' OR t.name LIKE '%/t2' ORDER BY table_name, index_name;
+let $vq_q_spaces = SELECT REGEXP_REPLACE(name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS space_name, row_format
+  FROM information_schema.innodb_tablespaces WHERE name LIKE '%/percona_vec_hnsw_%' ORDER BY space_name;
+
+--echo # ---- after CREATE ----
+eval $vq_q_tables;
+eval $vq_q_parent;
+eval $vq_q_indexes;
+eval $vq_q_spaces;
+
+--echo # ---- after a replace, a rename and a cross-schema move ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 4);
+RENAME TABLE t1 TO t2;
+CREATE DATABASE db2;
+RENAME TABLE t2 TO db2.t1;
+eval $vq_q_tables;
+eval $vq_q_parent;
+eval $vq_q_indexes;
+eval $vq_q_spaces;
+
+--echo # ---- after a restart (the DD reload path) ----
+--source include/restart_mysqld.inc
+eval $vq_q_tables;
+eval $vq_q_parent;
+eval $vq_q_indexes;
+eval $vq_q_spaces;
+SELECT id FROM db2.t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # ---- after DROP: nothing left ----
+DROP DATABASE db2;
+eval $vq_q_tables;
+eval $vq_q_spaces;
+--source include/wait_until_count_sessions.inc

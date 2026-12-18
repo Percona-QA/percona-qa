@@ -1,0 +1,111 @@
+#
+# RD-19 (v8): ORDER BY alias, ORDER BY position and views.
+# Each uses vector_ann; results equal the exact path; no assertion
+# through the view. Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE t1 SET c = id % 2;
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+EXPLAIN SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1 ORDER BY d LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t1` order by `d` limit 2
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1 ORDER BY d LIMIT 2;
+id	d
+20	0.20000076293945312
+21	0.7999992370605469
+EXPLAIN SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1 ORDER BY 2 LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') limit 2
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1 ORDER BY 2 LIMIT 2;
+id	d
+20	0.20000076293945312
+21	0.7999992370605469
+EXPLAIN SELECT DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d, id FROM t1 WHERE c = 0 ORDER BY d LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	Using where
+Warnings:
+Note	1003	/* select#1 */ select distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') AS `d`,`test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`c` = 0) order by `d` limit 2
+SELECT DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d, id FROM t1 WHERE c = 0 ORDER BY d LIMIT 2;
+d	id
+0.20000076293945312	20
+1.7999992370605469	22
+# Exact path for comparison.
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1 IGNORE INDEX (vk) ORDER BY d LIMIT 2;
+id	d
+20	0.20000076293945312
+21	0.7999992370605469
+# A view that defines d.
+CREATE VIEW vw AS SELECT id, c, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS d FROM t1;
+EXPLAIN SELECT id, d FROM vw ORDER BY d LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t1` order by `d` limit 2
+SELECT id, d FROM vw ORDER BY d LIMIT 2;
+id	d
+20	0.20000076293945312
+21	0.7999992370605469
+EXPLAIN SELECT id FROM vw WHERE c = 1 ORDER BY d LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	Using where
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`c` = 1) order by distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') limit 2
+SELECT id FROM vw WHERE c = 1 ORDER BY d LIMIT 2;
+id
+21
+19
+# A view over the whole table, ordered outside.
+CREATE VIEW vw2 AS SELECT * FROM t1;
+EXPLAIN SELECT id FROM vw2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') limit 2
+SELECT id FROM vw2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+20
+21
+# A view that has the ORDER BY ... LIMIT inside it.
+CREATE VIEW vw3 AS SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+EXPLAIN SELECT id FROM vw3;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+2	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`vw3`.`id` AS `id` from `test`.`vw3`
+SELECT id FROM vw3;
+id
+19
+20
+21
+# TEMPTABLE algorithm view.
+CREATE ALGORITHM=TEMPTABLE VIEW vw4 AS SELECT id, v FROM t1;
+EXPLAIN SELECT id FROM vw4 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+2	DERIVED	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`vw4`.`id` AS `id` from `test`.`vw4` order by distance(`test`.`vw4`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') limit 2
+SELECT id FROM vw4 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+20
+21
+# Alias shadowing a column name.
+EXPLAIN SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS c FROM t1 ORDER BY c LIMIT 2;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,distance(`test`.`t1`.`v`,to_vector('[20.2,0,0,0]'),'EUCLIDEAN') AS `c` from `test`.`t1` order by `c` limit 2
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[20.2,0,0,0]'), 'EUCLIDEAN') AS c FROM t1 ORDER BY c LIMIT 2;
+id	c
+20	0.20000076293945312
+21	0.7999992370605469
+DROP VIEW vw, vw2, vw3, vw4;
+DROP TABLE t1;
