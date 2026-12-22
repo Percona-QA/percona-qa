@@ -1,0 +1,118 @@
+#
+# DDL-22: foreign keys on a vector-indexed table.
+# CASCADE actions on the child are refused (cascaded DML bypasses the
+# vector maintenance hooks); RESTRICT / NO ACTION / SET NULL are allowed.
+# The vector-indexed table as FK parent is unrestricted.
+#
+CREATE TABLE parent (id BIGINT UNSIGNED PRIMARY KEY);
+INSERT INTO parent VALUES (1), (2), (3);
+# ---- CASCADE refused on every path ----
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw,
+FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw,
+FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE CASCADE);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw,
+FOREIGN KEY (pid) REFERENCES parent(id)
+ON DELETE SET NULL ON UPDATE CASCADE);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw);
+ALTER TABLE child ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+ALTER TABLE child ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE CASCADE, ALGORITHM=COPY;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+SET SESSION foreign_key_checks = 0;
+ALTER TABLE child ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE, ALGORITHM=INPLACE;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+SET SESSION foreign_key_checks = 1;
+DROP TABLE child;
+# Adding the vector index to a table that has a CASCADE FK.
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+pid BIGINT UNSIGNED,
+CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+ALTER TABLE child ADD VECTOR KEY vk (v) TYPE hnsw;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+CREATE VECTOR INDEX vk ON child (v) TYPE hnsw;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+# Swapping the FK for a non-cascading one in the same statement.
+ALTER TABLE child DROP FOREIGN KEY fk1,
+ADD CONSTRAINT fk2 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT,
+ADD VECTOR KEY vk (v) TYPE hnsw, ALGORITHM=COPY;
+# got:  (0)
+SHOW CREATE TABLE child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `pid` bigint unsigned DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk2` (`pid`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=25, `ef_construction`=200, `metric`=`euclidean`),
+  CONSTRAINT `fk2` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE child;
+# ---- RESTRICT / NO ACTION / SET NULL allowed ----
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw (M = 8),
+CONSTRAINT fr FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT);
+INSERT INTO child VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1),
+(2, STRING_TO_VECTOR('[2,0,0,0]'), 2),
+(3, STRING_TO_VECTOR('[3,0,0,0]'), 3);
+DELETE FROM parent WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fr` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`) ON DELETE RESTRICT)
+INSERT INTO child VALUES (4, STRING_TO_VECTOR('[4,0,0,0]'), 99);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fr` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`) ON DELETE RESTRICT)
+ALTER TABLE child DROP FOREIGN KEY fr,
+ADD CONSTRAINT fn FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE NO ACTION;
+ALTER TABLE child DROP FOREIGN KEY fn,
+ADD CONSTRAINT fs FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE SET NULL ON UPDATE SET NULL;
+DELETE FROM parent WHERE id = 1;
+UPDATE parent SET id = 20 WHERE id = 2;
+SELECT id, pid, VECTOR_TO_STRING(v) FROM child ORDER BY id;
+id	pid	VECTOR_TO_STRING(v)
+1	NULL	[1.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+2	NULL	[2.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+3	3	[3.00000e+00,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=3 distinct_ids=3 distinct_base_pks=3 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM child ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+# Dropping the vector index lifts the CASCADE restriction.
+ALTER TABLE child DROP KEY vk;
+ALTER TABLE child DROP FOREIGN KEY fs,
+ADD CONSTRAINT fc FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE;
+ALTER TABLE child ADD VECTOR KEY vk (v) TYPE hnsw;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables with a CASCADE foreign key'
+DROP TABLE child;
+# ---- the vector-indexed table as parent ----
+CREATE TABLE vparent (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO vparent VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+(2, STRING_TO_VECTOR('[2,0,0,0]'));
+CREATE TABLE plain_child (id INT PRIMARY KEY, pid BIGINT UNSIGNED,
+FOREIGN KEY (pid) REFERENCES vparent(id) ON DELETE CASCADE ON UPDATE CASCADE);
+INSERT INTO plain_child VALUES (1, 1), (2, 2);
+DELETE FROM vparent WHERE id = 1;
+SELECT * FROM plain_child ORDER BY id;
+id	pid
+2	2
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=2 distinct_ids=2 distinct_base_pks=2 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# The parent's last DROP (a rebuild) with a child referencing it.
+ALTER TABLE vparent DROP KEY vk;
+SELECT * FROM plain_child ORDER BY id;
+id	pid
+2	2
+ALTER TABLE vparent ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+DROP TABLE vparent;
+Got one of the listed errors
+# got: ER_FK_CANNOT_DROP_PARENT (3730)
+DROP TABLE plain_child, vparent, parent;

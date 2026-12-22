@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-02: base-table convergence.
+--echo # Mixed DML; CHECKSUM TABLE, diff_tables and exact-path results agree on
+--echo # source and replica. The physical aux files differ, which is expected.
+--echo # (pt-table-checksum is run outside MTR.)
+--echo #
+--source include/rpl/init_source_replica.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL, c INT, s VARCHAR(20),
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--source suite/percona_vector/include/qa_procs.inc
+CALL vq_fill_random(1000, 8, 31);
+UPDATE t1 SET c = id % 10, s = CONCAT('s', id);
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', c, ',1,2,3,4,5,6,7]')) WHERE id % 13 = 0;
+UPDATE t1 SET id = id + 10000 WHERE id % 17 = 0;
+DELETE FROM t1 WHERE id % 19 = 0;
+REPLACE INTO t1 VALUES (5, STRING_TO_VECTOR('[9,9,9,9,9,9,9,9]'), 0, 'r');
+INSERT INTO t1 VALUES (6, STRING_TO_VECTOR('[8,8,8,8,8,8,8,8]'), 0, 'o') ON DUPLICATE KEY UPDATE v = VALUES(v);
+BEGIN;
+INSERT INTO t1 VALUES (50000, STRING_TO_VECTOR('[1,1,1,1,1,1,1,1]'), 0, 'x');
+ROLLBACK;
+--source include/rpl/sync_to_replica.inc
+--let $diff_tables = master:t1, slave:t1
+--source include/diff_tables.inc
+--source include/rpl/connection_source.inc
+--let $vq_src_ck = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_src_ex = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,50,50,50,50,50,50,50]'), 'EUCLIDEAN'), id LIMIT 10) d`
+--source include/rpl/connection_replica.inc
+--let $vq_rep_ck = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_rep_ex = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,50,50,50,50,50,50,50]'), 'EUCLIDEAN'), id LIMIT 10) d`
+--let $vq_ok = `SELECT '$vq_src_ck' = '$vq_rep_ck'`
+--echo checksum_equal: $vq_ok
+--let $vq_ok = `SELECT '$vq_src_ex' = '$vq_rep_ex'`
+--echo exact_path_equal: $vq_ok
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_allow_orphans = 1
+--source suite/percona_vector/include/qa_invariant.inc
+--echo # Aux sizes may differ (each side builds its own graph).
+--source include/rpl/connection_source.inc
+--source suite/percona_vector/include/qa_invariant.inc
+--source suite/percona_vector/include/qa_procs_drop.inc
+DROP TABLE t1;
+--source include/rpl/deinit.inc

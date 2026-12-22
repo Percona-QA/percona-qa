@@ -1,0 +1,41 @@
+#
+# NE-08: maximum dimensions.
+# VECTOR(16383) (65,532 bytes), M = 200, 1000 rows: works, memory
+# accounting is correct (the cap refuses cleanly just below the need),
+# and COPY and INPLACE builds complete.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16383) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 200));
+# 16384 dimensions is over the type limit.
+CREATE TABLE t_over (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16384) NOT NULL);
+Got one of the listed errors
+# got: ER_EXCEEDS_VECTOR_MAX_DIMENSIONS (6137)
+SELECT id, LENGTH(v) FROM t1 WHERE id = 1;
+id	LENGTH(v)
+1	65532
+invariant_ok rows=1000
+self_top1_within_tolerance: 1
+# Builds.
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 200), ALGORITHM=INPLACE;
+invariant_ok rows=1000
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 200), ALGORITHM=COPY;
+invariant_ok rows=1000
+self_top1_within_tolerance: 1
+# Memory accounting: 1000 x 65 KB of vectors do not fit in 16 MB.
+# restart
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 16777216;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1000
+SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1;
+ERROR HY000: Memory capacity of 16777216 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+# ... but fit in 256 MB.
+SET GLOBAL innodb_hnsw_max_memory = 268435456;
+SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1;
+id
+10
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+DROP TABLE t1;

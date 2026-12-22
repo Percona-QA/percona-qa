@@ -1,0 +1,82 @@
+#
+# DDL-23: DISCARD / IMPORT TABLESPACE and FLUSH ... FOR EXPORT.
+# Blocked while the table has a vector index (the aux does not travel
+# and the label counter would not match); allowed after the last DROP.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ALTER TABLE t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `test/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+ALTER TABLE t1 IMPORT TABLESPACE;
+Got one of the listed errors
+# got: ER_NOT_ALLOWED_COMMAND (1148)
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=20 distinct_ids=20 distinct_base_pks=20 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# FLUSH FOR EXPORT only warns.
+FLUSH TABLES t1 FOR EXPORT;
+Warnings:
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+UNLOCK TABLES;
+Warnings:
+Warning	1235	InnoDB: This version of MySQL doesn't yet support 'FLUSH TABLES on a table carrying vector index metadata. Vector auxiliary tables will not be flushed, and the resulting export cannot be imported.'
+DROP TABLE t1;
+# Importing that .cfg into a table without the hidden column: refused.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t1 DISCARD TABLESPACE;
+ALTER TABLE t1 IMPORT TABLESPACE;
+ERROR HY000: Schema mismatch (The meta-data file describes a table carrying vector index metadata (column percona_vec_aux_id). IMPORT TABLESPACE is not supported for such tables.)
+DROP TABLE t1;
+# Importing the .ibd without a .cfg.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t1 DISCARD TABLESPACE;
+# Without a .cfg the import is refused (schema mismatch), but only
+# after InnoDB has parsed the 3-column records with the 2-column
+# layout: it logs "Apparent corruption ... index PRIMARY" ERRORs
+# (observed v8; suppressed, counted below). REVIEW: the .ibd carries
+# the SDI, which names percona_vec_aux_id, so the hidden column could
+# be refused up front like the .cfg path does.
+errlog_matches[before_import_no_cfg]: 0
+ALTER TABLE t1 IMPORT TABLESPACE;
+ERROR HY000: Schema mismatch 
+errlog_matches[after_import_no_cfg]: 1
+DROP TABLE t1;
+# Partial / multi-table forms.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 (id INT PRIMARY KEY);
+ALTER TABLE t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `test/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+ALTER TABLE t2 DISCARD TABLESPACE;
+DROP TABLE t2;
+# After the last DROP the table is ordinary: a full round trip works.
+ALTER TABLE t1 DROP KEY vk;
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+ERROR HY000: Tablespace is discarded for table, 'test/t1'
+ALTER TABLE t1 IMPORT TABLESPACE;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+20
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+# And the index can come back, labelled from 1.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=20 distinct_ids=20 distinct_base_pks=20 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+ALTER TABLE t1 DISCARD TABLESPACE;
+ERROR 42000: InnoDB: Cannot discard table `test/t1` because it carries vector index metadata. DISCARD/IMPORT TABLESPACE is not yet supported for such tables.
+DROP TABLE t1;

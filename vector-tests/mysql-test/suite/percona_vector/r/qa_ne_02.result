@@ -1,0 +1,63 @@
+#
+# NE-02: memory cap on a cold load vs an already-loaded graph.
+# Limit below the graph size, restart, ANN query: refused cleanly, no
+# partial graph. Load the graph first, lower the limit, query again: the
+# ANN SELECT is unaffected.
+#
+SET @saved = @@global.innodb_hnsw_max_memory;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 LIKE t1;
+ANALYZE TABLE t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+test.t2	analyze	status	OK
+# restart
+SET @saved = @@global.innodb_hnsw_max_memory;
+# t2 loaded first with a generous limit.
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[500', REPEAT(',0', 15), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+500
+SET GLOBAL innodb_hnsw_max_memory = 4096;
+# Cold load of t1 refused cleanly.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[500', REPEAT(',0', 15), ']')), 'EUCLIDEAN') LIMIT 1;
+ERROR HY000: Memory capacity of 4096 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS t1_not_loaded_not_corrupt;
+t1_not_loaded_not_corrupt
+dims=16 M=8 ef_construction=200 loaded=0 corrupted=0
+# t2 is loaded lazily: only the nodes the first search touched are in
+# memory. The same search needs no new node and still answers.
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[500', REPEAT(',0', 15), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+500
+# A search elsewhere faults nodes in, and the cap is checked again as a
+# cold search loads nodes (design, memory section): refusal is expected.
+# Run 13 Oct: refused with ER_CAPACITY_EXCEEDED.
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[700', REPEAT(',0', 15), ']')), 'EUCLIDEAN') LIMIT 1;
+# got: ER_CAPACITY_EXCEEDED (3170)
+# Inserting into the loaded t2 over the cap is refused (graph grows).
+INSERT INTO t2 VALUES (9999, STRING_TO_VECTOR(CONCAT('[9999', REPEAT(',0', 15), ']')));
+ERROR HY000: Memory capacity of 4096 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+# INSERT into the unloaded t1 needs a load: refused too.
+INSERT INTO t1 VALUES (9999, STRING_TO_VECTOR(CONCAT('[9999', REPEAT(',0', 15), ']')));
+ERROR HY000: Memory capacity of 4096 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+# The base tables are unaffected.
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2000
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+2000
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+# With the limit raised the cold load succeeds, complete.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[500', REPEAT(',0', 15), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+500
+self_top1_within_tolerance: 1
+invariant_ok rows=2000
+# Limit 0 = unlimited.
+SET GLOBAL innodb_hnsw_max_memory = 0;
+INSERT INTO t1 VALUES (9999, STRING_TO_VECTOR(CONCAT('[9999', REPEAT(',0', 15), ']')));
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+DROP TABLE t1, t2;

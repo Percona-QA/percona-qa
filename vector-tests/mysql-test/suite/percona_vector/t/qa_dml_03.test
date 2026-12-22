@@ -1,0 +1,88 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-03: bulk-load paths.
+--echo # InnoDB bulk load (LOAD DATA ALGORITHM=BULK), ALTER ... DISABLE/ENABLE
+--echo # KEYS, unique/foreign key checks off: either refused or routed through
+--echo # the row path - never an index missing rows.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--let $vq_table = src
+--let $vq_rows = 500
+--source ../include/qa_fill.inc
+--let $vq_table = t1
+--let $vq_file = $MYSQLTEST_VARDIR/tmp/vq_dml03.txt
+--disable_query_log
+eval SELECT id, VECTOR_TO_STRING(v) FROM src ORDER BY id INTO OUTFILE '$vq_file';
+--enable_query_log
+
+--echo # ---- LOAD DATA ... ALGORITHM=BULK ----
+--echo # REVIEW: refused for a vector-indexed table, or loaded through the
+--echo # row path. Either way the invariant must hold afterwards.
+--replace_result $vq_file VQ_FILE
+--error 0,ER_NOT_SUPPORTED_YET,ER_PARSE_ERROR,ER_BULK_LOAD_DATA_FAILED,ER_FEATURE_UNSUPPORTED
+eval LOAD DATA INFILE '$vq_file' INTO TABLE t1 ALGORITHM=BULK (id, @s) SET v = STRING_TO_VECTOR(@s);
+--echo # got: $mysql_errname ($mysql_errno)
+SELECT COUNT(*) FROM t1;
+--source ../include/qa_invariant.inc
+TRUNCATE TABLE t1;
+
+--echo # ---- DISABLE KEYS / ENABLE KEYS (a no-op for InnoDB) ----
+ALTER TABLE t1 DISABLE KEYS;
+SHOW WARNINGS;
+--replace_result $vq_file VQ_FILE
+eval LOAD DATA INFILE '$vq_file' INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+ALTER TABLE t1 ENABLE KEYS;
+--source ../include/qa_invariant.inc
+--let $vq_rows = 500
+--source ../include/qa_self_top1.inc
+TRUNCATE TABLE t1;
+
+--echo # ---- unique_checks=0, foreign_key_checks=0, big transaction ----
+SET SESSION unique_checks = 0, foreign_key_checks = 0;
+BEGIN;
+--replace_result $vq_file VQ_FILE
+eval LOAD DATA INFILE '$vq_file' INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+COMMIT;
+SET SESSION unique_checks = 1, foreign_key_checks = 1;
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+TRUNCATE TABLE t1;
+
+--echo # ---- LOAD DATA ... IGNORE / REPLACE into a populated table ----
+INSERT INTO t1 SELECT * FROM src WHERE id <= 100;
+--replace_result $vq_file VQ_FILE
+eval LOAD DATA INFILE '$vq_file' IGNORE INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+--source ../include/qa_invariant.inc
+--replace_result $vq_file VQ_FILE
+eval LOAD DATA INFILE '$vq_file' REPLACE INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(CONCAT('[', id + 0.5, ',0,0,0]'));
+SELECT COUNT(*) FROM t1;
+--echo # REPLACE gave every row a new vector; each is found at its new place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--let $vq_allow_orphans = 0
+--remove_file $vq_file
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+CHECK TABLE t1;
+DROP TABLE t1, src;

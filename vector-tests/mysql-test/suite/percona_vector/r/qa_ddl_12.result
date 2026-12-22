@@ -1,0 +1,210 @@
+#
+# DDL-12: ALGORITHM=INSTANT on a table with a vector index.
+# Column add/drop INSTANT is refused while the index exists (an instant
+# row version would not carry the hidden column's labels). After the
+# last DROP everything INSTANT is allowed again.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ALTER TABLE t1 ADD COLUMN c INT, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 ADD COLUMN c INT FIRST, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 ADD COLUMN c INT AFTER id, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 DROP COLUMN g, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 ADD COLUMN c INT, ADD KEY kc (c), ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 ADD COLUMN vg INT GENERATED ALWAYS AS (g + 1) VIRTUAL, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 DROP KEY vk, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+# Metadata-only changes. Observed (v8): INSTANT is refused for all of
+# them on a vector-indexed table, although upstream InnoDB does these
+# instantly. REVIEW with the developer: intended or too broad?
+ALTER TABLE t1 RENAME COLUMN g TO g2, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 ALTER COLUMN g SET DEFAULT 5, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 RENAME INDEX vk TO vk_r, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+# A table rename is done by the server and is accepted.
+ALTER TABLE t1 RENAME TO t1r, ALGORITHM=INSTANT;
+RENAME TABLE t1r TO t1;
+# The same changes with ALGORITHM=INPLACE must keep the index, its aux
+# table (same index id) and every label.
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=51 max_id=50
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+
+ALTER TABLE t1 RENAME COLUMN g TO g2, ALGORITHM=INPLACE;
+ALTER TABLE t1 ALTER COLUMN g2 SET DEFAULT 5, ALGORITHM=INPLACE;
+ALTER TABLE t1 RENAME INDEX vk TO vk_r, ALGORITHM=INPLACE;
+ALTER TABLE t1 RENAME INDEX vk_r TO vk, ALGORITHM=INPLACE;
+ALTER TABLE t1 RENAME COLUMN g2 TO g, ALGORITHM=INPLACE;
+ALTER TABLE t1 ALTER COLUMN g DROP DEFAULT, ALGORITHM=INPLACE;
+same aux table after the INPLACE metadata changes: 1
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=51 max_id=50
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+id=31 base_pk=31 nb=<NB>
+id=32 base_pk=32 nb=<NB>
+id=33 base_pk=33 nb=<NB>
+id=34 base_pk=34 nb=<NB>
+id=35 base_pk=35 nb=<NB>
+id=36 base_pk=36 nb=<NB>
+id=37 base_pk=37 nb=<NB>
+id=38 base_pk=38 nb=<NB>
+id=39 base_pk=39 nb=<NB>
+id=40 base_pk=40 nb=<NB>
+id=41 base_pk=41 nb=<NB>
+id=42 base_pk=42 nb=<NB>
+id=43 base_pk=43 nb=<NB>
+id=44 base_pk=44 nb=<NB>
+id=45 base_pk=45 nb=<NB>
+id=46 base_pk=46 nb=<NB>
+id=47 base_pk=47 nb=<NB>
+id=48 base_pk=48 nb=<NB>
+id=49 base_pk=49 nb=<NB>
+id=50 base_pk=50 nb=<NB>
+
+# Each INPLACE change is expected to be metadata-only: no instant row
+# version and no relabel (the two dumps above must match).
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `g` int,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# The table still has no instant row versions.
+SELECT total_row_versions FROM information_schema.innodb_tables WHERE name = 'test/t1';
+total_row_versions
+0
+# After the last DROP, INSTANT works.
+ALTER TABLE t1 DROP KEY vk;
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+ALTER TABLE t1 ADD COLUMN c INT, ALGORITHM=INSTANT;
+ALTER TABLE t1 ADD COLUMN c0 INT FIRST, ALGORITHM=INSTANT;
+ALTER TABLE t1 DROP COLUMN c, ALGORITHM=INSTANT;
+SELECT total_row_versions FROM information_schema.innodb_tables WHERE name = 'test/t1';
+total_row_versions
+3
+# A first ADD on a table with instant row versions: the rebuild clears them.
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT total_row_versions FROM information_schema.innodb_tables WHERE name = 'test/t1';
+total_row_versions
+0
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+8
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=51
+self_top1_within_tolerance: 1
+ALTER TABLE t1 DROP COLUMN c0, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

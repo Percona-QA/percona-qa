@@ -1,0 +1,93 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-07: one vector index per table.
+--echo #
+--echo # Step 1: two vector keys in CREATE TABLE, on different and on the same column.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+                 VECTOR KEY k1 (v) TYPE hnsw (M = 8), VECTOR KEY k2 (w) TYPE hnsw (M = 8));
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY k1 (v) TYPE hnsw (M = 8), VECTOR KEY k2 (v) TYPE hnsw (M = 16));
+
+--echo # Step 2: a second index through ALTER, every algorithm.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+                 VECTOR KEY k1 (v) TYPE hnsw (M = 8));
+INSERT INTO t2 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), STRING_TO_VECTOR('[9,0,0,0]')),
+                      (2, STRING_TO_VECTOR('[0,1,0,0]'), STRING_TO_VECTOR('[0,9,0,0]')),
+                      (3, STRING_TO_VECTOR('[0,0,1,0]'), STRING_TO_VECTOR('[0,0,9,0]')),
+                      (4, STRING_TO_VECTOR('[0,0,0,1]'), STRING_TO_VECTOR('[0,0,0,9]'));
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t2 ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8);
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t2 ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t2 ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8), ALGORITHM=COPY;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t2 ADD VECTOR INDEX k3 (v) TYPE hnsw (M = 16);
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t2 ADD COLUMN c INT, ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8);
+
+--echo # Step 3: CREATE VECTOR INDEX.
+--error ER_NOT_SUPPORTED_YET
+CREATE VECTOR INDEX k2 ON t2 (w) TYPE hnsw (M = 8);
+--error ER_NOT_SUPPORTED_YET
+CREATE VECTOR INDEX k3 ON t2 (v) TYPE hnsw (M = 16);
+
+--echo # Step 4: two vector keys in one ALTER on a table with none (the index
+--echo # builder asserts on this if it gets through).
+CREATE TABLE t_two (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL);
+INSERT INTO t_two VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), STRING_TO_VECTOR('[9,0,0,0]'));
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t_two ADD VECTOR KEY k1 (v) TYPE hnsw (M = 8), ADD VECTOR KEY k2 (w) TYPE hnsw (M = 8);
+SHOW CREATE TABLE t_two;
+CHECK TABLE t_two;
+DROP TABLE t_two;
+
+--echo # Step 5: two keys, the second with a bad M. Since PS-11612 keys are
+--echo # checked one by one and the second vector key is refused first
+--echo # (ER_NOT_SUPPORTED_YET); before, the bad M was reported.
+--error ER_NOT_SUPPORTED_YET,ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+                 VECTOR KEY k1 (v) TYPE hnsw (M = 8), VECTOR KEY k2 (w) TYPE hnsw (M = 999));
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+                 VECTOR KEY k1 (v) TYPE hnsw (metric = cosine), VECTOR KEY k2 (w) TYPE hnsw (M = 8));
+SHOW TABLES LIKE 't3';
+
+--echo # Step 6: t2 was untouched by every refusal.
+SHOW CREATE TABLE t2;
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+ WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+--let $vq_tn = test/t2
+--source ../include/qa_verify.inc
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # w has no index: exact path.
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(w, STRING_TO_VECTOR('[0,0,9,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Step 7: moving the one index to another column in one statement works.
+ALTER TABLE t2 DROP INDEX k1, ADD VECTOR INDEX k2 (w) TYPE hnsw (M = 8);
+SHOW CREATE TABLE t2;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t2 ORDER BY DISTANCE(w, STRING_TO_VECTOR('[0,0,9,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t2 ORDER BY DISTANCE(w, STRING_TO_VECTOR('[0,0,9,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t2;

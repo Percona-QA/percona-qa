@@ -1,0 +1,104 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-21: CREATE TABLE ... LIKE and CREATE TABLE ... SELECT.
+--echo # LIKE copies the definition (index included) and gets its own empty aux.
+--echo # CTAS copies data only: no index unless it is declared.
+--echo #
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                  VECTOR KEY vk (v) TYPE hnsw (M = 6));
+--let $vq_table = src
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+
+--echo # ---- LIKE ----
+CREATE TABLE t_like LIKE src;
+SHOW CREATE TABLE t_like;
+--let $vq_tn = test/t_like
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+--echo # Filling it builds its own graph.
+INSERT INTO t_like SELECT * FROM src;
+--source ../include/qa_verify.inc
+--let $vq_table = t_like
+--source ../include/qa_self_top1.inc
+--echo # Source and copy are independent.
+DROP TABLE src;
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--source ../include/qa_aux.inc
+
+--echo # ---- CREATE ... SELECT, no key declared ----
+CREATE TABLE t_ctas AS SELECT * FROM t_like;
+SHOW CREATE TABLE t_ctas;
+--let $vq_tn = test/t_ctas
+--source ../include/qa_ncols.inc
+--let $vq_table = t_ctas
+--source ../include/qa_hidden_col.inc
+DROP TABLE t_ctas;
+
+--echo # ---- CREATE ... SELECT with the key declared ----
+CREATE TABLE t_ctas (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  SELECT id, v FROM t_like;
+SHOW CREATE TABLE t_ctas;
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_self_top1.inc
+DROP TABLE t_ctas;
+--echo # Declared key with a PK the spec does not support: refused.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE t_ctas (id INT, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  SELECT id, v FROM t_like;
+--echo # A failing SELECT leaves no table and no aux.
+--error ER_DUP_ENTRY
+CREATE TABLE t_ctas (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  SELECT 1 AS id, v FROM t_like;
+SHOW TABLES LIKE 't_ctas';
+--let $vq_tn = test/t_like
+--source ../include/qa_aux.inc
+
+--echo # ---- INSERT ... SELECT into an indexed table ----
+CREATE TABLE t_ins LIKE t_like;
+INSERT INTO t_ins SELECT * FROM t_like WHERE id <= 50;
+INSERT INTO t_ins SELECT * FROM t_like WHERE id > 50;
+--let $vq_tn = test/t_ins
+--let $vq_table = t_ins
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--echo # ---- LIKE of a table whose index was replaced / dropped ----
+ALTER TABLE t_ins DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 12);
+CREATE TABLE t_like2 LIKE t_ins;
+SHOW CREATE TABLE t_like2;
+ALTER TABLE t_ins DROP KEY vk2;
+CREATE TABLE t_like3 LIKE t_ins;
+--let $vq_tn = test/t_like3
+--source ../include/qa_ncols.inc
+--source include/restart_mysqld.inc
+--let $vq_tn = test/t_like
+--let $vq_table = t_like
+--source ../include/qa_verify.inc
+DROP TABLE t_like, t_like2, t_like3, t_ins;
+--source ../include/qa_aux.inc

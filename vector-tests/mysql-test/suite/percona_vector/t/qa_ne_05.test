@@ -1,0 +1,103 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # NE-05: allocator failure mid-rewire.
+--echo # vec_graph_alloc_fail during inserts that reach layer >= 1: "Out of
+--echo # memory" (transient), no crash, concurrent readers stay safe (design
+--echo # section 28 risk). The graph is not corrupt and later inserts work.
+--echo #
+--source include/count_sessions.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 2));
+--let $vq_rows = 500
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--echo # Readers running while inserts fail.
+DELIMITER |;
+CREATE PROCEDURE reader(IN w INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < 300 DO
+    SELECT COUNT(*) INTO @n FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', (i * 7 + w) % 500, ',0,0,0]')), 'EUCLIDEAN') LIMIT 5) d;
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+--let $vq_w = 1
+while ($vq_w <= 4)
+{
+  --connect (r$vq_w, localhost, root,,test)
+  --send_eval CALL reader($vq_w)
+  --inc $vq_w
+}
+--connection default
+--echo # Observed (vector-mvp): the hook fires only when the arena needs a new
+--echo # block, so only some of the 100 statements are refused; the count is
+--echo # recorded and must be > 0.
+--let $vq_refused = 0
+SET DEBUG = '+d,vec_graph_alloc_fail';
+--let $vq_i = 1
+--disable_query_log
+while ($vq_i <= 50)
+{
+  --error 0,ER_OUT_OF_RESOURCES
+  eval INSERT INTO t1 VALUES (1000 + $vq_i, STRING_TO_VECTOR('[$vq_i.5,0,0,0]'));
+  if ($mysql_errno)
+  {
+    --inc $vq_refused
+  }
+  --error 0,ER_OUT_OF_RESOURCES
+  eval UPDATE t1 SET v = STRING_TO_VECTOR('[$vq_i.25,1,0,0]') WHERE id = $vq_i;
+  if ($mysql_errno)
+  {
+    --inc $vq_refused
+  }
+  --inc $vq_i
+}
+--enable_query_log
+SET DEBUG = '-d,vec_graph_alloc_fail';
+--let $vq_some = `SELECT $vq_refused > 0`
+--echo some_statements_refused: $vq_some
+--let $vq_w = 1
+while ($vq_w <= 4)
+{
+  --connection r$vq_w
+  --reap
+  --disconnect r$vq_w
+  --inc $vq_w
+}
+--connection default
+--source include/wait_until_count_sessions.inc
+SHOW WARNINGS;
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+SELECT COUNT(*) FROM t1 WHERE id > 1000;
+--echo # Later inserts work and the graph is whole.
+DELETE FROM t1 WHERE id > 1000;
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1.5,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_self_top1.inc
+DROP PROCEDURE reader;
+DROP TABLE t1;

@@ -1,0 +1,154 @@
+#
+# Repro (DML-16, run 13 Oct): rows that exist, and have exactly one
+# node in the aux, are never returned by an ANN query for their own
+# vector. The exact scan finds them. FLUSH TABLES (graph reloaded from
+# the aux) does not help, and a plain INSERT from another connection
+# is unfindable too. In DML-16 every unfindable row lay beyond x = 309
+# (101 at [5000], 200 at [2000], 400, 401, 402): an ANN query there
+# returns 309.
+#
+# This test replays DML-16's writes and checks every row after each
+# step, so the step that cuts the graph shows up:
+#   (A) the DML-16 statements: triggers, a BEFORE trigger, a stored
+#       procedure with a rollback, an event;
+#   (B) the same rows written with plain statements.
+# Expected everywhere: unfindable_rows: 0.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# ==== (A) DML-16 statements ====
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, s VARCHAR(100));
+CREATE TRIGGER src_ai AFTER INSERT ON src FOR EACH ROW
+INSERT INTO t1 VALUES (NEW.id, STRING_TO_VECTOR(NEW.s))|
+CREATE TRIGGER src_au AFTER UPDATE ON src FOR EACH ROW
+UPDATE t1 SET v = STRING_TO_VECTOR(NEW.s) WHERE id = NEW.id|
+CREATE TRIGGER src_ad AFTER DELETE ON src FOR EACH ROW
+DELETE FROM t1 WHERE id = OLD.id|
+CREATE PROCEDURE p_dml(IN n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < n DO
+INSERT INTO t1 VALUES (300 + i, STRING_TO_VECTOR(CONCAT('[', 300 + i, ',0,0,0]')));
+SET i = i + 1;
+END WHILE;
+UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+START TRANSACTION;
+INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+ROLLBACK;
+END|
+# step 1: trigger inserts 100, 101
+INSERT INTO src VALUES (100, '[100,0,0,0]'), (101, '[101,0,0,0]');
+unfindable_rows: 0
+# step 2: trigger moves 101 to [5000]
+UPDATE src SET s = '[5000,0,0,0]' WHERE id = 101;
+unfindable_rows: 0
+# step 3: trigger deletes 100
+DELETE FROM src WHERE id = 100;
+unfindable_rows: 0
+# step 4: trigger insert refused (short vector), rolled back
+INSERT INTO src VALUES (102, '[1,2]');
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+unfindable_rows: 0
+# step 5: BEFORE trigger rewrites 200 to [2000]
+CREATE TRIGGER t1_bi BEFORE INSERT ON t1 FOR EACH ROW
+SET NEW.v = STRING_TO_VECTOR(CONCAT('[', NEW.id * 10, ',0,0,0]'));
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[1,1,1,1]'));
+DROP TRIGGER t1_bi;
+unfindable_rows: 0
+# step 6: procedure inserts 300..309, moves 300, rolls back 399
+CALL p_dml(10);
+unfindable_rows: 0
+# step 7: delete 300..309
+DELETE FROM t1 WHERE id BETWEEN 300 AND 309;
+unfindable_rows: 0
+# step 8: procedure again
+CALL p_dml(10);
+unfindable_rows: 0
+# step 9: event inserts 400
+SET GLOBAL event_scheduler = ON;
+CREATE EVENT e1 ON SCHEDULE AT CURRENT_TIMESTAMP DO
+INSERT INTO t1 VALUES (400, STRING_TO_VECTOR('[400,0,0,0]'));
+SET GLOBAL event_scheduler = ON;
+unfindable_rows: 0
+# step 10: insert 401 from another connection
+INSERT INTO t1 VALUES (401, STRING_TO_VECTOR('[401,0,0,0]'));
+unfindable_rows: 0
+# step 11: a wide search (ef_search = 4000) for the far rows
+SET SESSION innodb_hnsw_ef_search = 4000;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[400,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+400
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+101
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+# step 12: after FLUSH TABLES (graph reloaded from the aux)
+FLUSH TABLES;
+unfindable_rows: 0
+# step 13: after a restart
+# restart
+unfindable_rows: 0
+invariant_ok rows=34
+DROP EVENT IF EXISTS e1;
+Warnings:
+Note	1305	Event e1 does not exist
+DROP PROCEDURE p_dml;
+DROP TABLE src;
+DROP TABLE t1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# ==== (B) the same rows, plain statements ====
+# step 1: insert 100, 101
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]')), (101, STRING_TO_VECTOR('[101,0,0,0]'));
+unfindable_rows: 0
+# step 2: move 101 to [5000]
+UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 101;
+unfindable_rows: 0
+# step 3: delete 100
+DELETE FROM t1 WHERE id = 100;
+unfindable_rows: 0
+# step 4: refused insert (short vector)
+INSERT INTO t1 VALUES (102, STRING_TO_VECTOR('[1,2]'));
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+unfindable_rows: 0
+# step 5: insert 200 at [2000]
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[2000,0,0,0]'));
+unfindable_rows: 0
+# step 6: insert 300..309, move 300 to [-300], rolled-back 399
+UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+BEGIN;
+INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+ROLLBACK;
+unfindable_rows: 0
+# step 7: delete 300..309
+DELETE FROM t1 WHERE id BETWEEN 300 AND 309;
+unfindable_rows: 0
+# step 8: the same again
+UPDATE t1 SET v = STRING_TO_VECTOR('[-300,0,0,0]') WHERE id = 300;
+BEGIN;
+INSERT INTO t1 VALUES (399, STRING_TO_VECTOR('[399,0,0,0]'));
+ROLLBACK;
+unfindable_rows: 0
+# step 9: insert 400
+INSERT INTO t1 VALUES (400, STRING_TO_VECTOR('[400,0,0,0]'));
+unfindable_rows: 0
+# step 10: insert 401 from another connection
+INSERT INTO t1 VALUES (401, STRING_TO_VECTOR('[401,0,0,0]'));
+unfindable_rows: 0
+# step 11: a wide search (ef_search = 4000) for the far rows
+SET SESSION innodb_hnsw_ef_search = 4000;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[400,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+400
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+101
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+# step 12: after FLUSH TABLES (graph reloaded from the aux)
+FLUSH TABLES;
+unfindable_rows: 0
+# step 13: after a restart
+# restart
+unfindable_rows: 0
+invariant_ok rows=34
+DROP TABLE t1;

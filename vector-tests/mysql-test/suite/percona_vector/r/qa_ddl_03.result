@@ -1,0 +1,47 @@
+#
+# DDL-03: rejected syntax forms (spec section 7). Each is a parse error
+# and creates nothing.
+#
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v));
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR (v) TYPE hnsw);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(v) TYPE hnsw)' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw TYPE HNSW);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'TYPE HNSW)' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw ());
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '))' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw WITH (M = 8));
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'WITH (M = 8))' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) USING hnsw WITH (M = 8));
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'WITH (M = 8))' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw COMMENT 'abc' WITH (M = 8));
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'WITH (M = 8))' at line 1
+CREATE TABLE r1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) USING btree);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'btree)' at line 1
+CREATE TABLE t0 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t0 ADD VECTOR INDEX v1 (v);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+ALTER TABLE t0 ADD VECTOR KEY vk (v) TYPE hnsw WITH (M = 8);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'WITH (M = 8)' at line 1
+CREATE VECTOR INDEX ix ON t0 (v);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+CREATE VECTOR INDEX ix ON t0 (v) TYPE hnsw WITH (M = 8);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'WITH (M = 8)' at line 1
+CREATE VECTOR INDEX ix ON t0 (v(1));
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+# Nothing was created or changed.
+SHOW TABLES;
+Tables_in_test
+t0
+SHOW CREATE TABLE t0;
+Table	Create Table
+t0	CREATE TABLE `t0` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_tables
+0
+DROP TABLE t0;

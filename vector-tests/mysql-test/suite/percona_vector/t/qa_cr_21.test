@@ -1,0 +1,93 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-21 (new): an aux .ibd removed offline.
+--echo # Stop the server, delete one aux .ibd, start, query. The error log says
+--echo # "Tablespace n, name 'test/percona_vec_hnsw_...' is missing!". Queries
+--echo # fail cleanly; DROP INDEX / DROP TABLE still clean up.
+--echo #
+--disable_query_log
+call mtr.add_suppression("Tablespace .*percona_vec_hnsw_.* is missing");
+call mtr.add_suppression("Cannot open datafile for read-only: .*percona_vec_hnsw_");
+call mtr.add_suppression("Operating system error number 2 in a file operation");
+call mtr.add_suppression("The error means the system cannot find the path specified");
+call mtr.add_suppression("Could not find a valid tablespace file for .*percona_vec_hnsw_");
+call mtr.add_suppression("percona_vec_hnsw_");
+--enable_query_log
+--let $vq_datadir = `SELECT @@datadir`
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_aux1 = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+CREATE TABLE t2 LIKE t1;
+--let $vq_aux2 = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%' AND name <> 'test/$vq_aux1'`
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+INSERT INTO t2 SELECT * FROM t1;
+ANALYZE TABLE t1, t2;
+--source include/shutdown_mysqld.inc
+--remove_file $vq_datadir/test/$vq_aux1.ibd
+--source include/start_mysqld.inc
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_cr_21
+--let $assert_select = Tablespace .*percona_vec_hnsw_.* is missing
+--let $assert_count = 1
+--let $assert_text = The missing aux tablespace is reported at startup
+--source include/assert_grep.inc
+--echo # The base table is readable.
+SELECT COUNT(*) FROM t1;
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Index use fails cleanly (REVIEW the exact error).
+--echo # BUG (vector-mvp): this ANN query hits the debug assertion
+--echo # buf0buf.cc:3638 block->page.get_space() != nullptr in
+--echo # vec_runtime_load -> vec_aux_read_node: the aux is read although its
+--echo # tablespace is missing. Until fixed the server crashes here.
+--error ER_INDEX_CORRUPT,ER_INNODB_INDEX_CORRUPT,ER_TABLESPACE_MISSING,ER_NO_SUCH_TABLE,ER_OUT_OF_RESOURCES,ER_GET_ERRNO
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_INDEX_CORRUPT,ER_INNODB_INDEX_CORRUPT,ER_TABLESPACE_MISSING,ER_NO_SUCH_TABLE,ER_OUT_OF_RESOURCES,ER_GET_ERRNO
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # The other table is unaffected.
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Enumerations do not crash.
+--disable_result_log
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SHOW TABLE STATUS FROM test;
+--enable_result_log
+--echo # DROP INDEX cleans up (then the table is ordinary and consistent).
+--error 0,ER_TABLESPACE_MISSING
+ALTER TABLE t1 DROP INDEX vk;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW WARNINGS;
+SHOW CREATE TABLE t1;
+CHECK TABLE t1;
+--echo # Re-adding builds a fresh aux.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_invariant.inc
+--echo # The same with DROP TABLE as the cleanup.
+--source include/shutdown_mysqld.inc
+--remove_file $vq_datadir/test/$vq_aux2.ibd
+--source include/start_mysqld.inc
+DROP TABLE t2;
+SHOW WARNINGS;
+DROP TABLE t1;
+--source ../include/qa_no_leftovers.inc

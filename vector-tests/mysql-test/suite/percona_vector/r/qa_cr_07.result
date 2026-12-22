@@ -1,0 +1,141 @@
+#
+# CR-07: kill -9 under concurrent write load.
+# Scaled for MTR: 4 writers, 6 kills (2 each at
+# innodb_flush_log_at_trx_commit = 1, 2, 0). The plan's 16 writers x 50
+# iterations belongs to the RQG / soak runs (CC-12).
+# After each recovery every committed row is findable through the graph.
+# Losing base commits is acceptable at 0/2, but a base row must never
+# exist without its node.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE PROCEDURE writer(IN base INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+LOOP
+SET i = i + 1;
+INSERT INTO t1 VALUES (base + i, STRING_TO_VECTOR(CONCAT('[', base + i, ',', i % 7, ',0,0]')));
+IF i % 5 = 0 THEN
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', base + i, ',9,9,9]')) WHERE id = base + i - 3;
+END IF;
+IF i % 11 = 0 THEN
+DELETE FROM t1 WHERE id = base + i - 7;
+END IF;
+IF i % 13 = 0 THEN
+START TRANSACTION;
+INSERT INTO t1 VALUES (base + 500000 + i, STRING_TO_VECTOR('[1,1,1,1]'));
+ROLLBACK;
+END IF;
+END LOOP;
+END|
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+CALL writer(1100000);
+CALL writer(1200000);
+CALL writer(1300000);
+CALL writer(1400000);
+# iteration 1 (flush_log_at_trx_commit=1): writers running
+# Kill and restart
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+invariant_ok
+# Every committed row is its own top-1 (checked on a sample).
+exact_path_self_check_misses: 0
+ann_self_top1_misses: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+CALL writer(2100000);
+CALL writer(2200000);
+CALL writer(2300000);
+CALL writer(2400000);
+# iteration 2 (flush_log_at_trx_commit=1): writers running
+# Kill and restart
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+invariant_ok
+# Every committed row is its own top-1 (checked on a sample).
+exact_path_self_check_misses: 0
+ann_self_top1_misses: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SET GLOBAL innodb_flush_log_at_trx_commit = 2;
+CALL writer(3100000);
+CALL writer(3200000);
+CALL writer(3300000);
+CALL writer(3400000);
+# iteration 3 (flush_log_at_trx_commit=2): writers running
+# Kill and restart
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+invariant_ok
+# Every committed row is its own top-1 (checked on a sample).
+exact_path_self_check_misses: 0
+ann_self_top1_misses: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SET GLOBAL innodb_flush_log_at_trx_commit = 2;
+CALL writer(4100000);
+CALL writer(4200000);
+CALL writer(4300000);
+CALL writer(4400000);
+# iteration 4 (flush_log_at_trx_commit=2): writers running
+# Kill and restart
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+invariant_ok
+# Every committed row is its own top-1 (checked on a sample).
+exact_path_self_check_misses: 0
+ann_self_top1_misses: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SET GLOBAL innodb_flush_log_at_trx_commit = 0;
+CALL writer(5100000);
+CALL writer(5200000);
+CALL writer(5300000);
+CALL writer(5400000);
+# iteration 5 (flush_log_at_trx_commit=0): writers running
+# Kill and restart
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+invariant_ok
+# Every committed row is its own top-1 (checked on a sample).
+exact_path_self_check_misses: 0
+ann_self_top1_misses: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SET GLOBAL innodb_flush_log_at_trx_commit = 0;
+CALL writer(6100000);
+CALL writer(6200000);
+CALL writer(6300000);
+CALL writer(6400000);
+# iteration 6 (flush_log_at_trx_commit=0): writers running
+# Kill and restart
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+Got one of the listed errors
+invariant_ok
+# Every committed row is its own top-1 (checked on a sample).
+exact_path_self_check_misses: 0
+ann_self_top1_misses: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP PROCEDURE writer;
+DROP TABLE t1;

@@ -1,0 +1,102 @@
+#
+# CC-12: long mixed stress / soak (MTR smoke version).
+# The plan's 24 h RQG/sysbench soak with kill -9 every 30 minutes runs
+# outside MTR (README: RQG grammar). This smoke runs 6 sessions of
+# INSERT / UPDATE / DELETE / ANN / rolled-back transactions / DDL for
+# 3 rounds with a kill -9 between rounds, and checks invariant 1 after
+# each restart plus orphan accumulation (aux nodes vs base rows).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT DEFAULT 0,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE PROCEDURE mix(IN w INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE k BIGINT;
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+WHILE i < 600 DO
+SET k = w * 1000000 + i;
+CASE i % 10
+WHEN 0 THEN INSERT INTO t1 (id, v) VALUES (k, STRING_TO_VECTOR(CONCAT('[', k % 997, ',', w, ',', i % 13, ',0]')));
+WHEN 1 THEN INSERT INTO t1 (id, v) VALUES (k, STRING_TO_VECTOR(CONCAT('[', k % 991, ',', w, ',', i % 7, ',1]')));
+WHEN 2 THEN UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',9,2]')) WHERE id = k - 2;
+WHEN 3 THEN UPDATE t1 SET id = id + 500000 WHERE id = k - 3;
+WHEN 4 THEN DELETE FROM t1 WHERE id = k - 4;
+WHEN 5 THEN
+START TRANSACTION;
+INSERT INTO t1 (id, v) VALUES (k + 900000, STRING_TO_VECTOR('[1,1,1,1]'));
+ROLLBACK;
+WHEN 6 THEN SELECT COUNT(*) INTO @x FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',0,0]')), 'EUCLIDEAN') LIMIT 10) d;
+WHEN 7 THEN UPDATE t1 SET c = c + 1 WHERE id = k - 7;
+WHEN 8 THEN REPLACE INTO t1 (id, v) VALUES (k - 8, STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',8,8]')));
+ELSE
+IF w = 1 AND i % 200 = 9 THEN
+ALTER TABLE t1 FORCE;
+ELSE
+INSERT INTO t1 (id, v) VALUES (k, STRING_TO_VECTOR(CONCAT('[', i, ',', w, ',', i % 5, ',3]'))) ON DUPLICATE KEY UPDATE c = c + 1;
+END IF;
+END CASE;
+SET i = i + 1;
+END WHILE;
+END|
+# ---- round 1 ----
+CALL mix(1);
+CALL mix(2);
+CALL mix(3);
+CALL mix(4);
+CALL mix(5);
+CALL mix(6);
+invariant_ok
+# Kill with 4 writers in flight.
+CALL mix(11);
+CALL mix(12);
+CALL mix(13);
+CALL mix(14);
+# Kill and restart
+invariant_ok
+# Orphan accumulation: nodes minus rows (recorded, not asserted).
+nodes_ge_rows: 1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+# ---- round 2 ----
+CALL mix(1);
+CALL mix(2);
+CALL mix(3);
+CALL mix(4);
+CALL mix(5);
+CALL mix(6);
+invariant_ok
+# Kill with 4 writers in flight.
+CALL mix(21);
+CALL mix(22);
+CALL mix(23);
+CALL mix(24);
+# Kill and restart
+invariant_ok
+# Orphan accumulation: nodes minus rows (recorded, not asserted).
+nodes_ge_rows: 1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+# ---- round 3 ----
+CALL mix(1);
+CALL mix(2);
+CALL mix(3);
+CALL mix(4);
+CALL mix(5);
+CALL mix(6);
+invariant_ok
+# Kill with 4 writers in flight.
+CALL mix(31);
+CALL mix(32);
+CALL mix(33);
+CALL mix(34);
+# Kill and restart
+invariant_ok
+# Orphan accumulation: nodes minus rows (recorded, not asserted).
+nodes_ge_rows: 1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP PROCEDURE mix;
+DROP TABLE t1;

@@ -1,0 +1,45 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-10: the hypergraph optimizer.
+--echo # Correct results; whether vector_ann is reachable is recorded. Any build.
+--echo #
+--source include/have_hypergraph.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+UPDATE t1 SET g = id % 3;
+ANALYZE TABLE t1;
+SET SESSION optimizer_switch = 'hypergraph_optimizer=on';
+--echo # REVIEW: record whether the hypergraph plan uses the vector index.
+--replace_regex /cost=[0-9.e+-]+/cost=#/ /rows=[0-9.e+-]+/rows=#/
+EXPLAIN FORMAT=TREE SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--replace_regex /cost=[0-9.e+-]+/cost=#/ /rows=[0-9.e+-]+/rows=#/
+EXPLAIN FORMAT=TREE SELECT id FROM t1 WHERE g = 1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id FROM t1 WHERE g = 1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # Fallback shapes stay correct under hypergraph.
+SELECT g, COUNT(*) FROM t1 GROUP BY g, v ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') DESC LIMIT 3;
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT * FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d ORDER BY id;
+SET SESSION optimizer_switch = DEFAULT;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[42,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+DROP TABLE t1;
+--source include/disable_hypergraph.inc

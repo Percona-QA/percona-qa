@@ -1,0 +1,170 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # NE-21: the same aux-drop faults for FULLTEXT and vector indexes
+--echo # (developer request on NE-19: compare with ordinary aux .ibds).
+--echo # NE-19 used vector-only hooks. Here both index types get the same,
+--echo # generic faults, so any difference is the vector code's:
+--echo #   dd: debug point fail_while_dropping_dd_object (upstream; makes the
+--echo #       DD tablespace drop fail - FTS and vector aux drops both go
+--echo #       through dd_drop_aux_table -> dd_drop_tablespace).
+--echo # A plain table (no aux) runs the same faults as the control.
+--echo #   fs: the schema directory is made read-only, so the aux .ibd cannot
+--echo #       be unlinked (a realistic permission/disk fault, no hook). Needs
+--echo #       a non-root mysqld; skipped as root.
+--echo # Each case records the statement's outcome, what is left in InnoDB's
+--echo # dictionary and on disk, DROP DATABASE, and an INNODB_TABLES listing
+--echo # after a restart. Outcomes are recorded, not asserted (REVIEW).
+--echo #
+--disable_query_log
+call mtr.add_suppression("Assertion failure");
+call mtr.add_suppression("got signal");
+call mtr.add_suppression("Attempting backtrace");
+call mtr.add_suppression("Most likely, you have hit a bug");
+call mtr.add_suppression("Writing a core file");
+call mtr.add_suppression("InnoDB can't drop tablespace object");
+call mtr.add_suppression("Unable to drop FTS index aux table");
+call mtr.add_suppression("Failed to drop vector aux table");
+call mtr.add_suppression("Unable to remove vector aux tables");
+call mtr.add_suppression("Operating system error number");
+call mtr.add_suppression("The error means");
+call mtr.add_suppression("Cannot delete");
+call mtr.add_suppression("Failed to delete");
+call mtr.add_suppression("Tablespace .* is missing");
+call mtr.add_suppression("Trying to access missing tablespace");
+call mtr.add_suppression("Problem while dropping database");
+call mtr.add_suppression("percona_vec_hnsw_");
+call mtr.add_suppression("fts_[0-9a-f]+_");
+call mtr.add_suppression("#sql-ib");
+call mtr.add_suppression("\\[ERROR\\] \\[MY-[0-9]+\\] \\[InnoDB\\]");
+--enable_query_log
+--let $vq_datadir = `SELECT @@datadir`
+
+--echo # ==== dd: fail_while_dropping_dd_object ====
+--echo # Run 1 (vector-mvp, 8 Oct): FULLTEXT DROP INDEX asserted at
+--echo # dict0dd.cc:6973 (ut_a in dd_drop_aux_table, from fts_drop_dd_tables);
+--echo # vector DROP INDEX did not crash but returned ER_LOCK_WAIT_TIMEOUT plus
+--echo # 1815 "InnoDB can't drop tablespace object". The plain-table and
+--echo # FORCE cases show which of that is upstream behaviour.
+--echo # Run 2 (8 Oct): the plain table gets the same ER_LOCK_WAIT_TIMEOUT +
+--echo # 1815 + 1030 on FORCE as vector does on FORCE and DROP INDEX, so that
+--echo # is upstream behaviour for this debug point. Every crash (FULLTEXT
+--echo # FORCE / DROP INDEX / DROP TABLE, vector DROP TABLE) is the same
+--echo # ut_a(!error) at dict0dd.cc:6973 in the shared dd_drop_aux_table, and
+--echo # every case recovers to a consistent dictionary.
+--let $vq_is_dd = 1
+--let $vq_fault = dd
+
+--let $vq_kind_n = 0
+--let $vq_kind = plain
+--let $vq_db = ne21_dd_plain_force
+--let $vq_stmt = ALTER TABLE t1 FORCE
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 1
+--let $vq_kind = fulltext
+--let $vq_db = ne21_dd_ft_force
+--let $vq_stmt = ALTER TABLE t1 FORCE
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 2
+--let $vq_kind = vector
+--let $vq_db = ne21_dd_vec_force
+--let $vq_stmt = ALTER TABLE t1 FORCE
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 1
+--let $vq_kind = fulltext
+--let $vq_db = ne21_dd_ft_dropidx
+--let $vq_stmt = ALTER TABLE t1 DROP INDEX ix
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 2
+--let $vq_kind = vector
+--let $vq_db = ne21_dd_vec_dropidx
+--let $vq_stmt = ALTER TABLE t1 DROP INDEX ix
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 0
+--let $vq_kind = plain
+--let $vq_db = ne21_dd_plain_droptbl
+--let $vq_stmt = DROP TABLE t1
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 1
+--let $vq_kind = fulltext
+--let $vq_db = ne21_dd_ft_droptbl
+--let $vq_stmt = DROP TABLE t1
+--source ../include/qa_ne21_case.inc
+
+--let $vq_kind_n = 2
+--let $vq_kind = vector
+--let $vq_db = ne21_dd_vec_droptbl
+--let $vq_stmt = DROP TABLE t1
+--source ../include/qa_ne21_case.inc
+
+--echo # ==== fs: schema directory read-only ====
+--perl
+my $f = "$ENV{MYSQLTEST_VARDIR}/tmp/qa_ne21_root.inc";
+open(my $fh, '>', $f) or die "cannot write $f: $!";
+print $fh "--let \$vq_is_root = " . ($< == 0 ? 1 : 0) . "\n";
+close($fh);
+EOF
+--source $MYSQLTEST_VARDIR/tmp/qa_ne21_root.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/qa_ne21_root.inc
+if ($vq_is_root)
+{
+  --echo # skipped: mysqld runs as root, so a read-only directory does not stop unlink
+}
+if (!$vq_is_root)
+{
+  --let $vq_is_dd = 0
+  --let $vq_fault = fs
+
+  --let $vq_kind_n = 1
+  --let $vq_kind = fulltext
+  --let $vq_db = ne21_fs_ft_dropidx
+  --let $vq_stmt = ALTER TABLE t1 DROP INDEX ix
+  --source ../include/qa_ne21_case.inc
+
+  --let $vq_kind_n = 2
+  --let $vq_kind = vector
+  --let $vq_db = ne21_fs_vec_dropidx
+  --let $vq_stmt = ALTER TABLE t1 DROP INDEX ix
+  --source ../include/qa_ne21_case.inc
+
+  --let $vq_kind_n = 0
+  --let $vq_kind = plain
+  --let $vq_db = ne21_fs_plain_droptbl
+  --let $vq_stmt = DROP TABLE t1
+  --source ../include/qa_ne21_case.inc
+
+  --let $vq_kind_n = 1
+  --let $vq_kind = fulltext
+  --let $vq_db = ne21_fs_ft_droptbl
+  --let $vq_stmt = DROP TABLE t1
+  --source ../include/qa_ne21_case.inc
+
+  --let $vq_kind_n = 2
+  --let $vq_kind = vector
+  --let $vq_db = ne21_fs_vec_droptbl
+  --let $vq_stmt = DROP TABLE t1
+  --source ../include/qa_ne21_case.inc
+}
+--source include/force_restart.inc

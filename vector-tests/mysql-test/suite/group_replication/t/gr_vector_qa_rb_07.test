@@ -1,0 +1,144 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/big_test.inc
+--source include/have_debug.inc
+--source include/have_group_replication_plugin.inc
+--echo #
+--echo # RB-07: Group Replication.
+--echo # 3-node single-primary group: write on the primary, fail over, write on
+--echo # the new primary. Each member keeps its own graph; the aux never
+--echo # causes certification conflicts; all members converge.
+--echo #
+--let $rpl_skip_group_replication_start = 1
+--let $rpl_group_replication_single_primary_mode = 1
+--let $rpl_server_count = 3
+--source include/group_replication.inc
+
+--let $rpl_connection_name = server1
+--source include/connection.inc
+--source include/start_and_bootstrap_group_replication.inc
+--let $server1_uuid = `SELECT @@server_uuid`
+--let $rpl_connection_name = server2
+--source include/connection.inc
+--source include/start_group_replication.inc
+--let $server2_uuid = `SELECT @@server_uuid`
+--let $rpl_connection_name = server3
+--source include/connection.inc
+--source include/start_group_replication.inc
+
+--let $rpl_connection_name = server1
+--source include/connection.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--disable_query_log
+--let $vq_i = 1
+while ($vq_i <= 300)
+{
+  eval INSERT INTO t1 (id, v) VALUES ($vq_i, STRING_TO_VECTOR('[$vq_i,0,0,0]'));
+  --inc $vq_i
+}
+--enable_query_log
+UPDATE t1 SET v = STRING_TO_VECTOR('[5000,0,0,0]') WHERE id = 50;
+UPDATE t1 SET id = 1000 WHERE id = 60;
+DELETE FROM t1 WHERE id = 70;
+--source include/rpl/sync.inc
+--echo # Concurrent writers on the primary touching nearby vectors (the aux
+--echo # rows are not in the write set: no certification conflict).
+--connect (w1, 127.0.0.1, root,, test, $SERVER_MYPORT_1)
+--connect (w2, 127.0.0.1, root,, test, $SERVER_MYPORT_1)
+--connection w1
+--send INSERT INTO t1 (id, v) VALUES (2001, STRING_TO_VECTOR('[100.1,0,0,0]')), (2002, STRING_TO_VECTOR('[100.2,0,0,0]'))
+--connection w2
+--send INSERT INTO t1 (id, v) VALUES (3001, STRING_TO_VECTOR('[100.3,0,0,0]')), (3002, STRING_TO_VECTOR('[100.4,0,0,0]'))
+--connection w1
+--reap
+--connection w2
+--reap
+--disconnect w1
+--disconnect w2
+--let $rpl_connection_name = server1
+--source include/connection.inc
+--source include/rpl/sync.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_allow_orphans = 1
+--let $vq_s = 1
+while ($vq_s <= 3)
+{
+  --let $rpl_connection_name = server$vq_s
+  --source include/connection.inc
+  --echo # member $vq_s
+  --source suite/percona_vector/include/qa_invariant.inc
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  SELECT COUNT_CONFLICTS_DETECTED FROM performance_schema.replication_group_member_stats WHERE member_id = @@server_uuid;
+  --inc $vq_s
+}
+--let $diff_tables = server1:t1, server2:t1, server3:t1
+--source include/diff_tables.inc
+
+--echo # Fail over: server2 becomes the primary.
+--let $rpl_connection_name = server1
+--source include/connection.inc
+--replace_result $server2_uuid SERVER2_UUID
+--eval SELECT group_replication_set_as_primary("$server2_uuid")
+--let $rpl_connection_name = server2
+--source include/connection.inc
+--let $wait_condition = SELECT COUNT(*) = 1 FROM performance_schema.replication_group_members WHERE member_role = 'PRIMARY' AND member_id = '$server2_uuid'
+--source include/wait_condition.inc
+INSERT INTO t1 (id, v) VALUES (4001, STRING_TO_VECTOR('[4001,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[-7,0,0,0]') WHERE id = 7;
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16);
+--source include/rpl/sync.inc
+--let $vq_s = 1
+while ($vq_s <= 3)
+{
+  --let $rpl_connection_name = server$vq_s
+  --source include/connection.inc
+  --echo # member $vq_s after fail-over
+  --source suite/percona_vector/include/qa_invariant.inc
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  SHOW CREATE TABLE t1;
+  --inc $vq_s
+}
+--let $diff_tables = server1:t1, server2:t1, server3:t1
+--source include/diff_tables.inc
+--echo # A member that restarts reloads its own graph.
+--let $rpl_connection_name = server3
+--source include/connection.inc
+--let $allow_rpl_inited = 1
+--let $_group_replication_local_address = `SELECT @@GLOBAL.group_replication_local_address`
+--let $_group_replication_group_seeds = `SELECT @@GLOBAL.group_replication_group_seeds`
+--let $restart_parameters = restart:--group-replication-group-name=$group_replication_group_name --group_replication_local_address=$_group_replication_local_address --group_replication_group_seeds=$_group_replication_group_seeds --group-replication-start-on-boot=1 --group_replication_single_primary_mode=1 --group_replication_enforce_update_everywhere_checks=0
+--replace_result $_group_replication_local_address GROUP_REPLICATION_LOCAL_ADDRESS $_group_replication_group_seeds GROUP_REPLICATION_GROUP_SEEDS $group_replication_group_name GROUP_REPLICATION_GROUP_NAME
+--source include/restart_mysqld.inc
+--let $rpl_server_number = 3
+--source include/rpl/reconnect.inc
+--let $group_replication_member_state = ONLINE
+--source include/gr_wait_for_member_state.inc
+--let $rpl_connection_name = server2
+--source include/connection.inc
+INSERT INTO t1 (id, v) VALUES (5001, STRING_TO_VECTOR('[5001,0,0,0]'));
+--source include/rpl/sync.inc
+--let $rpl_connection_name = server3
+--source include/connection.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source suite/percona_vector/include/qa_invariant.inc
+--let $rpl_connection_name = server2
+--source include/connection.inc
+DROP TABLE t1;
+--source include/group_replication_end.inc

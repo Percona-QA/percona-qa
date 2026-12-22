@@ -1,0 +1,88 @@
+#
+# DML-06: UPDATE of the primary key only.
+# Fresh label; the row is returned once, with the new PK.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+UPDATE t1 SET id = 70 WHERE id = 7;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=23
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=22 max_id=22
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=22 base_pk=70 nb=<NB>
+
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+70
+SELECT COUNT(*) AS returned_once FROM
+(SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 19) d
+WHERE id IN (7, 70);
+returned_once
+1
+# Moving it back.
+UPDATE t1 SET id = 7 WHERE id = 70;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+# Shift every PK (a multi-row PK update in descending order).
+UPDATE t1 SET id = id + 100 ORDER BY id DESC;
+SELECT MIN(id), MAX(id) FROM t1;
+MIN(id)	MAX(id)
+101	120
+ann_vs_exact q=[15,0,0,0] k=3 top1_match=1 ann=[114,115,116] exact=[114,115,116]
+# PK swap through a temporary value inside one transaction.
+BEGIN;
+UPDATE t1 SET id = 1 WHERE id = 101;
+UPDATE t1 SET id = 101 WHERE id = 102;
+UPDATE t1 SET id = 102 WHERE id = 1;
+COMMIT;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+102
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+101
+# PK update to an existing value fails and changes nothing.
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=48
+UPDATE t1 SET id = 103 WHERE id = 104;
+ERROR 23000: Duplicate entry '103' for key 't1.PRIMARY'
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[4,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+104
+invariant_ok rows=20
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+102
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

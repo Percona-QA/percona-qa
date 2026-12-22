@@ -1,0 +1,66 @@
+#
+# DML-07: UPDATE of PK and vector in one statement.
+# Exactly one new label, not two.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+UPDATE t1 SET id = 70, v = STRING_TO_VECTOR('[700,0,0,0]') WHERE id = 7;
+# One label for the UPDATE: previous probe + 2 (probe + UPDATE), not + 3.
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=23
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[700,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+70
+# [7.3]: a stale node for row 7 would win (0.3); row 8 (0.7) must.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+8
+# Same, with the SET order reversed.
+UPDATE t1 SET v = STRING_TO_VECTOR('[800,0,0,0]'), id = 80 WHERE id = 8;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=25
+# Three rows in one statement: three new labels.
+UPDATE t1 SET id = id + 1000, v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id BETWEEN 1 AND 3;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=29
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=26 max_id=28
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=22 base_pk=70 nb=<NB>
+id=24 base_pk=80 nb=<NB>
+id=26 base_pk=1001 nb=<NB>
+id=27 base_pk=1002 nb=<NB>
+id=28 base_pk=1003 nb=<NB>
+
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1002,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+80
+invariant_ok rows=20
+DROP TABLE t1;

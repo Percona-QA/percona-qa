@@ -1,0 +1,44 @@
+#
+# NE-18 (MyRocks): a vector key on a ROCKSDB table is refused with
+# "The used table type doesn't support vector indexes".
+#
+# ---- ENGINE=ROCKSDB ----
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=ROCKSDB;
+Got one of the listed errors
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL) ENGINE=ROCKSDB;
+# got:  (0)
+ALTER TABLE te ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+CREATE VECTOR INDEX vk ON te (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+INSERT INTO te VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+# got:  (0)
+SELECT COUNT(*) FROM te;
+COUNT(*)
+1
+DROP TABLE te;
+# Converting an InnoDB vector table to ROCKSDB is refused.
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB;
+ALTER TABLE ti ENGINE=ROCKSDB;
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SHOW CREATE TABLE ti;
+Table	Create Table
+ti	CREATE TABLE `ti` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE ti;
+# default_storage_engine = ROCKSDB and no ENGINE clause.
+SET SESSION default_storage_engine = ROCKSDB;
+CREATE TABLE td (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SET SESSION default_storage_engine = DEFAULT;

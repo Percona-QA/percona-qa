@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-15: multi-table UPDATE / DELETE touching the vector table.
+--echo # Same rules as single-table DML.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE ctl (id BIGINT UNSIGNED PRIMARY KEY, newv VARCHAR(100), del INT);
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+INSERT INTO ctl VALUES (5, '[500,0,0,0]', 0), (6, '[600,0,0,0]', 0),
+                       (7, NULL, 1), (8, NULL, 1), (9, '[900,0,0,0]', 0);
+--source ../include/qa_next_id.inc
+
+--echo # Multi-table UPDATE of the vector.
+UPDATE t1 JOIN ctl ON t1.id = ctl.id SET t1.v = STRING_TO_VECTOR(ctl.newv)
+ WHERE ctl.newv IS NOT NULL;
+--source ../include/qa_next_id.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Multi-table UPDATE of both tables, non-vector column on t1.
+UPDATE t1, ctl SET t1.c = 1, ctl.del = ctl.del + 10 WHERE t1.id = ctl.id;
+--source ../include/qa_next_id.inc
+--echo # Multi-table UPDATE of the PK.
+UPDATE t1 JOIN ctl ON t1.id = ctl.id SET t1.id = t1.id + 1000 WHERE ctl.id = 9;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[900,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Multi-table UPDATE with a short vector: refused, nothing changes.
+UPDATE ctl SET newv = '[1,2]' WHERE id = 5;
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+UPDATE t1 JOIN ctl ON t1.id = ctl.id SET t1.v = STRING_TO_VECTOR(ctl.newv), ctl.del = 99
+ WHERE ctl.id = 5;
+SELECT del FROM ctl WHERE id = 5;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Multi-table DELETE.
+DELETE t1 FROM t1 JOIN ctl ON t1.id = ctl.id WHERE ctl.del = 11;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # Delete from both tables.
+DELETE t1, ctl FROM t1 JOIN ctl ON t1.id = ctl.id WHERE ctl.id = 6;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # DELETE with a subquery on the vector table itself (by distance).
+DELETE FROM t1 WHERE id IN
+  (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d);
+SELECT MAX(id) FROM t1 WHERE id < 1000;
+--echo # UPDATE ... WHERE id IN (ANN subquery).
+UPDATE t1 SET v = STRING_TO_VECTOR('[-5,0,0,0]') WHERE id IN
+  (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1) d);
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+DROP TABLE t1, ctl;

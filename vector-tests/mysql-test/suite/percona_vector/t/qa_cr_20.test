@@ -1,0 +1,140 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--disable_query_log
+call mtr.add_suppression("Unable to remove vector aux tables for table");
+--enable_query_log
+--echo #
+--echo # CR-20 (new): crash in the aux DD-drop window.
+--echo # DROP INDEX with a crash between the aux tablespace drop (DDL-logged)
+--echo # and its DD entry drop (not logged). Known gap (spec section 21): the DD
+--echo # and the tablespace may disagree. No query that enumerates InnoDB tables
+--echo # may crash. The actual behaviour is recorded.
+--echo #
+--echo # The window is reached with the InnoDB DDL-log crash points of the
+--echo # statement (delete-space and drop logs), and simulated without a crash
+--echo # by vec_aux_dd_drop_force_error.
+--echo #
+--disable_query_log
+call mtr.add_suppression("Failed to drop vector aux table .*percona_vec_hnsw_");
+call mtr.add_suppression("Tablespace .*percona_vec_hnsw_.* is missing");
+call mtr.add_suppression("percona_vec_hnsw_.*");
+--enable_query_log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+--let $vq_stmt_n = 2
+while ($vq_stmt_n)
+{
+  if ($vq_stmt_n == 2)
+  {
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8)
+  }
+  if ($vq_stmt_n == 1)
+  {
+    --let $vq_stmt = ALTER TABLE t1 DROP INDEX vk
+  }
+  --let $vq_point_n = 3
+  while ($vq_point_n)
+  {
+    if ($vq_point_n == 3)
+    {
+      --let $vq_point = ddl_log_crash_after_delete_space_log
+    }
+    if ($vq_point_n == 2)
+    {
+      --let $vq_point = ddl_log_crash_before_drop_log
+    }
+    if ($vq_point_n == 1)
+    {
+      --let $vq_point = ddl_log_crash_after_drop_log
+    }
+    --let $vq_crash_count = 1
+    --let $vq_did_crash = 1
+    while ($vq_did_crash)
+    {
+      CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                       VECTOR KEY vk (v) TYPE hnsw (M = 8));
+      INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+      --let $vq_dbug = `SELECT CONCAT('$vq_point', '_', $vq_crash_count)`
+      SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+      eval SET SESSION debug = '+d,$vq_dbug';
+      --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+      --echo # $vq_stmt at $vq_dbug
+      --disable_query_log
+      --error 0,CR_SERVER_LOST
+      eval $vq_stmt;
+      --enable_query_log
+      --let $vq_did_crash = 0
+      if ($mysql_errno == 2013)
+      {
+        --let $vq_did_crash = 1
+        --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+        --source include/wait_until_connected_again.inc
+        --echo # Enumerations of InnoDB tables must not crash.
+        --disable_result_log
+        SELECT * FROM information_schema.tables WHERE table_schema = 'test';
+        SELECT * FROM information_schema.innodb_tables;
+        SELECT * FROM information_schema.innodb_tablespaces;
+        SELECT * FROM information_schema.innodb_datafiles;
+        SELECT * FROM information_schema.innodb_tablestats;
+        SHOW TABLE STATUS FROM test;
+        --enable_result_log
+        SHOW CREATE TABLE t1;
+        --source ../include/qa_aux.inc
+        --source ../include/qa_files.inc
+        CHECK TABLE t1;
+      }
+      if (!$vq_did_crash)
+      {
+        --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+        eval SET SESSION debug = '-d,$vq_dbug';
+      }
+      DROP TABLE t1;
+      --echo # After DROP TABLE nothing may be left behind.
+      --source ../include/qa_no_leftovers.inc
+      --inc $vq_crash_count
+    }
+    --dec $vq_point_n
+  }
+  --dec $vq_stmt_n
+}
+
+--echo # ---- DD drop failure without a crash ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SET SESSION debug = '+d,vec_aux_dd_drop_force_error';
+ALTER TABLE t1 DROP INDEX vk;
+SHOW WARNINGS;
+SET SESSION debug = '-d,vec_aux_dd_drop_force_error';
+--source ../include/qa_aux.inc
+--disable_result_log
+SELECT * FROM information_schema.tables;
+SELECT * FROM information_schema.innodb_tables;
+--enable_result_log
+--source include/restart_mysqld.inc
+--disable_result_log
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+--enable_result_log
+--source ../include/qa_aux.inc
+DROP TABLE t1;
+--echo # REVIEW: whether the orphan DD entry is cleaned up by now.
+--source ../include/qa_no_leftovers.inc
+--source include/force_restart.inc

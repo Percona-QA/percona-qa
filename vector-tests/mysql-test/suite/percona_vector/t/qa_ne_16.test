@@ -1,0 +1,112 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-16: privilege checks.
+--echo # A user with SELECT only runs ANN; users without privileges are refused
+--echo # by the base table's rules. Only base-table privileges matter; the aux
+--echo # is never exposed.
+--echo #
+--source include/count_sessions.inc
+--echo # In its own schema: MTR's bootstrap grants every user rights on test.*.
+CREATE DATABASE privdb;
+USE privdb;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, secret INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--let $vq_aux = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'privdb/percona\\_vec\\_hnsw\\_%'`
+CREATE USER reader@localhost, colreader@localhost, nobody@localhost, writer@localhost, ddl@localhost;
+GRANT SELECT ON privdb.t1 TO reader@localhost;
+GRANT SELECT (id, v) ON privdb.t1 TO colreader@localhost;
+GRANT SELECT, INSERT, UPDATE, DELETE ON privdb.t1 TO writer@localhost;
+GRANT ALTER, INDEX, SELECT, CREATE, DROP, INSERT ON privdb.* TO ddl@localhost;
+GRANT USAGE ON *.* TO nobody@localhost;
+--echo # Wildcard grants on the schema do not reveal the aux either.
+GRANT SELECT ON privdb.* TO nobody@localhost;
+REVOKE SELECT ON privdb.* FROM nobody@localhost;
+
+--connect (c_reader, localhost, reader,,privdb)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'), 0);
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE t1 DROP INDEX vk;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+--error ER_TABLEACCESS_DENIED_ERROR,ER_NO_SUCH_TABLE
+eval SELECT * FROM `$vq_aux`;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW TABLES;
+--disconnect c_reader
+
+--connect (c_col, localhost, colreader,,privdb)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_COLUMNACCESS_DENIED_ERROR
+SELECT secret FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_COLUMNACCESS_DENIED_ERROR,ER_BAD_FIELD_ERROR
+SELECT percona_vec_aux_id FROM t1;
+--echo # got: $mysql_errname ($mysql_errno)
+--disconnect c_col
+
+--connect (c_none, localhost, nobody,,*NO-ONE*)
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT id FROM privdb.t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<AUX>/
+--error ER_TABLEACCESS_DENIED_ERROR,ER_NO_SUCH_TABLE
+eval SELECT * FROM privdb.`$vq_aux`;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_DBACCESS_DENIED_ERROR
+SHOW TABLES FROM privdb;
+--echo # INNODB_TABLES needs PROCESS, so the aux name cannot be found there either.
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SELECT COUNT(*) FROM information_schema.innodb_tables WHERE name LIKE 'privdb/%';
+--disconnect c_none
+
+--connect (c_writer, localhost, writer,,privdb)
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'), 0);
+UPDATE t1 SET v = STRING_TO_VECTOR('[200,0,0,0]') WHERE id = 100;
+DELETE FROM t1 WHERE id = 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[200,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_TABLEACCESS_DENIED_ERROR
+TRUNCATE TABLE t1;
+--disconnect c_writer
+
+--connect (c_ddl, localhost, ddl,,privdb)
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 12);
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+DROP TABLE t2;
+--disconnect c_ddl
+--connection default
+--source include/wait_until_count_sessions.inc
+--echo # Definer-rights routine: a user with only EXECUTE runs an ANN query.
+CREATE PROCEDURE nearest(IN q VARCHAR(100)) SQL SECURITY DEFINER
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(q), 'EUCLIDEAN') LIMIT 1;
+GRANT EXECUTE ON PROCEDURE privdb.nearest TO nobody@localhost;
+--connect (c_none, localhost, nobody,,*NO-ONE*)
+CALL privdb.nearest('[7,0,0,0]');
+--disconnect c_none
+--connection default
+--source include/wait_until_count_sessions.inc
+DROP PROCEDURE nearest;
+DROP USER reader@localhost, colreader@localhost, nobody@localhost, writer@localhost, ddl@localhost;
+DROP TABLE t1;
+USE test;
+DROP DATABASE privdb;

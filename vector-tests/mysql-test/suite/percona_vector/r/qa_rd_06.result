@@ -1,0 +1,50 @@
+#
+# RD-06: empty and single-row index.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# Empty: before any insert.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=0 distinct_ids=0 distinct_base_pks=0 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Empty after a restart (no graph, no record 0).
+# restart
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+# One row.
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 10;
+id
+1
+# restart
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 10;
+id
+1
+# One row, then deleted: empty result, graph still has the node.
+DELETE FROM t1;
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 10;
+id
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=1 distinct_ids=1 distinct_base_pks=1 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# One row that was rolled back: empty result.
+TRUNCATE TABLE t1;
+BEGIN;
+INSERT INTO t1 VALUES (2, STRING_TO_VECTOR('[2,0,0,0]'));
+ROLLBACK;
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 10;
+id
+# Two rows.
+INSERT INTO t1 VALUES (3, STRING_TO_VECTOR('[3,0,0,0]')), (4, STRING_TO_VECTOR('[4,0,0,0]'));
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[4,0,0,0]'), 'EUCLIDEAN') LIMIT 10;
+id
+4
+3
+DROP TABLE t1;

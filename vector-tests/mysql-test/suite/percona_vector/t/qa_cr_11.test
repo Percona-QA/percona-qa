@@ -1,0 +1,125 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-11: crash during DROP / TRUNCATE / RENAME of a vector table, and
+--echo # during DROP INDEX. Killed at after_innobase_rename_table, at the aux MDL
+--echo # point of DROP TABLE, and at every InnoDB DDL-log step. Base and aux
+--echo # agree after recovery; no orphan .ibd.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+
+--echo # ---- RENAME, killed after InnoDB renamed the base table ----
+--let $vq_stmt = RENAME TABLE t1 TO t2
+--let $vq_sync = after_innobase_rename_table
+--source ../include/qa_kill_at_sync.inc
+SHOW TABLES;
+--source ../include/qa_crash_ddl_check.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+--echo # ---- DROP TABLE, killed with the aux MDL held ----
+--let $vq_stmt = DROP TABLE t1
+--let $vq_sync = vec_aux_mdl_acquired
+--source ../include/qa_kill_at_sync.inc
+SHOW TABLES;
+--source ../include/qa_crash_ddl_check.inc
+--source ../include/qa_verify.inc
+--let $vq_checksum =
+DROP TABLE t1;
+--source ../include/qa_no_leftovers.inc
+
+--echo # ---- every InnoDB DDL-log crash point, per statement ----
+let $table_name = t1;
+let $create_statement = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+let $insert_statement = INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]')), (3, STRING_TO_VECTOR('[3,0,0,0]'));
+let $test_free = 1;
+let $test_delete = 1;
+let $test_rename = 1;
+let $test_drop = 1;
+
+--echo # TRUNCATE TABLE.
+let $crash_statement = TRUNCATE TABLE t1;
+--source ../mysql-test/suite/innodb/include/ddl_crash_statement.inc
+--source ../include/qa_no_leftovers.inc
+
+--echo # RENAME TABLE: covered by the after_innobase_rename_table case above
+--echo # (ddl_crash_statement.inc drops $table_name after a rename that did
+--echo # not crash, which no longer exists).
+
+--echo # DROP INDEX (the last one: a rebuild without the hidden column).
+let $crash_statement = ALTER TABLE t1 DROP INDEX vk;
+--source ../mysql-test/suite/innodb/include/ddl_crash_statement.inc
+--source ../include/qa_no_leftovers.inc
+
+--echo # Replacing the index (aux dropped and created, no rebuild).
+let $crash_statement = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+--source ../mysql-test/suite/innodb/include/ddl_crash_statement.inc
+--source ../include/qa_no_leftovers.inc
+
+--echo # DROP TABLE itself: every crash point of the drop.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_crash_count = 1
+--let $vq_did_crash = 1
+while ($vq_did_crash)
+{
+  SET GLOBAL innodb_ddl_log_crash_reset_debug = 1;
+  eval SET SESSION debug = '+d,ddl_log_crash_after_delete_space_log_$vq_crash_count';
+  --exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+  --error 0,CR_SERVER_LOST
+  DROP TABLE t1;
+  --let $vq_did_crash = 0
+  if ($mysql_errno == 2013)
+  {
+    --let $vq_did_crash = 1
+    --exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+    --source include/wait_until_connected_again.inc
+    --echo # recovered from crash $vq_crash_count of DROP TABLE
+    SHOW TABLES;
+    --let $vq_exists = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't1'`
+    if ($vq_exists)
+    {
+      CHECK TABLE t1;
+      --source ../include/qa_aux.inc
+    }
+    if (!$vq_exists)
+    {
+      --source ../include/qa_no_leftovers.inc
+      CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                       VECTOR KEY vk (v) TYPE hnsw (M = 8));
+    }
+  }
+  if (!$vq_did_crash)
+  {
+    --remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+  }
+  eval SET SESSION debug = '-d,ddl_log_crash_after_delete_space_log_$vq_crash_count';
+  --inc $vq_crash_count
+}
+DROP TABLE IF EXISTS t1;
+--source ../include/qa_no_leftovers.inc
+SET GLOBAL innodb_ddl_log_crash_reset_debug = OFF;

@@ -1,0 +1,99 @@
+#
+# CC-04 (F5, spec section 16): REPEATABLE READ.
+# The reader starts a transaction and runs an ANN query. Session 2 then
+# (a) INSERTs and (b) UPDATEs vectors, commits. The reader re-queries.
+# Then (c) DELETE only. Every row returned is visible to the snapshot;
+# rows newer than it are never returned. With (a) and (b) the set may
+# change (a pre-existing row can drop out). With (c) it does not change.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, gen INT DEFAULT 0,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+# ---- (a) INSERT ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+48
+49
+50
+51
+52
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[50,0,0,0]'), 1), (1001, STRING_TO_VECTOR('[50.1,0,0,0]'), 1),
+(1002, STRING_TO_VECTOR('[49.9,0,0,0]'), 1);
+# Newer rows are never returned (gen = 1 must not appear).
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id	gen
+48	0
+49	0
+50	0
+51	0
+52	0
+# REVIEW: may be fewer than 5 rows, or different pre-existing rows.
+SELECT COUNT(*) AS returned, SUM(gen = 1) AS newer_rows FROM
+(SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5) d;
+returned	newer_rows
+5	0
+# The exact path sees exactly the snapshot.
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+id
+48
+49
+50
+51
+52
+COMMIT;
+# LIMIT 4: rows 1001 [50.1] and 1002 [49.9] tie for third place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 4;
+id
+1000
+1001
+1002
+50
+# ---- (b) UPDATE ----
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+19
+20
+21
+UPDATE t1 SET v = STRING_TO_VECTOR('[20.05,0,0,0]'), gen = 2 WHERE id = 80;
+UPDATE t1 SET v = STRING_TO_VECTOR('[9000,0,0,0]'), gen = 2 WHERE id = 20;
+# Row 20 moved away after the snapshot; row 80 moved closer.
+# REVIEW (spec: the set may change): record what is returned. No row
+# may carry gen = 2, and row 80 may not be returned at [20.05].
+# Rows 19 and 21 tie for second place: results sorted.
+SELECT id, gen, VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id	gen	VECTOR_TO_STRING(v)
+19	0	[1.90000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+20	0	[2.00000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+21	0	[2.10000e+01,0.00000e+00,0.00000e+00,0.00000e+00]
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+19
+20
+21
+COMMIT;
+# ---- (c) DELETE only: the answer does not change ----
+BEGIN;
+DELETE FROM t1 WHERE id BETWEEN 68 AND 72;
+delete_only_answer_unchanged: 1
+COMMIT;
+# LIMIT 2: rows 66 and 74 tie for third place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[70,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+67
+73
+# ---- consistent snapshot started before any read ----
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+INSERT INTO t1 VALUES (2000, STRING_TO_VECTOR('[5,0,0,0]'), 3);
+UPDATE t1 SET v = STRING_TO_VECTOR('[5.01,0,0,0]'), gen = 3 WHERE id = 90;
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id	gen
+4	0
+5	0
+6	0
+COMMIT;
+DROP TABLE t1;

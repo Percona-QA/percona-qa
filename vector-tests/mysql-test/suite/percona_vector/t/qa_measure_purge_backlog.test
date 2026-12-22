@@ -1,0 +1,172 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # Measurement (NE-13 open question; compare PS-11823, PS-11960): how many
+--echo # purge-history entries one vector UPDATE leaves, against a table with
+--echo # no vector index, for M = 8 and M = 16, and how purge then catches up.
+--echo # NE-13 (22 Oct): 10k vector UPDATEs left about 310k transactions for
+--echo # purge. Purge is stopped while 2000 UPDATEs run (one per transaction,
+--echo # 100 rows updated in turn, NE-13's pattern), so the growth of the
+--echo # history list counts every transaction that left update undo.
+--echo # The numbers go to var/log/qa_purge_backlog.log (they vary with the
+--echo # graph's random levels); the result keeps only stable checks.
+--echo # qa_measure_purge_backlog-master.opt gives it a fresh server.
+--echo #
+--let $vq_n = 2000
+--let $vq_log = $MYSQLTEST_VARDIR/log/qa_purge_backlog.log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--disable_query_log
+SET GLOBAL innodb_monitor_enable = 'trx_rw_commits';
+SET GLOBAL innodb_monitor_enable = 'trx_commits_insert_update';
+delimiter |;
+CREATE PROCEDURE vq_upd(IN n INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < n DO
+    UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 0.001 * ((i MOD 997) + 1), ',0,0,0]'))
+      WHERE id = 1 + (i MOD 100);
+    SET i = i + 1;
+  END WHILE;
+END|
+delimiter ;|
+--let $vq_case = 3
+while ($vq_case)
+{
+  --disable_query_log
+  if ($vq_case == 3)
+  {
+    --let $vq_label = (1) no vector index (control)
+    CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+  }
+  if ($vq_case == 2)
+  {
+    --let $vq_label = (2) vector index, M = 8
+    CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  }
+  if ($vq_case == 1)
+  {
+    --let $vq_label = (3) vector index, M = 16
+    CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 16));
+  }
+  --echo # ---- $vq_label ----
+  --let $vq_rows = 1000
+  --source ../include/qa_fill.inc
+  --disable_query_log
+  # Let purge finish what the load left, then stop it.
+  SET GLOBAL innodb_purge_run_now = ON;
+  --let $wait_timeout = 300
+  --source include/wait_innodb_all_purged.inc
+  --disable_query_log
+  SET GLOBAL innodb_purge_stop_now = ON;
+  --let $vq_nodes0 = 0
+  if ($vq_case < 3)
+  {
+    eval SET SESSION innodb_interpreter = 'vec_aux_verify $vq_tn';
+    --let $vq_out = `SELECT @@session.innodb_interpreter_output`
+    --let $vq_nodes0 = `SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX('$vq_out', 'nodes=', -1), ' ', 1) AS UNSIGNED)`
+  }
+  --let $vq_h0 = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len'`
+  --let $vq_c0 = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_rw_commits'`
+  --let $vq_u0 = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_commits_insert_update'`
+  --let $vq_s0 = `SELECT IFNULL(SUM(FILE_SIZE), 0) FROM information_schema.innodb_tablespaces WHERE SPACE_TYPE = 'Undo'`
+  --let $vq_t0 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+  eval CALL vq_upd($vq_n);
+  --let $vq_t1 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+  --let $vq_h1 = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len'`
+  --let $vq_c1 = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_rw_commits'`
+  --let $vq_u1 = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_commits_insert_update'`
+  --let $vq_s1 = `SELECT IFNULL(SUM(FILE_SIZE), 0) FROM information_schema.innodb_tablespaces WHERE SPACE_TYPE = 'Undo'`
+  --let $vq_nodes1 = 0
+  if ($vq_case < 3)
+  {
+    eval SET SESSION innodb_interpreter = 'vec_aux_verify $vq_tn';
+    --let $vq_out = `SELECT @@session.innodb_interpreter_output`
+    --let $vq_nodes1 = `SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX('$vq_out', 'nodes=', -1), ' ', 1) AS UNSIGNED)`
+  }
+  --let $vq_hist_per = `SELECT ROUND(($vq_h1 - $vq_h0) / $vq_n, 2)`
+  --let $vq_rw_per = `SELECT ROUND(($vq_c1 - $vq_c0) / $vq_n, 2)`
+  --let $vq_iu_per = `SELECT ROUND(($vq_u1 - $vq_u0) / $vq_n, 2)`
+  --let $vq_nodes_per = `SELECT ROUND(($vq_nodes1 - $vq_nodes0) / $vq_n, 2)`
+  --let $vq_ms_per = `SELECT ROUND(($vq_t1 - $vq_t0) * 1000 / $vq_n, 1)`
+  --let $vq_undo_mb = `SELECT ROUND(($vq_s1 - $vq_s0) / 1048576, 1)`
+
+  # Restart purge and sample the history length every 2 s (up to 10 min).
+  SET GLOBAL innodb_purge_run_now = ON;
+  --let $vq_p0 = `SELECT UNIX_TIMESTAMP(NOW(6))`
+  --let $vq_samples =
+  --let $vq_prev = -1
+  --let $vq_same = 0
+  --let $vq_stall = 0
+  --let $vq_done = 0
+  --let $vq_i = 300
+  while ($vq_i)
+  {
+    --sleep 2
+    SET GLOBAL innodb_purge_run_now = ON;
+    --let $vq_h = `SELECT COUNT FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len'`
+    --let $vq_samples = $vq_samples $vq_h
+    --let $vq_same = `SELECT IF($vq_h = $vq_prev, $vq_same + 2, 0)`
+    --let $vq_stall = `SELECT GREATEST($vq_stall, $vq_same)`
+    --let $vq_prev = $vq_h
+    --let $vq_done = `SELECT $vq_h <= $vq_h0 + 100`
+    if ($vq_done)
+    {
+      --let $vq_i = 1
+    }
+    --dec $vq_i
+  }
+  --let $vq_purge_s = `SELECT ROUND(UNIX_TIMESTAMP(NOW(6)) - $vq_p0, 1)`
+  --exec echo "$vq_label: updates=$vq_n history_per_update=$vq_hist_per rw_commits_per_update=$vq_rw_per insert_update_commits_per_update=$vq_iu_per node_rows_per_update=$vq_nodes_per ms_per_update=$vq_ms_per undo_growth_mb=$vq_undo_mb history_before=$vq_h0 history_after=$vq_h1 purge_seconds=$vq_purge_s purge_caught_up=$vq_done longest_stall_s=$vq_stall samples:$vq_samples" >> $vq_log
+
+  --let $vq_ok = `SELECT $vq_h1 - $vq_h0 >= $vq_n`
+  --echo every UPDATE left history for purge: $vq_ok
+  --echo purge caught up within 10 minutes: $vq_done
+  if ($vq_case == 3)
+  {
+    --let $vq_ok = `SELECT $vq_hist_per < 2`
+    --echo control: under 2 history entries per update: $vq_ok
+  }
+  if ($vq_case < 3)
+  {
+    --echo node rows added per update (PS-11823: dead nodes stay): $vq_nodes_per
+  }
+  DROP TABLE t1;
+  --dec $vq_case
+}
+--disable_query_log
+DROP PROCEDURE vq_upd;
+SET GLOBAL innodb_monitor_disable = 'trx_rw_commits';
+SET GLOBAL innodb_monitor_disable = 'trx_commits_insert_update';
+SET GLOBAL innodb_monitor_reset_all = 'trx_rw_commits';
+SET GLOBAL innodb_monitor_reset_all = 'trx_commits_insert_update';
+# The four monitor sysvars remember the last value set; check-testcase
+# compares them, so put them back to their (empty) defaults. InnoDB warns
+# 1230 "Default value is not defined" but clears the value (as in
+# innodb.monitor), so the warnings are hidden.
+--disable_warnings
+SET GLOBAL innodb_monitor_enable = DEFAULT;
+SET GLOBAL innodb_monitor_disable = DEFAULT;
+SET GLOBAL innodb_monitor_reset = DEFAULT;
+SET GLOBAL innodb_monitor_reset_all = DEFAULT;
+--enable_warnings
+--enable_query_log

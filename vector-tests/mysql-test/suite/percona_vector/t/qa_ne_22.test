@@ -1,0 +1,161 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-22 (new): a rebuild under innodb_hnsw_max_memory.
+--echo # OPTIMIZE TABLE / ALTER TABLE ... FORCE / a vector index replace build the
+--echo # new graph while the old one is still in memory, so for a while they need
+--echo # up to twice the graph's memory (developer note, 5 Nov).
+--echo # Before each statement the old graph is loaded completely (an index scan
+--echo # through every node); L = the graph memory then in use
+--echo # (Innodb_hnsw_memory_used).
+--echo #   (a) cap = 1.5 L: each rebuild is refused with ER_CAPACITY_EXCEEDED;
+--echo #       table and index unchanged;
+--echo #   (b) cap = 2.5 L: each rebuild succeeds;
+--echo #   (c) right after a restart (old graph not loaded), cap = 1.5 L: REVIEW,
+--echo #       record whether OPTIMIZE succeeds.
+--echo # Memory before, after and at each step goes to var/log/qa_ne22_memory.log.
+--echo # qa_ne_22-master.opt gives the test a fresh server.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_log = $MYSQLTEST_VARDIR/log/qa_ne22_memory.log
+--let $vq_mem_q = SELECT IFNULL((SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_hnsw_memory_used'), -1)
+--let $vq_m0 = `$vq_mem_q`
+if ($vq_m0 == -1)
+{
+  --skip Needs the status variable Innodb_hnsw_memory_used
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_dim = 64
+--let $vq_rows = 3000
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--disable_result_log
+ANALYZE TABLE t1;
+--enable_result_log
+--let $vq_m1 = `$vq_mem_q`
+--exec echo "qa_ne_22: before the table $vq_m0, after the INSERT load $vq_m1" >> $vq_log
+--let $vq_checksum = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_warm = SELECT COUNT(*) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1500', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 3000) x
+
+--let $vq_round = 2
+while ($vq_round)
+{
+  --let $vq_f = 1.5
+  if ($vq_round == 2)
+  {
+    --echo # ==== (a) cap = 1.5 L: every rebuild is refused ====
+  }
+  if ($vq_round == 1)
+  {
+    --let $vq_f = 2.5
+    --echo # ==== (b) cap = 2.5 L: every rebuild succeeds ====
+  }
+  --let $vq_stmt_n = 5
+  while ($vq_stmt_n)
+  {
+    if ($vq_stmt_n == 5)
+    {
+      --let $vq_stmt = OPTIMIZE TABLE t1
+    }
+    if ($vq_stmt_n == 4)
+    {
+      --let $vq_stmt = ALTER TABLE t1 FORCE
+    }
+    if ($vq_stmt_n == 3)
+    {
+      --let $vq_stmt = ALTER TABLE t1 ENGINE = InnoDB
+    }
+    if ($vq_stmt_n == 2)
+    {
+      --let $vq_stmt = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+    }
+    if ($vq_stmt_n == 1)
+    {
+      --let $vq_stmt = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk (v) TYPE hnsw (M = 12)
+    }
+    --disable_query_log
+    --disable_result_log
+    eval $vq_warm;
+    --enable_result_log
+    --let $vq_l = `$vq_mem_q`
+    --let $vq_cap = `SELECT FLOOR($vq_l * $vq_f)`
+    eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+    --enable_query_log
+    --echo # $vq_stmt
+    --replace_regex /capacity of [0-9]+ bytes/capacity of <CAP> bytes/
+    --error ER_CAPACITY_EXCEEDED,0
+    eval $vq_stmt;
+    --disable_query_log
+    --let $vq_err = $mysql_errname
+    if ($vq_stmt_n < 5)
+    {
+      --let $vq_refused = 0
+      if ($vq_err == ER_CAPACITY_EXCEEDED)
+      {
+        --let $vq_refused = 1
+      }
+      --echo refused with ER_CAPACITY_EXCEEDED: $vq_refused
+    }
+    --let $vq_after = `$vq_mem_q`
+    SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+    --let $vq_idx = query_get_value(SHOW INDEX FROM t1 WHERE Key_name <> 'PRIMARY', Key_name, 1)
+    --echo vector index now: $vq_idx
+    --let $vq_same = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+    --let $vq_ok = `SELECT '$vq_same' = '$vq_checksum'`
+    --echo table data unchanged: $vq_ok
+    --exec echo "qa_ne_22 cap $vq_f x L, $vq_stmt: L (old graph loaded) $vq_l, cap $vq_cap err [$vq_err], memory after $vq_after" >> $vq_log
+    if ($vq_stmt_n == 2)
+    {
+      if ($vq_idx == vk2)
+      {
+        # Put the original name back for the next statement (no rebuild).
+        ALTER TABLE t1 RENAME INDEX vk2 TO vk;
+      }
+    }
+    --enable_query_log
+    --dec $vq_stmt_n
+  }
+  --dec $vq_round
+}
+--source ../include/qa_invariant.inc
+
+--echo # ==== (c) right after a restart, cap = 1.5 L (old graph not loaded) ====
+--disable_query_log
+--disable_result_log
+eval $vq_warm;
+--enable_result_log
+--let $vq_l = `$vq_mem_q`
+--enable_query_log
+--source include/restart_mysqld.inc
+--disable_query_log
+--let $vq_cold = `$vq_mem_q`
+--let $vq_cap = `SELECT FLOOR($vq_l * 1.5)`
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+--echo # REVIEW: record whether this succeeds.
+--replace_regex /capacity of [0-9]+ bytes/capacity of <CAP> bytes/
+OPTIMIZE TABLE t1;
+--disable_query_log
+--let $vq_after = `$vq_mem_q`
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--exec echo "qa_ne_22 after restart: L before the restart $vq_l, after the restart $vq_cold, cap 1.5 x L = $vq_cap, memory after OPTIMIZE $vq_after" >> $vq_log
+--enable_query_log
+--source ../include/qa_invariant.inc
+DROP TABLE t1;

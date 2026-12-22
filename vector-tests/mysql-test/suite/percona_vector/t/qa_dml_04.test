@@ -1,0 +1,109 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-04 (v8): wrong-dimension vectors on VECTOR(4) with a vector index.
+--echo # Short or empty: ER_VECTOR_INDEX_WRONG_DIMENSIONS, one condition only,
+--echo # row and aux unchanged, index still answers. NaN/Inf: recorded.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+
+--echo # 3-d value.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3]'));
+SHOW WARNINGS;
+--echo # 1-d and 2-d.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1]'));
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2]'));
+--echo # Empty value (zero bytes).
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_TO_VECTOR_CONVERSION
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[]'));
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_DATA_INCOMPATIBLE_WITH_VECTOR
+INSERT INTO t1 VALUES (100, X'');
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW WARNINGS;
+--echo # Too long (5-d) is refused by the column type itself.
+--error ER_DATA_TOO_LONG,ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[1,2,3,4,5]'));
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # Raw binary of the wrong length (not a multiple of 4 / short).
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS,ER_DATA_TOO_LONG,ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,ER_DATA_INCOMPATIBLE_WITH_VECTOR
+INSERT INTO t1 VALUES (100, X'0000803F0000');
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (100, X'0000803F00000040');
+
+--echo # UPDATE to a 3-d value.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+UPDATE t1 SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = 5;
+SHOW WARNINGS;
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+UPDATE t1 SET v = STRING_TO_VECTOR('[1,2,3]');
+--echo # Multi-row UPDATE where only one row gets a short value.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+UPDATE t1 SET v = IF(id = 10, STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR(CONCAT('[', id * 2, ',0,0,0]')));
+
+--echo # Nothing changed: rows and labels. next_label = previous probe + 1
+--echo # unless the refused statements consumed labels (REVIEW if so).
+SELECT COUNT(*) FROM t1;
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (5, 10) ORDER BY id;
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+--source ../include/qa_self_top1.inc
+
+--echo # ---- non-finite components (record) ----
+--echo # REVIEW: the spec does not say whether NaN/Inf may be stored in an
+--echo # indexed column. Record the outcome; the server must not crash and
+--echo # the index must still answer afterwards.
+--error 0,ER_DATA_OUT_OF_RANGE,ER_TO_VECTOR_CONVERSION,ER_WRONG_ARGUMENTS,ER_DATA_INCOMPATIBLE_WITH_VECTOR
+INSERT INTO t1 VALUES (200, X'0000C07F000000000000000000000000');
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_DATA_OUT_OF_RANGE,ER_TO_VECTOR_CONVERSION,ER_WRONG_ARGUMENTS,ER_DATA_INCOMPATIBLE_WITH_VECTOR
+INSERT INTO t1 VALUES (201, X'0000807F000000000000000000000000');
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_DATA_OUT_OF_RANGE,ER_TO_VECTOR_CONVERSION,ER_WRONG_ARGUMENTS,ER_DATA_INCOMPATIBLE_WITH_VECTOR
+INSERT INTO t1 VALUES (202, X'000080FF000000000000000000000000');
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_DATA_OUT_OF_RANGE,ER_TO_VECTOR_CONVERSION,ER_WRONG_ARGUMENTS,ER_DATA_INCOMPATIBLE_WITH_VECTOR
+UPDATE t1 SET v = X'0000C07F000000000000000000000000' WHERE id = 3;
+--echo # got: $mysql_errname ($mysql_errno)
+SELECT id FROM t1 WHERE id >= 200 ORDER BY id;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--let $vq_allow_orphans = 0
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # The same values on a table without a vector index are accepted
+--echo # (the check belongs to the index, not the column).
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t2 VALUES (1, STRING_TO_VECTOR('[1,2,3]'));
+SELECT id, VECTOR_DIM(v) FROM t2;
+DROP TABLE t2;

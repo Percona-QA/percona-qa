@@ -1,0 +1,80 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-01 (N1): memory cap on INSERT / UPDATE.
+--echo # SET GLOBAL innodb_hnsw_max_memory = 1; INSERT; UPDATE; raise the limit
+--echo # and retry. ER_CAPACITY_EXCEEDED ("Memory capacity of 1 bytes for
+--echo # 'innodb_hnsw_max_memory' exceeded. The vector index graph was left
+--echo # unchanged. ..."); the retry succeeds with no repair. The sysvar help
+--echo # text still says ER_OUT_OF_RESOURCES (help-text bug; checked below).
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+SELECT @@global.innodb_hnsw_max_memory > 0 AS has_default;
+SELECT variable_name FROM performance_schema.variables_info WHERE variable_name = 'innodb_hnsw_max_memory';
+SET @saved = @@global.innodb_hnsw_max_memory;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_dump.inc
+SET GLOBAL innodb_hnsw_max_memory = 1;
+--error ER_CAPACITY_EXCEEDED
+INSERT INTO t1 (id, v) VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+SHOW WARNINGS;
+--error ER_CAPACITY_EXCEEDED
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+--error ER_CAPACITY_EXCEEDED
+UPDATE t1 SET id = 600 WHERE id = 6;
+--error ER_CAPACITY_EXCEEDED
+REPLACE INTO t1 (id, v) VALUES (7, STRING_TO_VECTOR('[700,0,0,0]'));
+--error ER_CAPACITY_EXCEEDED
+INSERT INTO t1 (id, v) VALUES (8, STRING_TO_VECTOR('[800,0,0,0]')) ON DUPLICATE KEY UPDATE v = VALUES(v);
+--echo # Multi-row INSERT: nothing inserted.
+--error ER_CAPACITY_EXCEEDED
+INSERT INTO t1 (id, v) VALUES (101, STRING_TO_VECTOR('[101,0,0,0]')), (102, STRING_TO_VECTOR('[102,0,0,0]'));
+--echo # Operations that do not grow the graph still work.
+UPDATE t1 SET c = 1 WHERE id = 9;
+DELETE FROM t1 WHERE id = 10;
+--echo # ANN on the already-loaded graph still works.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Nothing changed in the graph or the rows.
+SELECT id, VECTOR_TO_STRING(v) FROM t1 WHERE id IN (5, 6, 7, 8, 100, 101, 102, 600) ORDER BY id;
+--source ../include/qa_dump.inc
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+--echo # Retry succeeds, no repair needed.
+INSERT INTO t1 (id, v) VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+UPDATE t1 SET id = 600 WHERE id = 6;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--echo # Bounds of the variable.
+SET GLOBAL innodb_hnsw_max_memory = -1;
+SELECT @@global.innodb_hnsw_max_memory;
+--error ER_WRONG_TYPE_FOR_VAR
+SET GLOBAL innodb_hnsw_max_memory = 'abc';
+--error ER_GLOBAL_VARIABLE
+SET SESSION innodb_hnsw_max_memory = 1;
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+--echo # The help text names the right error (bug if it says ER_OUT_OF_RESOURCES).
+--exec $MYSQLD --no-defaults --verbose --help 2>/dev/null | grep -A6 -i 'hnsw-max-memory' | grep -c 'ER_OUT_OF_RESOURCES' || true
+DROP TABLE t1;

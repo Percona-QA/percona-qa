@@ -1,0 +1,35 @@
+#
+# RD-07: ascending order guarantee.
+# 1000 random queries on random data: returned distances never decrease.
+# Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Warnings:
+Note	1305	PROCEDURE test.vq_check_ascending does not exist
+Warnings:
+Note	1305	PROCEDURE test.vq_fill_random does not exist
+CALL vq_fill_random(3000, 8, 11);
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT COUNT(*) AS queries, SUM(n <> 20) AS short_results, SUM(bad) AS order_violations FROM res;
+queries	short_results	order_violations
+1000	0	0
+# The same through the cursor with ef_search at its minimum (1).
+SET SESSION innodb_hnsw_ef_search = 1;
+DELETE FROM res;
+CALL vq_many(200, 20);
+SELECT COUNT(*) AS queries, SUM(bad) AS order_violations FROM res;
+queries	order_violations
+200	0
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+# Plan of the cursor query (must be the index path).
+SET @vq_q = STRING_TO_VECTOR('[1,2,3,4,5,6,7,8]');
+EXPLAIN SELECT DISTANCE(v, @vq_q, 'EUCLIDEAN') FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 20;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select distance(`test`.`t1`.`v`,(@`vq_q`),'EUCLIDEAN') AS `DISTANCE(v, @vq_q, 'EUCLIDEAN')` from `test`.`t1` order by distance(`test`.`t1`.`v`,(@`vq_q`),'EUCLIDEAN') limit 20
+DROP PROCEDURE vq_many;
+DROP TABLE t1;

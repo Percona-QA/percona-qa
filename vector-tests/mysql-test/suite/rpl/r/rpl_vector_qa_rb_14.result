@@ -1,0 +1,161 @@
+#
+# RB-14: binlog_row_image FULL / MINIMAL / NOBLOB and PARTIAL_JSON.
+# With MINIMAL the before image is the PK only and the after image holds
+# only the changed columns, so an UPDATE that does not touch v carries
+# no vector at all; NOBLOB drops unchanged BLOB-like columns. The
+# replica must keep the node of a row whose v did not change, re-index
+# a row whose v did, and remove nothing it should keep. Checked per row
+# image: base tables identical, every replica row top-1 for its own
+# vector, vec_aux_verify clean on the replica.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+# ==== binlog_row_image = FULL ====
+[connection master]
+SET SESSION binlog_row_image = FULL;
+SET SESSION binlog_row_value_options = PARTIAL_JSON;
+Warnings:
+Warning	3647	When binlog_row_image=FULL, the option binlog_row_value_options=PARTIAL_JSON will be used only for the after-image. Full values will be written in the before-image, so the saving in disk space due to binlog_row_value_options is limited to less than 50%.
+CREATE TABLE t_full (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+c INT, u INT, j JSON, b BLOB, UNIQUE KEY uk (u),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# Non-vector columns only: the event carries no v under MINIMAL/NOBLOB.
+UPDATE t_full SET c = c + 1000 WHERE id <= 50;
+UPDATE t_full SET j = JSON_SET(j, '$.k', 0) WHERE id BETWEEN 51 AND 60;
+UPDATE t_full SET b = 'changed' WHERE id BETWEEN 61 AND 70;
+# Located through the unique key, not the PK.
+UPDATE t_full SET c = -1 WHERE u BETWEEN 71 AND 80;
+# The vector itself.
+UPDATE t_full SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id BETWEEN 81 AND 100;
+# The vector and other columns together.
+UPDATE t_full SET v = STRING_TO_VECTOR(CONCAT('[', id + 2000, ',0,0,0]')), c = 0 WHERE id BETWEEN 101 AND 110;
+# Set v to the value it already has (no real change).
+UPDATE t_full SET v = v WHERE id BETWEEN 111 AND 120;
+# Primary key change.
+UPDATE t_full SET id = id + 5000 WHERE id BETWEEN 121 AND 125;
+DELETE FROM t_full WHERE id BETWEEN 126 AND 135;
+REPLACE INTO t_full (id, v, c, u) VALUES (136, STRING_TO_VECTOR('[3136,0,0,0]'), 0, 136);
+INSERT INTO t_full (id, v, c, u) VALUES (137, STRING_TO_VECTOR('[137,0,0,0]'), 0, 137)
+ON DUPLICATE KEY UPDATE c = 7;
+INSERT INTO t_full (id, v, c, u) VALUES (138, STRING_TO_VECTOR('[138,0,0,0]'), 0, 138)
+ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[4138,0,0,0]');
+# Multi-statement transaction mixing both kinds.
+BEGIN;
+UPDATE t_full SET c = c + 1 WHERE id BETWEEN 139 AND 150;
+UPDATE t_full SET v = STRING_TO_VECTOR(CONCAT('[', id + 3000, ',0,0,0]')) WHERE id BETWEEN 145 AND 155;
+COMMIT;
+SET SESSION binlog_row_image = DEFAULT;
+Warnings:
+Warning	3647	When binlog_row_image=FULL, the option binlog_row_value_options=PARTIAL_JSON will be used only for the after-image. Full values will be written in the before-image, so the saving in disk space due to binlog_row_value_options is limited to less than 50%.
+SET SESSION binlog_row_value_options = DEFAULT;
+include/rpl/sync_to_replica.inc
+# Replica.
+include/diff_tables.inc [master:t_full, slave:t_full]
+invariant_ok rows=190
+unfindable_rows_within_tolerance: 1
+# Graph size on the replica vs the source (REVIEW: a larger replica
+# graph means the replica re-indexed rows whose v did not change).
+[connection master]
+replica_nodes_equal_source_nodes: 1
+# ==== binlog_row_image = MINIMAL ====
+[connection master]
+SET SESSION binlog_row_image = MINIMAL;
+SET SESSION binlog_row_value_options = PARTIAL_JSON;
+CREATE TABLE t_min (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+c INT, u INT, j JSON, b BLOB, UNIQUE KEY uk (u),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# Non-vector columns only: the event carries no v under MINIMAL/NOBLOB.
+UPDATE t_min SET c = c + 1000 WHERE id <= 50;
+UPDATE t_min SET j = JSON_SET(j, '$.k', 0) WHERE id BETWEEN 51 AND 60;
+UPDATE t_min SET b = 'changed' WHERE id BETWEEN 61 AND 70;
+# Located through the unique key, not the PK.
+UPDATE t_min SET c = -1 WHERE u BETWEEN 71 AND 80;
+# The vector itself.
+UPDATE t_min SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id BETWEEN 81 AND 100;
+# The vector and other columns together.
+UPDATE t_min SET v = STRING_TO_VECTOR(CONCAT('[', id + 2000, ',0,0,0]')), c = 0 WHERE id BETWEEN 101 AND 110;
+# Set v to the value it already has (no real change).
+UPDATE t_min SET v = v WHERE id BETWEEN 111 AND 120;
+# Primary key change.
+UPDATE t_min SET id = id + 5000 WHERE id BETWEEN 121 AND 125;
+DELETE FROM t_min WHERE id BETWEEN 126 AND 135;
+REPLACE INTO t_min (id, v, c, u) VALUES (136, STRING_TO_VECTOR('[3136,0,0,0]'), 0, 136);
+INSERT INTO t_min (id, v, c, u) VALUES (137, STRING_TO_VECTOR('[137,0,0,0]'), 0, 137)
+ON DUPLICATE KEY UPDATE c = 7;
+INSERT INTO t_min (id, v, c, u) VALUES (138, STRING_TO_VECTOR('[138,0,0,0]'), 0, 138)
+ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[4138,0,0,0]');
+# Multi-statement transaction mixing both kinds.
+BEGIN;
+UPDATE t_min SET c = c + 1 WHERE id BETWEEN 139 AND 150;
+UPDATE t_min SET v = STRING_TO_VECTOR(CONCAT('[', id + 3000, ',0,0,0]')) WHERE id BETWEEN 145 AND 155;
+COMMIT;
+SET SESSION binlog_row_image = DEFAULT;
+Warnings:
+Warning	3647	When binlog_row_image=FULL, the option binlog_row_value_options=PARTIAL_JSON will be used only for the after-image. Full values will be written in the before-image, so the saving in disk space due to binlog_row_value_options is limited to less than 50%.
+SET SESSION binlog_row_value_options = DEFAULT;
+include/rpl/sync_to_replica.inc
+# Replica.
+include/diff_tables.inc [master:t_min, slave:t_min]
+invariant_ok rows=190
+unfindable_rows_within_tolerance: 1
+# Graph size on the replica vs the source (REVIEW: a larger replica
+# graph means the replica re-indexed rows whose v did not change).
+[connection master]
+replica_nodes_equal_source_nodes: 1
+# ==== binlog_row_image = NOBLOB ====
+[connection master]
+SET SESSION binlog_row_image = NOBLOB;
+SET SESSION binlog_row_value_options = PARTIAL_JSON;
+CREATE TABLE t_noblob (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+c INT, u INT, j JSON, b BLOB, UNIQUE KEY uk (u),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# Non-vector columns only: the event carries no v under MINIMAL/NOBLOB.
+UPDATE t_noblob SET c = c + 1000 WHERE id <= 50;
+UPDATE t_noblob SET j = JSON_SET(j, '$.k', 0) WHERE id BETWEEN 51 AND 60;
+UPDATE t_noblob SET b = 'changed' WHERE id BETWEEN 61 AND 70;
+# Located through the unique key, not the PK.
+UPDATE t_noblob SET c = -1 WHERE u BETWEEN 71 AND 80;
+# The vector itself.
+UPDATE t_noblob SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id BETWEEN 81 AND 100;
+# The vector and other columns together.
+UPDATE t_noblob SET v = STRING_TO_VECTOR(CONCAT('[', id + 2000, ',0,0,0]')), c = 0 WHERE id BETWEEN 101 AND 110;
+# Set v to the value it already has (no real change).
+UPDATE t_noblob SET v = v WHERE id BETWEEN 111 AND 120;
+# Primary key change.
+UPDATE t_noblob SET id = id + 5000 WHERE id BETWEEN 121 AND 125;
+DELETE FROM t_noblob WHERE id BETWEEN 126 AND 135;
+REPLACE INTO t_noblob (id, v, c, u) VALUES (136, STRING_TO_VECTOR('[3136,0,0,0]'), 0, 136);
+INSERT INTO t_noblob (id, v, c, u) VALUES (137, STRING_TO_VECTOR('[137,0,0,0]'), 0, 137)
+ON DUPLICATE KEY UPDATE c = 7;
+INSERT INTO t_noblob (id, v, c, u) VALUES (138, STRING_TO_VECTOR('[138,0,0,0]'), 0, 138)
+ON DUPLICATE KEY UPDATE v = STRING_TO_VECTOR('[4138,0,0,0]');
+# Multi-statement transaction mixing both kinds.
+BEGIN;
+UPDATE t_noblob SET c = c + 1 WHERE id BETWEEN 139 AND 150;
+UPDATE t_noblob SET v = STRING_TO_VECTOR(CONCAT('[', id + 3000, ',0,0,0]')) WHERE id BETWEEN 145 AND 155;
+COMMIT;
+SET SESSION binlog_row_image = DEFAULT;
+Warnings:
+Warning	3647	When binlog_row_image=FULL, the option binlog_row_value_options=PARTIAL_JSON will be used only for the after-image. Full values will be written in the before-image, so the saving in disk space due to binlog_row_value_options is limited to less than 50%.
+SET SESSION binlog_row_value_options = DEFAULT;
+include/rpl/sync_to_replica.inc
+# Replica.
+include/diff_tables.inc [master:t_noblob, slave:t_noblob]
+invariant_ok rows=190
+unfindable_rows_within_tolerance: 1
+# Graph size on the replica vs the source (REVIEW: a larger replica
+# graph means the replica re-indexed rows whose v did not change).
+[connection master]
+replica_nodes_equal_source_nodes: 1
+# ==== a vector table without an explicit primary key ====
+[connection master]
+SET SESSION binlog_row_image = MINIMAL;
+CREATE TABLE t_nopk (v VECTOR(4) NOT NULL, c INT, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# got: ER_NOT_SUPPORTED_YET (1235)
+SET SESSION binlog_row_image = DEFAULT;
+[connection master]
+DROP TABLE t_full, t_min, t_noblob;
+include/rpl/deinit.inc

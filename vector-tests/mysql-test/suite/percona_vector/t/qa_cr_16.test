@@ -1,0 +1,87 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-16: dictionary cache eviction.
+--echo # table_definition_cache at its minimum (400) and 600 vector tables
+--echo # cycled through: graphs are freed with the evicted table and lazily
+--echo # reloaded; results stay correct. (RSS returning to baseline is measured
+--echo # in the performance runs.)
+--echo #
+--let $vq_ntab = 600
+SET @saved_tdc = @@global.table_definition_cache;
+SET @saved_toc = @@global.table_open_cache;
+SET GLOBAL table_definition_cache = 400;
+SET GLOBAL table_open_cache = 400;
+--disable_query_log
+--let $vq_i = 1
+while ($vq_i <= $vq_ntab)
+{
+  eval CREATE TABLE tv$vq_i (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 4));
+  eval INSERT INTO tv$vq_i VALUES (1, STRING_TO_VECTOR('[$vq_i,0,0,0]')), (2, STRING_TO_VECTOR('[$vq_i,1,0,0]')),
+                                  (3, STRING_TO_VECTOR('[$vq_i,2,0,0]')), (4, STRING_TO_VECTOR('[$vq_i,3,0,0]'));
+  --inc $vq_i
+}
+--enable_query_log
+--echo # Two passes over every table: each ANN answer must be row 3.
+--let $vq_pass = 1
+--let $vq_bad = 0
+while ($vq_pass <= 2)
+{
+  --disable_query_log
+  --let $vq_i = 1
+  while ($vq_i <= $vq_ntab)
+  {
+    --let $vq_got = `SELECT id FROM tv$vq_i ORDER BY DISTANCE(v, STRING_TO_VECTOR('[$vq_i,2,0,0]'), 'EUCLIDEAN') LIMIT 1`
+    if ($vq_got != 3)
+    {
+      --inc $vq_bad
+    }
+    --inc $vq_i
+  }
+  --enable_query_log
+  --inc $vq_pass
+}
+--echo wrong_answers_over_2_passes: $vq_bad
+--echo # Inserts into evicted tables reload their graph.
+--disable_query_log
+--let $vq_i = 1
+while ($vq_i <= $vq_ntab)
+{
+  eval INSERT INTO tv$vq_i VALUES (5, STRING_TO_VECTOR('[$vq_i,9,9,9]'));
+  --let $vq_i = `SELECT $vq_i + 37`
+}
+--enable_query_log
+SELECT id FROM tv1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM tv593 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[593,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Graph memory does not grow with the number of tables touched.
+SELECT variable_value > 0 AS open_tables_bounded FROM performance_schema.global_status
+ WHERE variable_name = 'Open_table_definitions';
+SET SESSION innodb_interpreter = 'vec_aux_verify test/tv300';
+SELECT @@session.innodb_interpreter_output;
+--disable_query_log
+--let $vq_i = 1
+while ($vq_i <= $vq_ntab)
+{
+  eval DROP TABLE tv$vq_i;
+  --inc $vq_i
+}
+--enable_query_log
+SET GLOBAL table_definition_cache = @saved_tdc;
+SET GLOBAL table_open_cache = @saved_toc;
+--source ../include/qa_no_leftovers.inc

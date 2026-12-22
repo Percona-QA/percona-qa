@@ -1,0 +1,28 @@
+#
+# Repro (qa_ps11617, run 21 Oct): right after a same-name DROP + ADD of
+# a vector index with new parameters (rebuilt in place since PS-11617),
+# an ANN query with LIMIT 3 on 100 rows gets a full scan (ALL) until
+# ANALYZE TABLE, FLUSH TABLES or a restart. The in-place same-name
+# rebuild leaves the optimizer with the persisted row count, and the
+# ordered vector path needs LIMIT < that count (the cause of PS-11839).
+# A new-name ADD and ALGORITHM=COPY refresh the count and are fine.
+# innodb_stats_auto_recalc is off so the persisted count stays at its
+# CREATE TABLE value. Expected everywhere: plan=vector_ann.
+#
+# ==== (A) same-name switch to cosine, then step by step ====
+A0 before, euclidean index: EUCLIDEAN LIMIT 3 plan=vector_ann
+A1 right after the ALTER: COSINE LIMIT 3 plan=vector_ann
+A2 again: COSINE LIMIT 3 plan=vector_ann
+A3 after one COSINE ANN query (LIMIT 1): COSINE LIMIT 3 plan=vector_ann
+A4 after ANALYZE TABLE: COSINE LIMIT 3 plan=vector_ann
+# ==== (B) same-name M change, euclidean (the path (f) took) ====
+B1 right after the ALTER: EUCLIDEAN LIMIT 3 plan=vector_ann
+B2 after ANALYZE TABLE: EUCLIDEAN LIMIT 3 plan=vector_ann
+# ==== (C) the same switch with ALGORITHM=COPY ====
+C1 right after the ALTER: COSINE LIMIT 3 plan=vector_ann
+# ==== (D) the same index in two statements (DROP, then ADD) ====
+D1 right after ADD: COSINE LIMIT 3 plan=vector_ann
+# ==== (E) table created with metric = cosine, no ANALYZE ====
+E1 right after the INSERT: COSINE LIMIT 3 plan=vector_ann
+# ==== (F) euclidean table: a full fill, then the plan (baseline) ====
+F1 right after the INSERT: EUCLIDEAN LIMIT 3 plan=vector_ann

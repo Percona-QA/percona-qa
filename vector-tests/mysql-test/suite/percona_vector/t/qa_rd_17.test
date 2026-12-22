@@ -1,0 +1,82 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-17 (v8): HANDLER READ on the vector key.
+--echo # Every read mode through the vector key: ER_NOT_SUPPORTED_YET. PRIMARY
+--echo # works as usual. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT, KEY kc (c),
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 10), (2, STRING_TO_VECTOR('[2,0,0,0]'), 20),
+                      (3, STRING_TO_VECTOR('[3,0,0,0]'), 30);
+HANDLER t1 OPEN;
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk FIRST;
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk NEXT;
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk PREV;
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk LAST;
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk = (STRING_TO_VECTOR('[2,0,0,0]'));
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk >= (STRING_TO_VECTOR('[2,0,0,0]'));
+--error ER_NOT_SUPPORTED_YET
+HANDLER t1 READ vk FIRST WHERE c > 10 LIMIT 2;
+--echo # Other keys and the table scan.
+HANDLER t1 READ `PRIMARY` FIRST;
+HANDLER t1 READ `PRIMARY` NEXT;
+HANDLER t1 READ `PRIMARY` = (3);
+HANDLER t1 READ kc LAST;
+HANDLER t1 READ FIRST;
+HANDLER t1 READ NEXT LIMIT 5;
+HANDLER t1 CLOSE;
+--echo # With an alias.
+HANDLER t1 OPEN AS h;
+--error ER_NOT_SUPPORTED_YET
+HANDLER h READ vk FIRST;
+HANDLER h READ `PRIMARY` LAST;
+HANDLER h CLOSE;
+--echo # A table-level DDL in the session that has the HANDLER open closes
+--echo # it (upstream behaviour). Control first: replacing an ordinary key.
+--echo # The ALTER runs in the HANDLER's own session. From another session it
+--echo # waits until this one runs a statement (upstream MDL behaviour), which
+--echo # is what hung an earlier version of this test. lock_wait_timeout
+--echo # stops any hang from stalling the run.
+SET SESSION lock_wait_timeout = 10;
+HANDLER t1 OPEN;
+HANDLER t1 READ `PRIMARY` FIRST;
+--error 0,ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t1 DROP KEY kc, ADD KEY kc2 (c);
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_UNKNOWN_TABLE
+HANDLER t1 CLOSE;
+--echo # The same with the vector index.
+HANDLER t1 OPEN;
+HANDLER t1 READ `PRIMARY` FIRST;
+--error 0,ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8);
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE t1;
+--error ER_UNKNOWN_TABLE,ER_NOT_SUPPORTED_YET,ER_KEY_DOES_NOT_EXITS,0
+HANDLER t1 READ vk2 FIRST;
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_UNKNOWN_TABLE
+HANDLER t1 CLOSE;
+SET SESSION lock_wait_timeout = DEFAULT;
+DROP TABLE t1;

@@ -1,0 +1,147 @@
+#
+# NE-11: zero vector and extreme magnitudes.
+# All zeros; components +-1e38; denormals. No overflow crash; ordering
+# consistent with the exact path.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES
+(1, STRING_TO_VECTOR('[0,0,0,0]')),
+(2, STRING_TO_VECTOR('[-0,0,-0,0]')),
+(3, STRING_TO_VECTOR('[1e38,0,0,0]')),
+(4, STRING_TO_VECTOR('[-1e38,0,0,0]')),
+(5, STRING_TO_VECTOR('[1e38,1e38,1e38,1e38]')),
+(6, STRING_TO_VECTOR('[-1e38,-1e38,-1e38,-1e38]')),
+(9, STRING_TO_VECTOR('[3.4028234e38,0,0,0]')),
+(10, STRING_TO_VECTOR('[1,1,1,1]')),
+(11, STRING_TO_VECTOR('[1e19,1e19,0,0]'));
+# Values below FLT_MIN (denormals): STRING_TO_VECTOR may refuse them.
+INSERT INTO t1 VALUES (7, STRING_TO_VECTOR('[1e-38,0,0,0]'));
+# got: ER_TO_VECTOR_CONVERSION (6138)
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[1e-45,1e-45,0,0]'));
+# got: ER_TO_VECTOR_CONVERSION (6138)
+INSERT INTO t1 VALUES (12, STRING_TO_VECTOR('[-1e-40,1e-40,0,0]'));
+# got: ER_TO_VECTOR_CONVERSION (6138)
+# The same denormal as raw binary bypasses the parser.
+INSERT INTO t1 VALUES (13, X'01000000000000000000000000000000');
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+invariant_ok rows=40
+# Distances that overflow float are recorded (Inf or an error).
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[-1e38,-1e38,-1e38,-1e38]'), 'EUCLIDEAN') AS d FROM t1 WHERE id <= 12 ORDER BY id;
+id	d
+1	1.9999999360571385e38
+2	1.9999999360571385e38
+3	2.645751226476136e38
+4	1.732050752192735e38
+5	3.999999872114277e38
+6	0
+9	4.731263467911638e38
+10	1.9999999360571385e38
+11	1.9999999360571385e38
+# got:  (0)
+# Queries at the extremes: index vs exact.
+# query [0,0,0,0]: index path, then exact path (sets compared; ties sorted)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+1
+13
+2
+# got:  (0)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+1
+13
+2
+# got:  (0)
+# query [1e38,0,0,0]: index path, then exact path (sets compared; ties sorted)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e38,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+<ID>
+<ID>
+<ID>
+# got:  (0)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e38,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+117
+118
+3
+# got:  (0)
+# query [-1e38,-1e38,-1e38,-1e38]: index path, then exact path (sets compared; ties sorted)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1e38,-1e38,-1e38,-1e38]'), 'EUCLIDEAN') LIMIT 3;
+id
+<ID>
+<ID>
+<ID>
+# got:  (0)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1e38,-1e38,-1e38,-1e38]'), 'EUCLIDEAN') LIMIT 3;
+id
+115
+4
+6
+# got:  (0)
+# query [1e-45,0,0,0]: index path, then exact path (sets compared; ties sorted)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e-45,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+# got: ER_TO_VECTOR_CONVERSION (6138)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e-45,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+# got: ER_TO_VECTOR_CONVERSION (6138)
+# query [1e19,1e19,0,0]: index path, then exact path (sets compared; ties sorted)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e19,1e19,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+<ID>
+<ID>
+<ID>
+# got:  (0)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1e19,1e19,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+11
+116
+117
+# got:  (0)
+# query [15,0,0,0]: index path, then exact path (sets compared; ties sorted)
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[15,0,0,0]'), 'EUCLIDEAN') LIMIT 4;
+id
+1
+10
+13
+2
+# got:  (0)
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[15,0,0,0]'), 'EUCLIDEAN') LIMIT 4;
+id
+1
+10
+13
+2
+# got:  (0)
+# Out of float range on input.
+INSERT INTO t1 VALUES (50, STRING_TO_VECTOR('[1e39,0,0,0]'));
+Got one of the listed errors
+# got: ER_TO_VECTOR_CONVERSION (6138)
+INSERT INTO t1 VALUES (51, STRING_TO_VECTOR('[-1e39,0,0,0]'));
+Got one of the listed errors
+# got: ER_TO_VECTOR_CONVERSION (6138)
+# Updates to and from extremes.
+UPDATE t1 SET v = STRING_TO_VECTOR('[0,0,0,0]') WHERE id = 5;
+UPDATE t1 SET v = STRING_TO_VECTOR('[1e38,1e38,1e38,1e38]') WHERE id = 10;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN'), id LIMIT 4;
+id
+1
+2
+5
+13
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN'), id LIMIT 4;
+id
+1
+2
+5
+13
+# Cold load and rebuild with extremes in the graph.
+# restart
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 10) d;
+COUNT(*)
+10
+ALTER TABLE t1 FORCE;
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 8);
+invariant_ok rows=40
+DROP TABLE t1;

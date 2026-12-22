@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-06 (F3): the spec section 18 recipe.
+--echo # innodb_flush_log_at_trx_commit=1; insert a row; after COMMIT returns,
+--echo # kill -9; restart. COUNT(*) includes the row, ANN top-1 for its vector
+--echo # returns it, EXPLAIN shows vector_ann, aux count = rows.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--echo # Enough rows for the vector path; then the one row under test.
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+SET GLOBAL innodb_log_checkpoint_now = ON;
+INSERT INTO t1 VALUES (777, STRING_TO_VECTOR('[3.3,4.4,5.5,6.6]'));
+--source include/kill_and_restart_mysqld.inc
+SELECT COUNT(*) FROM t1;
+SELECT COUNT(*) FROM t1 WHERE id = 777;
+--let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3.3,4.4,5.5,6.6]'), 'EUCLIDEAN') LIMIT 1
+--source ../include/qa_explain.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3.3,4.4,5.5,6.6]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Aux count equals the row count.
+--source ../include/qa_invariant.inc
+--echo # The same for an UPDATE and a PK change committed right before the kill.
+UPDATE t1 SET v = STRING_TO_VECTOR('[-1,-1,-1,-1]') WHERE id = 5;
+UPDATE t1 SET id = 7000 WHERE id = 7;
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+--source include/kill_and_restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1,-1,-1,-1]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # A multi-statement transaction committed right before the kill.
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+BEGIN;
+INSERT INTO t1 VALUES (800, STRING_TO_VECTOR('[800,0,0,0]'));
+INSERT INTO t1 VALUES (801, STRING_TO_VECTOR('[801,0,0,0]'));
+COMMIT;
+--source include/kill_and_restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[801,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--echo # (The global setting is not persisted: the restarts reset it.)
+DROP TABLE t1;

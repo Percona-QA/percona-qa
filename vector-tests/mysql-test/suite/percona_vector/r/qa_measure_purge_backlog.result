@@ -1,0 +1,24 @@
+#
+# Measurement (NE-13 open question; compare PS-11823, PS-11960): how many
+# purge-history entries one vector UPDATE leaves, against a table with
+# no vector index, for M = 8 and M = 16, and how purge then catches up.
+# NE-13 (22 Oct): 10k vector UPDATEs left about 310k transactions for
+# purge. Purge is stopped while 2000 UPDATEs run (one per transaction,
+# 100 rows updated in turn, NE-13's pattern), so the growth of the
+# history list counts every transaction that left update undo.
+# The numbers go to var/log/qa_purge_backlog.log (they vary with the
+# graph's random levels); the result keeps only stable checks.
+# qa_measure_purge_backlog-master.opt gives it a fresh server.
+#
+# ---- (1) no vector index (control) ----
+every UPDATE left history for purge: 1
+purge caught up within 10 minutes: 1
+control: under 2 history entries per update: 1
+# ---- (2) vector index, M = 8 ----
+every UPDATE left history for purge: 1
+purge caught up within 10 minutes: 1
+node rows added per update (PS-11823: dead nodes stay): 1.00
+# ---- (3) vector index, M = 16 ----
+every UPDATE left history for purge: 1
+purge caught up within 10 minutes: 1
+node rows added per update (PS-11823: dead nodes stay): 1.00

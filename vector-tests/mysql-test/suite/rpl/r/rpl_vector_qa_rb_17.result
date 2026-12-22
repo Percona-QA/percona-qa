@@ -1,0 +1,87 @@
+#
+# RB-17: the replica is killed while it applies ADD VECTOR INDEX.
+# The source builds the index on a 20k-row table; the replica is killed
+# (SIGKILL) while its applier runs the same ALTER, then restarted. The
+# DDL is atomic: after restart the replica re-applies it from the relay
+# log, ends with exactly one index and one aux, no #sql leftovers, an
+# empty DDL log, the base table equal to the source and a clean graph.
+# Then the same for a DROP INDEX + ADD replace.
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16) NOT NULL, c INT);
+include/rpl/sync_to_replica.inc
+# ---- killed during: ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8) ----
+[connection master]
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+[connection slave]
+# Wait until the applier is running the ALTER, then kill the replica.
+include/rpl/stop_server.inc [server_number=2]
+include/rpl/start_server.inc [server_number=2]
+[connection slave]
+include/rpl/start_replica.inc
+[connection master]
+include/rpl/sync_to_replica.inc
+# Replica after recovery and re-apply.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(16) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_tables
+1
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+include/diff_tables.inc [master:t1, slave:t1]
+invariant_ok rows=20000
+self_top1_within_tolerance: 1
+# ---- killed during: ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16) ----
+[connection master]
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+[connection slave]
+# Wait until the applier is running the ALTER, then kill the replica.
+include/rpl/stop_server.inc [server_number=2]
+include/rpl/start_server.inc [server_number=2]
+[connection slave]
+include/rpl/start_replica.inc
+[connection master]
+include/rpl/sync_to_replica.inc
+# Replica after recovery and re-apply.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(16) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+aux_tables
+1
+SELECT COUNT(*) AS sql_temp_tables FROM information_schema.innodb_tables WHERE name LIKE '%#sql%';
+sql_temp_tables
+0
+SELECT COUNT(*) AS innodb_ddl_log_entries FROM mysql.innodb_ddl_log;
+innodb_ddl_log_entries
+0
+include/diff_tables.inc [master:t1, slave:t1]
+invariant_ok rows=20000
+self_top1_within_tolerance: 1
+[connection master]
+DROP TABLE t1;
+include/rpl/deinit.inc

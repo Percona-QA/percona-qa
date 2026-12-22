@@ -1,0 +1,75 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/big_test.inc
+--echo #
+--echo # RD-04 (disputed): selective WHERE.
+--echo # WHERE cat = rare (1% of rows) ORDER BY DISTANCE LIMIT 10 with
+--echo # ef_search 40, 400, 4000. Distances ascending, no invisible rows; the
+--echo # number of rows returned per ef is recorded (post-filtering may return
+--echo # fewer than LIMIT). Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, cat INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--source ../include/qa_procs.inc
+CALL vq_fill_random(5000, 4, 7);
+UPDATE t1 SET cat = IF(id % 100 = 0, 1, 0);
+ANALYZE TABLE t1;
+SET @vq_q = STRING_TO_VECTOR('[50,50,50,50]');
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+--echo # Exact answer for reference.
+SELECT COUNT(*) AS rare_rows FROM t1 WHERE cat = 1;
+CREATE TABLE exact_ids AS
+  SELECT id FROM t1 IGNORE INDEX (vk) WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+
+--let $vq_ef_n = 3
+while ($vq_ef_n)
+{
+  if ($vq_ef_n == 3)
+  {
+    --let $vq_ef = 40
+  }
+  if ($vq_ef_n == 2)
+  {
+    --let $vq_ef = 400
+  }
+  if ($vq_ef_n == 1)
+  {
+    --let $vq_ef = 4000
+  }
+  eval SET SESSION innodb_hnsw_ef_search = $vq_ef;
+  --echo # ef_search = $vq_ef
+  --echo # REVIEW: rows_returned per ef (spec: 10; design: may be fewer).
+  SELECT COUNT(*) AS rows_returned,
+         SUM(cat <> 1) AS wrong_category,
+         SUM(id IN (SELECT id FROM exact_ids)) >= 5 AS matching_exact_at_least_5
+    FROM (SELECT id, cat FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+  --echo # Ascending order check on the filtered query.
+  --disable_query_log
+  --let $vq_asc = `SELECT COUNT(*) FROM (SELECT d, LAG(d) OVER (ORDER BY rn) AS p FROM (SELECT ROW_NUMBER() OVER () AS rn, DISTANCE(v, @vq_q, 'EUCLIDEAN') AS d FROM (SELECT v FROM t1 WHERE cat = 1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) a) b) c WHERE p > d`
+  --enable_query_log
+  --echo order_violations: $vq_asc
+  --dec $vq_ef_n
+}
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+--echo # A filter that matches nothing, and one that matches everything.
+SELECT COUNT(*) FROM (SELECT id FROM t1 WHERE cat = 99 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+SELECT COUNT(*) FROM (SELECT id FROM t1 WHERE cat IN (0, 1) ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) d;
+--echo # A filter on the PK range.
+SELECT COUNT(*), SUM(id > 4990) FROM (SELECT id FROM t1 WHERE id > 4990 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 5) d;
+--source ../include/qa_procs_drop.inc
+DROP TABLE t1, exact_ids;

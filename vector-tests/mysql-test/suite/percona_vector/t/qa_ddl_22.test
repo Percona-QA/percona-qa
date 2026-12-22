@@ -1,0 +1,118 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-22: foreign keys on a vector-indexed table.
+--echo # CASCADE actions on the child are refused (cascaded DML bypasses the
+--echo # vector maintenance hooks); RESTRICT / NO ACTION / SET NULL are allowed.
+--echo # The vector-indexed table as FK parent is unrestricted.
+--echo #
+CREATE TABLE parent (id BIGINT UNSIGNED PRIMARY KEY);
+INSERT INTO parent VALUES (1), (2), (3);
+
+--echo # ---- CASCADE refused on every path ----
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                    pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw,
+                    FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                    pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw,
+                    FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE CASCADE);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                    pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw,
+                    FOREIGN KEY (pid) REFERENCES parent(id)
+                      ON DELETE SET NULL ON UPDATE CASCADE);
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                    pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE child ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE child ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE CASCADE, ALGORITHM=COPY;
+SET SESSION foreign_key_checks = 0;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE child ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE, ALGORITHM=INPLACE;
+SET SESSION foreign_key_checks = 1;
+DROP TABLE child;
+
+--echo # Adding the vector index to a table that has a CASCADE FK.
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                    pid BIGINT UNSIGNED,
+                    CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE child ADD VECTOR KEY vk (v) TYPE hnsw;
+--error ER_NOT_SUPPORTED_YET
+CREATE VECTOR INDEX vk ON child (v) TYPE hnsw;
+--echo # Swapping the FK for a non-cascading one in the same statement.
+--error 0,ER_NOT_SUPPORTED_YET
+ALTER TABLE child DROP FOREIGN KEY fk1,
+  ADD CONSTRAINT fk2 FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT,
+  ADD VECTOR KEY vk (v) TYPE hnsw, ALGORITHM=COPY;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE child;
+DROP TABLE child;
+
+--echo # ---- RESTRICT / NO ACTION / SET NULL allowed ----
+CREATE TABLE child (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                    pid BIGINT UNSIGNED, VECTOR KEY vk (v) TYPE hnsw (M = 8),
+                    CONSTRAINT fr FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT);
+INSERT INTO child VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1),
+                         (2, STRING_TO_VECTOR('[2,0,0,0]'), 2),
+                         (3, STRING_TO_VECTOR('[3,0,0,0]'), 3);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM parent WHERE id = 1;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO child VALUES (4, STRING_TO_VECTOR('[4,0,0,0]'), 99);
+ALTER TABLE child DROP FOREIGN KEY fr,
+  ADD CONSTRAINT fn FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE NO ACTION;
+ALTER TABLE child DROP FOREIGN KEY fn,
+  ADD CONSTRAINT fs FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE SET NULL ON UPDATE SET NULL;
+DELETE FROM parent WHERE id = 1;
+UPDATE parent SET id = 20 WHERE id = 2;
+SELECT id, pid, VECTOR_TO_STRING(v) FROM child ORDER BY id;
+--let $vq_tn = test/child
+--source ../include/qa_verify.inc
+SELECT id FROM child ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Dropping the vector index lifts the CASCADE restriction.
+ALTER TABLE child DROP KEY vk;
+ALTER TABLE child DROP FOREIGN KEY fs,
+  ADD CONSTRAINT fc FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE child ADD VECTOR KEY vk (v) TYPE hnsw;
+DROP TABLE child;
+
+--echo # ---- the vector-indexed table as parent ----
+CREATE TABLE vparent (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                      VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO vparent VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                           (2, STRING_TO_VECTOR('[2,0,0,0]'));
+CREATE TABLE plain_child (id INT PRIMARY KEY, pid BIGINT UNSIGNED,
+                          FOREIGN KEY (pid) REFERENCES vparent(id) ON DELETE CASCADE ON UPDATE CASCADE);
+INSERT INTO plain_child VALUES (1, 1), (2, 2);
+DELETE FROM vparent WHERE id = 1;
+SELECT * FROM plain_child ORDER BY id;
+--let $vq_tn = test/vparent
+--source ../include/qa_verify.inc
+--echo # The parent's last DROP (a rebuild) with a child referencing it.
+ALTER TABLE vparent DROP KEY vk;
+SELECT * FROM plain_child ORDER BY id;
+ALTER TABLE vparent ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--error ER_FK_CANNOT_DROP_PARENT,ER_ROW_IS_REFERENCED
+DROP TABLE vparent;
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE plain_child, vparent, parent;

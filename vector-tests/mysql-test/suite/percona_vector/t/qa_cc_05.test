@@ -1,0 +1,63 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CC-05: READ COMMITTED.
+--echo # CC-04 under RC: each statement sees the latest committed state; a
+--echo # changing answer inside one transaction is expected.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, gen INT DEFAULT 0,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--connect (reader, localhost, root,,)
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--connection default
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[50,0,0,0]'), 1);
+UPDATE t1 SET v = STRING_TO_VECTOR('[9000,0,0,0]'), gen = 1 WHERE id = 51;
+--connection reader
+--echo # The committed insert is visible, the moved row is gone from here.
+--sorted_result
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--connection default
+BEGIN;
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[50.01,0,0,0]'), 2);
+--connection reader
+--echo # Uncommitted rows are not visible.
+--sorted_result
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--connection default
+COMMIT;
+--connection reader
+--sorted_result
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--connection default
+DELETE FROM t1 WHERE id = 1000;
+--connection reader
+--sorted_result
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+COMMIT;
+--echo # Exact path agrees.
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--disconnect reader
+--connection default
+DROP TABLE t1;

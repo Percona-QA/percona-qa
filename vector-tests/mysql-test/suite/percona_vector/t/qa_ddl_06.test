@@ -1,0 +1,116 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # DDL-06: primary key restrictions. Only a single BIGINT UNSIGNED column
+--echo # (including a promoted UNIQUE NOT NULL) anchors a vector index.
+--echo #
+--let $aux = SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'
+
+--echo # a. No primary key.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE p (id BIGINT UNSIGNED NOT NULL, v VECTOR(4) NOT NULL);
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE p ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--echo #    Adding the PK in the same ALTER satisfies the rule.
+ALTER TABLE p ADD PRIMARY KEY (id), ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE p;
+DROP TABLE p;
+
+--echo # b. Narrower unsigned integer primary keys.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id INT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id TINYINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id SMALLINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id MEDIUMINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+
+--echo # c. Signed BIGINT.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id BIGINT PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+CREATE TABLE p (id BIGINT PRIMARY KEY, v VECTOR(4) NOT NULL);
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE p ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+DROP TABLE p;
+
+--echo # d. Composite primary keys, even with a BIGINT UNSIGNED first column.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (a BIGINT UNSIGNED, b BIGINT UNSIGNED, v VECTOR(4) NOT NULL,
+                PRIMARY KEY (a, b), VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (a BIGINT UNSIGNED, b INT, v VECTOR(4) NOT NULL,
+                PRIMARY KEY (a, b), VECTOR KEY vk (v) TYPE hnsw);
+
+--echo # e. A promoted UNIQUE NOT NULL BIGINT UNSIGNED qualifies.
+CREATE TABLE p (id BIGINT UNSIGNED NOT NULL, v VECTOR(4) NOT NULL,
+                UNIQUE KEY u_id (id), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO p VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]')),
+                     (3, STRING_TO_VECTOR('[0,0,1,0]'));
+SELECT id FROM p ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE p;
+CREATE TABLE p (id BIGINT UNSIGNED NOT NULL, v VECTOR(4) NOT NULL);
+ALTER TABLE p ADD UNIQUE KEY u_id (id), ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE p;
+DROP TABLE p;
+--echo #    A nullable UNIQUE is not promoted.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id BIGINT UNSIGNED NULL, v VECTOR(4) NOT NULL,
+                UNIQUE KEY u_id (id), VECTOR KEY vk (v) TYPE hnsw);
+
+--echo # f. AUTO_INCREMENT BIGINT UNSIGNED is fine.
+CREATE TABLE p (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v VECTOR(4) NOT NULL,
+                VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO p (v) VALUES (STRING_TO_VECTOR('[1,0,0,0]')), (STRING_TO_VECTOR('[0,1,0,0]')),
+                         (STRING_TO_VECTOR('[0,0,1,0]')), (STRING_TO_VECTOR('[0,0,0,1]'));
+SELECT id FROM p ORDER BY id;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM p ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM p ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE p;
+
+--echo # g. Non-integer primary keys.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id VARCHAR(20) PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id BINARY(16) PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id DECIMAL(20,0) PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE p (id DATETIME PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+
+--echo # Changing the PK of an existing vector table.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, id2 BIGINT UNSIGNED NOT NULL,
+                 v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, 101, STRING_TO_VECTOR('[1,0,0,0]')), (2, 102, STRING_TO_VECTOR('[0,1,0,0]')),
+                      (3, 103, STRING_TO_VECTOR('[0,0,1,0]')), (4, 104, STRING_TO_VECTOR('[0,0,0,1]'));
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 DROP PRIMARY KEY;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 CHANGE id id INT UNSIGNED;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t1 CHANGE id id BIGINT;
+SHOW CREATE TABLE t1;
+--echo #    Moving the PK to another BIGINT UNSIGNED column in one statement works.
+ALTER TABLE t1 DROP PRIMARY KEY, ADD PRIMARY KEY (id2);
+SHOW CREATE TABLE t1;
+SELECT id2 FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+eval $aux;

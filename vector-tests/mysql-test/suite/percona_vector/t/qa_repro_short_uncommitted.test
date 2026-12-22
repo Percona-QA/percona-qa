@@ -1,0 +1,145 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # Repro (qa_cc_03, 22 Oct: 174 and 188 of 3200 ANN queries returned
+--echo # fewer than LIMIT rows while writers inserted and rolled back next to
+--echo # the query points). Run 22 Oct of this repro, case (A): 0 rows in every
+--echo # step, also with ef_search = 1000, after the ROLLBACK (the rolled-back
+--echo # rows keep their nodes: 1060 nodes for 1000 rows) and after a restart.
+--echo # Table: 1000 committed rows [n,0,0,0]; query [500.5,0,0,0]. Another
+--echo # connection inserts 60 rows nearer to the query than any committed row.
+--echo #   (A) the 60 rows nearly identical (a cluster), uncommitted, then
+--echo #       ef_search = 1000, ROLLBACK, restart;
+--echo #   (B) the 60 rows spread out (500.26 .. 500.74), uncommitted, then
+--echo #       ROLLBACK;
+--echo #   (C) the cluster committed (visible), LIMIT 70: is the cluster
+--echo #       left for the 10 grid rows (compare PS-11780)?
+--echo #   (D) the cluster uncommitted but far from the query (5000.5);
+--echo #   (E) the cluster seen by its own (inserting) transaction.
+--echo # Expected everywhere: LIMIT rows, the same as the exact path.
+--echo #
+--disable_query_log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_cluster = SELECT 5000 + n, STRING_TO_VECTOR(CONCAT('[', 500.5 + (n - 30) / 100000, ',0,0,0]')) FROM s
+--let $vq_spread = SELECT 5000 + n, STRING_TO_VECTOR(CONCAT('[', 500.5 + (n - 30) * 0.008, ',0,0,0]')) FROM s
+--let $vq_far = SELECT 5000 + n, STRING_TO_VECTOR(CONCAT('[', 5000.5 + (n - 30) / 100000, ',0,0,0]')) FROM s
+--let $vq_case = 5
+while ($vq_case)
+{
+  --disable_query_log
+  CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                   VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  --let $vq_rows = 1000
+  --source ../include/qa_fill.inc
+  --disable_query_log
+  --disable_result_log
+  ANALYZE TABLE t1;
+  --enable_result_log
+  --let $vq_lim = 10
+  if ($vq_case == 5)
+  {
+    --echo # ---- (A) cluster, uncommitted ----
+    --let $vq_rows_sql = $vq_cluster
+  }
+  if ($vq_case == 4)
+  {
+    --echo # ---- (B) spread out, uncommitted ----
+    --let $vq_rows_sql = $vq_spread
+  }
+  if ($vq_case == 3)
+  {
+    --echo # ---- (C) cluster, committed ----
+    --let $vq_rows_sql = $vq_cluster
+  }
+  if ($vq_case == 2)
+  {
+    --echo # ---- (D) cluster, uncommitted, far from the query ----
+    --let $vq_rows_sql = $vq_far
+  }
+  if ($vq_case == 1)
+  {
+    --echo # ---- (E) cluster, seen by its own transaction ----
+    --let $vq_rows_sql = $vq_cluster
+  }
+  --connect (con1, localhost, root,, test)
+  --disable_query_log
+  BEGIN;
+  eval INSERT INTO t1 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 60) $vq_rows_sql;
+  if ($vq_case == 3)
+  {
+    COMMIT;
+  }
+  if ($vq_case == 1)
+  {
+    --let $vq_label = own transaction, LIMIT 10
+    --source ../include/qa_short_check.inc
+  }
+  --connection default
+  if ($vq_case == 3)
+  {
+    --let $vq_lim = 70
+    --let $vq_label = committed cluster, LIMIT 70
+    --source ../include/qa_short_check.inc
+    --let $vq_lim = 10
+    --let $vq_label = committed cluster, LIMIT 10
+    --source ../include/qa_short_check.inc
+  }
+  if ($vq_case != 3)
+  {
+    if ($vq_case != 1)
+    {
+      --let $vq_label = uncommitted, other connection
+      --source ../include/qa_short_check.inc
+    }
+  }
+  if ($vq_case == 5)
+  {
+    SET SESSION innodb_hnsw_ef_search = 1000;
+    --let $vq_label = uncommitted, ef_search = 1000
+    --source ../include/qa_short_check.inc
+    SET SESSION innodb_hnsw_ef_search = DEFAULT;
+  }
+  --connection con1
+  ROLLBACK;
+  --disconnect con1
+  --connection default
+  if ($vq_case == 5)
+  {
+    --let $vq_label = after the ROLLBACK
+    --source ../include/qa_short_check.inc
+    SET SESSION innodb_interpreter = 'vec_aux_verify test/t1';
+    --let $vq_v = `SELECT @@session.innodb_interpreter_output`
+    --exec echo "qa_repro_short_uncommitted (A) aux after rollback: $vq_v" >> $MYSQLTEST_VARDIR/log/qa_findability.log
+    --source include/restart_mysqld.inc
+    --disable_query_log
+    --let $vq_label = after a restart
+    --source ../include/qa_short_check.inc
+  }
+  if ($vq_case == 4)
+  {
+    --let $vq_label = after the ROLLBACK
+    --source ../include/qa_short_check.inc
+  }
+  --let $vq_allow_orphans = 1
+  --source ../include/qa_invariant.inc
+  --disable_query_log
+  DROP TABLE t1;
+  --dec $vq_case
+}
+--enable_query_log

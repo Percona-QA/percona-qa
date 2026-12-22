@@ -1,0 +1,80 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-18: upgrade into this version.
+--echo # Start this binary on a datadir created by the base 9.x server (no
+--echo # vector persistence), then CREATE a vector table. Existing tables are
+--echo # unaffected with no upgrade step (spec section 20); new vector indexes
+--echo # work.
+--echo #
+--echo # Needs std_data/qa_base_datadir.zip: a zipped datadir (top
+--echo # directory "data") made by the base server with a few tables, including
+--echo # test.vold with a VECTOR column v and no index. It is not in the
+--echo # repository: manual/run_upgrade_downgrade.sh (step U1) builds it.
+--echo # The test skips without it.
+--echo #
+--perl
+my $f = "$ENV{MYSQLTEST_VARDIR}/std_data/qa_base_datadir.zip";
+open(my $o, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/vq_have_zip.inc") or die $!;
+print $o (-e $f ? "--let \$vq_have_zip = 1\n" : "--let \$vq_have_zip = 0\n");
+close $o;
+EOF
+--source $MYSQLTEST_VARDIR/tmp/vq_have_zip.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/vq_have_zip.inc
+if (!$vq_have_zip)
+{
+  --skip Needs std_data/qa_base_datadir.zip (see README)
+}
+# A build without the telemetry component logs two errors when the base
+# datadir (which registered it) starts; not related to this test.
+--disable_query_log
+call mtr.add_suppression("component_percona_telemetry");
+--enable_query_log
+--let $vq_old = $MYSQL_TMP_DIR/vq_old
+--mkdir $vq_old
+--exec unzip -qo $MYSQLTEST_VARDIR/std_data/qa_base_datadir.zip -d $vq_old
+--let $restart_parameters = restart: --datadir=$vq_old/data
+--replace_result $vq_old VQ_OLD
+--source include/restart_mysqld.inc
+--echo # Existing tables open unchanged.
+SELECT table_schema, table_name, engine FROM information_schema.tables
+ WHERE table_schema NOT IN ('mysql', 'sys', 'performance_schema', 'information_schema')
+ ORDER BY table_schema, table_name;
+--echo # Every user table checks OK (only non-OK lines are printed).
+--exec $MYSQL_CHECK --all-databases 2>&1 | grep -v "OK$" || true
+--echo # No upgrade step touched the tables (no hidden column anywhere).
+# FTS table names carry table and index ids that depend on the base server.
+--replace_regex /fts_[0-9a-f]+_[0-9a-f]+_/fts_TID_IID_/ /fts_[0-9a-f]+_/fts_TID_/
+SELECT name, n_cols FROM information_schema.innodb_tables
+ WHERE name LIKE 'test/%' ORDER BY name;
+--echo # A new vector index on the old table (first ADD, a rebuild) and a new table.
+ALTER TABLE test.vold ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE test.vold;
+SELECT COUNT(*) FROM test.vold;
+CREATE TABLE test.vq_new (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                          VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO test.vq_new VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM test.vq_new ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--replace_result $vq_old VQ_OLD
+--source include/restart_mysqld.inc
+SELECT id FROM test.vq_new ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--force-rmdir $vq_old

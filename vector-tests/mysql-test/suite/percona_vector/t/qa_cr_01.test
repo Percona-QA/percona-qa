@@ -1,0 +1,80 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # CR-01 (F2, N2): clean restart.
+--echo # Insert 10k rows, stop and start, query. No rebuild step; EXPLAIN shows
+--echo # vector_ann; the graph is loaded lazily on first use (loaded=0 until
+--echo # then). "Startup does not depend on index size" is a timing claim for
+--echo # the performance runs (N2); here the absence of a rebuild and the lazy
+--echo # load are checked.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_rows = 10000
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--source ../include/qa_verify.inc
+--source include/restart_mysqld.inc
+--echo # No graph is resident before the first use.
+--disable_query_log
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+--enable_query_log
+SELECT @@session.innodb_interpreter_output AS runtime_before_query;
+--echo # Nothing about the vector index in the error log since the restart
+--echo # (no rebuild, no scan of the aux at startup).
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_cr_01
+--let $assert_select = [Rr]ebuild.*vector|vector.*[Rr]ebuild
+--let $assert_count = 0
+--let $assert_text = No vector index rebuild at startup
+--source include/assert_grep.inc
+--let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 3
+--source ../include/qa_explain.inc
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # The graph is now loaded (loaded=1).
+--disable_query_log
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+--enable_query_log
+SELECT @@session.innodb_interpreter_output AS runtime_after_query;
+--source ../include/qa_self_top1.inc
+--source ../include/qa_verify.inc
+--echo # Startup with many vector tables stays fast: 20 tables, restart.
+--let $vq_i = 1
+--disable_query_log
+while ($vq_i <= 20)
+{
+  eval CREATE TABLE tt$vq_i (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+  eval INSERT INTO tt$vq_i SELECT id, v FROM t1 WHERE id <= 500;
+  --inc $vq_i
+}
+--enable_query_log
+--source include/restart_mysqld.inc
+SELECT id FROM tt20 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_i = 1
+--disable_query_log
+while ($vq_i <= 20)
+{
+  eval DROP TABLE tt$vq_i;
+  --inc $vq_i
+}
+--enable_query_log
+DROP TABLE t1;

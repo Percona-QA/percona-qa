@@ -1,0 +1,101 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CC-04 (F5, spec section 16): REPEATABLE READ.
+--echo # The reader starts a transaction and runs an ANN query. Session 2 then
+--echo # (a) INSERTs and (b) UPDATEs vectors, commits. The reader re-queries.
+--echo # Then (c) DELETE only. Every row returned is visible to the snapshot;
+--echo # rows newer than it are never returned. With (a) and (b) the set may
+--echo # change (a pre-existing row can drop out). With (c) it does not change.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, gen INT DEFAULT 0,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--connect (reader, localhost, root,,)
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+
+--echo # ---- (a) INSERT ----
+--connection reader
+BEGIN;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+--connection default
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[50,0,0,0]'), 1), (1001, STRING_TO_VECTOR('[50.1,0,0,0]'), 1),
+                      (1002, STRING_TO_VECTOR('[49.9,0,0,0]'), 1);
+--connection reader
+--echo # Newer rows are never returned (gen = 1 must not appear).
+--sorted_result
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+--echo # REVIEW: may be fewer than 5 rows, or different pre-existing rows.
+SELECT COUNT(*) AS returned, SUM(gen = 1) AS newer_rows FROM
+  (SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5) d;
+--echo # The exact path sees exactly the snapshot.
+--sorted_result
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+COMMIT;
+--echo # LIMIT 4: rows 1001 [50.1] and 1002 [49.9] tie for third place.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 4;
+
+--echo # ---- (b) UPDATE ----
+BEGIN;
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--connection default
+UPDATE t1 SET v = STRING_TO_VECTOR('[20.05,0,0,0]'), gen = 2 WHERE id = 80;
+UPDATE t1 SET v = STRING_TO_VECTOR('[9000,0,0,0]'), gen = 2 WHERE id = 20;
+--connection reader
+--echo # Row 20 moved away after the snapshot; row 80 moved closer.
+--echo # REVIEW (spec: the set may change): record what is returned. No row
+--echo # may carry gen = 2, and row 80 may not be returned at [20.05].
+--echo # Rows 19 and 21 tie for second place: results sorted.
+--sorted_result
+SELECT id, gen, VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--sorted_result
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+COMMIT;
+
+--echo # ---- (c) DELETE only: the answer does not change ----
+BEGIN;
+--let $vq_before = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[70,0,0,0]'), 'EUCLIDEAN') LIMIT 5) d`
+--connection default
+DELETE FROM t1 WHERE id BETWEEN 68 AND 72;
+--connection reader
+--let $vq_after = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[70,0,0,0]'), 'EUCLIDEAN') LIMIT 5) d`
+--let $vq_ok = `SELECT '$vq_before' = '$vq_after'`
+--echo delete_only_answer_unchanged: $vq_ok
+COMMIT;
+--echo # LIMIT 2: rows 66 and 74 tie for third place.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[70,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+
+--echo # ---- consistent snapshot started before any read ----
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+--connection default
+INSERT INTO t1 VALUES (2000, STRING_TO_VECTOR('[5,0,0,0]'), 3);
+UPDATE t1 SET v = STRING_TO_VECTOR('[5.01,0,0,0]'), gen = 3 WHERE id = 90;
+--connection reader
+--sorted_result
+SELECT id, gen FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+COMMIT;
+--disconnect reader
+--connection default
+DROP TABLE t1;

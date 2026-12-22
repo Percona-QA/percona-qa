@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # PS-11615 verification: an ANN query while an in-place vector index
+--echo # ALTER is parked between its lock downgrade and its commit.
+--echo #
+--echo # Before the fix (debug build):
+--echo #   [ERROR] [MY-012281] [InnoDB] Failed to open vector runtime for index
+--echo #   `vk2` on table `test`.`t1`: no matching vector KEY in the table ...
+--echo #   [ERROR] [MY-013183] [InnoDB] Assertion failure: vec0aux.cc:211:
+--echo #   !other->is_vector()   (vec_index_of <- ha_innobase::vec_read_first)
+--echo #
+--echo # Expected: the reader sees the pre-ALTER table (old index, or an exact
+--echo # scan when there was none), returns the right rows, nothing is logged,
+--echo # no crash. After the ALTER the new index is used and its graph is clean.
+--echo #   (a) the Jira repro: DROP KEY vk, ADD vk2, ALGORITHM=INPLACE, LOCK=SHARED
+--echo #   (b) the same replace with the default ALGORITHM and LOCK
+--echo #   (c) ADD only (no vector index before): reader must not touch vk2
+--echo #   (d) DROP only: reader still uses vk
+--echo #
+--let $vq_create_idx = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8))
+--let $vq_create_noidx = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL)
+
+--let $vq_case_name = (a) DROP KEY vk, ADD vk2, INPLACE, LOCK=SHARED
+--let $vq_create = $vq_create_idx
+--let $vq_stmt = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE, LOCK=SHARED
+--let $vq_idx_after = 1
+--source ../include/qa_repro_ra_case.inc
+
+--let $vq_case_name = (b) DROP KEY vk, ADD vk2, default ALGORITHM and LOCK
+--let $vq_create = $vq_create_idx
+--let $vq_stmt = ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16)
+--let $vq_idx_after = 1
+--source ../include/qa_repro_ra_case.inc
+
+--let $vq_case_name = (c) ADD VECTOR KEY vk2 on a table with no vector index
+--let $vq_create = $vq_create_noidx
+--let $vq_stmt = ALTER TABLE t1 ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16), ALGORITHM=INPLACE, LOCK=SHARED
+--let $vq_idx_after = 1
+--source ../include/qa_repro_ra_case.inc
+
+--let $vq_case_name = (d) DROP KEY vk
+--let $vq_create = $vq_create_idx
+--let $vq_stmt = ALTER TABLE t1 DROP KEY vk, ALGORITHM=INPLACE, LOCK=SHARED
+--let $vq_idx_after = 0
+--source ../include/qa_repro_ra_case.inc
+
+--echo # Nothing logged by the readers.
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_repro_replace_ann
+--let $assert_select = Failed to open vector runtime|Assertion failure|MY-012281
+--let $assert_count = 0
+--let $assert_text = No vector runtime errors or assertions
+--source include/assert_grep.inc

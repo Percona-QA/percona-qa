@@ -1,0 +1,138 @@
+#
+# DDL-06: primary key restrictions. Only a single BIGINT UNSIGNED column
+# (including a promoted UNIQUE NOT NULL) anchors a vector index.
+#
+# a. No primary key.
+CREATE TABLE p (v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id BIGINT UNSIGNED NOT NULL, v VECTOR(4) NOT NULL);
+ALTER TABLE p ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+#    Adding the PK in the same ALTER satisfies the rule.
+ALTER TABLE p ADD PRIMARY KEY (id), ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE p;
+Table	Create Table
+p	CREATE TABLE `p` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE p;
+# b. Narrower unsigned integer primary keys.
+CREATE TABLE p (id INT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id TINYINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id SMALLINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id MEDIUMINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+# c. Signed BIGINT.
+CREATE TABLE p (id BIGINT PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id BIGINT PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE p ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+DROP TABLE p;
+# d. Composite primary keys, even with a BIGINT UNSIGNED first column.
+CREATE TABLE p (a BIGINT UNSIGNED, b BIGINT UNSIGNED, v VECTOR(4) NOT NULL,
+PRIMARY KEY (a, b), VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (a BIGINT UNSIGNED, b INT, v VECTOR(4) NOT NULL,
+PRIMARY KEY (a, b), VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+# e. A promoted UNIQUE NOT NULL BIGINT UNSIGNED qualifies.
+CREATE TABLE p (id BIGINT UNSIGNED NOT NULL, v VECTOR(4) NOT NULL,
+UNIQUE KEY u_id (id), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO p VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]')),
+(3, STRING_TO_VECTOR('[0,0,1,0]'));
+SELECT id FROM p ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+DROP TABLE p;
+CREATE TABLE p (id BIGINT UNSIGNED NOT NULL, v VECTOR(4) NOT NULL);
+ALTER TABLE p ADD UNIQUE KEY u_id (id), ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE p;
+Table	Create Table
+p	CREATE TABLE `p` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  UNIQUE KEY `u_id` (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE p;
+#    A nullable UNIQUE is not promoted.
+CREATE TABLE p (id BIGINT UNSIGNED NULL, v VECTOR(4) NOT NULL,
+UNIQUE KEY u_id (id), VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+# f. AUTO_INCREMENT BIGINT UNSIGNED is fine.
+CREATE TABLE p (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO p (v) VALUES (STRING_TO_VECTOR('[1,0,0,0]')), (STRING_TO_VECTOR('[0,1,0,0]')),
+(STRING_TO_VECTOR('[0,0,1,0]')), (STRING_TO_VECTOR('[0,0,0,1]'));
+SELECT id FROM p ORDER BY id;
+id
+1
+2
+3
+4
+EXPLAIN SELECT id FROM p ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	p	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`p`.`id` AS `id` from `test`.`p` order by distance(`test`.`p`.`v`,to_vector('[0,0,1,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM p ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+DROP TABLE p;
+# g. Non-integer primary keys.
+CREATE TABLE p (id VARCHAR(20) PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id BINARY(16) PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id DECIMAL(20,0) PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+CREATE TABLE p (id DATETIME PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+# Changing the PK of an existing vector table.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, id2 BIGINT UNSIGNED NOT NULL,
+v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, 101, STRING_TO_VECTOR('[1,0,0,0]')), (2, 102, STRING_TO_VECTOR('[0,1,0,0]')),
+(3, 103, STRING_TO_VECTOR('[0,0,1,0]')), (4, 104, STRING_TO_VECTOR('[0,0,0,1]'));
+ALTER TABLE t1 DROP PRIMARY KEY;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+ALTER TABLE t1 CHANGE id id INT UNSIGNED;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+ALTER TABLE t1 CHANGE id id BIGINT;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on tables lacking a BIGINT UNSIGNED single column primary key'
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `id2` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+#    Moving the PK to another BIGINT UNSIGNED column in one statement works.
+ALTER TABLE t1 DROP PRIMARY KEY, ADD PRIMARY KEY (id2);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `id2` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id2`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT id2 FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id2
+103
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\_vec\_hnsw\_%';
+aux_tables
+0

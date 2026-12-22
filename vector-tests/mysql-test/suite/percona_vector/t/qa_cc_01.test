@@ -1,0 +1,72 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # CC-01: concurrent inserts of near (clustered) vectors.
+--echo # 8, 16 and 32 sessions (64 in the stress runs), 20k+ rows in total:
+--echo # every commit succeeds with zero deadlocks; one node per committed row.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+DELIMITER |;
+CREATE PROCEDURE ins(IN w INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE n INT DEFAULT 700;
+  WHILE i < n DO
+    INSERT INTO t1 VALUES (w * 100000 + i,
+      STRING_TO_VECTOR(CONCAT('[', 10 + i / 10000, ',', 10 + w / 1000, ',10,10]')));
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+--let $vq_deadlocks_before = `SELECT COUNT FROM information_schema.innodb_metrics WHERE NAME = 'lock_deadlocks'`
+--let $vq_n_n = 3
+while ($vq_n_n)
+{
+  if ($vq_n_n == 3)
+  {
+    --let $vq_par_n = 8
+  }
+  if ($vq_n_n == 2)
+  {
+    --let $vq_par_n = 16
+  }
+  if ($vq_n_n == 1)
+  {
+    --let $vq_par_n = 32
+  }
+  TRUNCATE TABLE t1;
+  --let $vq_par_call = CALL ins
+  --source ../include/qa_parallel.inc
+  --echo # $vq_par_n sessions
+  eval SELECT COUNT(*) = $vq_par_n * 700 AS all_rows_committed FROM t1;
+  --source ../include/qa_invariant.inc
+  --dec $vq_n_n
+}
+--let $vq_deadlocks_after = `SELECT COUNT FROM information_schema.innodb_metrics WHERE NAME = 'lock_deadlocks'`
+--let $vq_d = `SELECT $vq_deadlocks_after - $vq_deadlocks_before`
+--echo deadlocks: $vq_d
+--echo # Rows are findable: each worker's first row (expected 32).
+SELECT COUNT(*) AS found FROM t1 a
+ WHERE a.id % 100000 = 0 AND a.id = (SELECT b.id FROM t1 b ORDER BY DISTANCE(b.v, a.v, 'EUCLIDEAN'), b.id LIMIT 1);
+--source ../include/qa_verify.inc
+DROP PROCEDURE ins;
+DROP TABLE t1;

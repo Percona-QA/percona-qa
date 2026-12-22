@@ -1,0 +1,90 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-04: parameter and metric refusals (updated for PS-11612, PS-11618).
+--echo #
+--error ER_INDEX_TYPE_NOT_SUPPORTED
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE no_such_type);
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (bogus = 1));
+--echo # ef_construction is settable since PS-11612 (1..4096); bounds are in
+--echo # qa_ps11612. max_elements is still refused.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (ef_construction = 400));
+SHOW CREATE TABLE tp;
+DROP TABLE tp;
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (max_elements = 5));
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER_VALUE
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = nosuchmetric));
+
+--echo # EUCLIDEAN and COSINE can be built (COSINE since PS-11618); other
+--echo # metrics are refused.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = cosine));
+SHOW CREATE TABLE tp;
+DROP TABLE tp;
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = dot));
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = manhattan));
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = euclidean_squared));
+
+--echo # Keys, the type token and the metric value are case-insensitive.
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = Euclidean));
+DROP TABLE tp;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE HNSW (METRIC = EUCLIDEAN));
+DROP TABLE tp;
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE Hnsw (m = 6, metric = euclidean));
+SHOW CREATE TABLE tp;
+DROP TABLE tp;
+
+--echo # The same through ALTER and CREATE VECTOR INDEX.
+CREATE TABLE t0 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (metric = cosine);
+ALTER TABLE t0 DROP INDEX vk;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE t0 ADD VECTOR INDEX vk (v) TYPE hnsw (metric = dot);
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (ef_construction = 400);
+ALTER TABLE t0 DROP INDEX vk;
+--error ER_ILLEGAL_INDEX_CONSTRUCTION_PARAMETER
+CREATE VECTOR INDEX vk ON t0 (v) TYPE hnsw (ef_runtime = 10);
+--error ER_INDEX_TYPE_NOT_SUPPORTED
+CREATE VECTOR INDEX vk ON t0 (v) TYPE no_such_type;
+DROP TABLE t0;
+
+--echo # A repeated option is refused (PS-11588, fixed), whatever its case,
+--echo # in CREATE TABLE, CREATE INDEX and ALTER TABLE ... ADD.
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (M = 8, M = 16));
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (m = 16, M = 8));
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (m = 8, M = 16));
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (metric = cosine, metric = euclidean));
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw (ef_construction = 100, EF_CONSTRUCTION = 100));
+CREATE TABLE tp (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+CREATE VECTOR INDEX vk ON tp (v) TYPE hnsw (M = 8, m = 8);
+--error ER_DUPLICATE_INDEX_CONSTRUCTION_PARAMETER
+ALTER TABLE tp ADD VECTOR KEY vk (v) TYPE hnsw (Metric = cosine, metric = COSINE);
+--echo # Nothing was created by the refused statements.
+SHOW CREATE TABLE tp;
+DROP TABLE tp;
+

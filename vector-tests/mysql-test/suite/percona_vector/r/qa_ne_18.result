@@ -1,0 +1,201 @@
+#
+# NE-18: non-InnoDB engines.
+# A vector key on MyISAM, MEMORY, ARCHIVE, CSV, BLACKHOLE: "The used
+# table type doesn't support vector indexes". MyRocks is covered by
+# qa_ne_18_rocksdb. Any build.
+#
+# ---- ENGINE=MyISAM ----
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=MyISAM;
+Got one of the listed errors
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL) ENGINE=MyISAM;
+# got:  (0)
+ALTER TABLE te ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+CREATE VECTOR INDEX vk ON te (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+INSERT INTO te VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+# got:  (0)
+SELECT COUNT(*) FROM te;
+COUNT(*)
+1
+DROP TABLE te;
+# Converting an InnoDB vector table to MyISAM is refused.
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB;
+ALTER TABLE ti ENGINE=MyISAM;
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SHOW CREATE TABLE ti;
+Table	Create Table
+ti	CREATE TABLE `ti` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE ti;
+# default_storage_engine = MyISAM and no ENGINE clause.
+SET SESSION default_storage_engine = MyISAM;
+CREATE TABLE td (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SET SESSION default_storage_engine = DEFAULT;
+# ---- ENGINE=MEMORY ----
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=MEMORY;
+Got one of the listed errors
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL) ENGINE=MEMORY;
+# got:  (0)
+ALTER TABLE te ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+CREATE VECTOR INDEX vk ON te (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+INSERT INTO te VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+# got:  (0)
+SELECT COUNT(*) FROM te;
+COUNT(*)
+1
+DROP TABLE te;
+# Converting an InnoDB vector table to MEMORY is refused.
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB;
+ALTER TABLE ti ENGINE=MEMORY;
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SHOW CREATE TABLE ti;
+Table	Create Table
+ti	CREATE TABLE `ti` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE ti;
+# default_storage_engine = MEMORY and no ENGINE clause.
+SET SESSION default_storage_engine = MEMORY;
+CREATE TABLE td (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SET SESSION default_storage_engine = DEFAULT;
+# ---- ENGINE=ARCHIVE ----
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=ARCHIVE;
+Got one of the listed errors
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL) ENGINE=ARCHIVE;
+# got: ER_GET_ERRNO (1030)
+# Converting an InnoDB vector table to ARCHIVE is refused.
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB;
+ALTER TABLE ti ENGINE=ARCHIVE;
+Got one of the listed errors
+# got: ER_TOO_MANY_KEYS (1069)
+SHOW CREATE TABLE ti;
+Table	Create Table
+ti	CREATE TABLE `ti` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE ti;
+# default_storage_engine = ARCHIVE and no ENGINE clause.
+SET SESSION default_storage_engine = ARCHIVE;
+CREATE TABLE td (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_TOO_MANY_KEYS (1069)
+SET SESSION default_storage_engine = DEFAULT;
+# ---- ENGINE=CSV ----
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=CSV;
+Got one of the listed errors
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL) ENGINE=CSV;
+# got: ER_TOO_MANY_KEYS (1069)
+# Converting an InnoDB vector table to CSV is refused.
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB;
+ALTER TABLE ti ENGINE=CSV;
+Got one of the listed errors
+# got: ER_TOO_MANY_KEYS (1069)
+SHOW CREATE TABLE ti;
+Table	Create Table
+ti	CREATE TABLE `ti` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE ti;
+# default_storage_engine = CSV and no ENGINE clause.
+SET SESSION default_storage_engine = CSV;
+CREATE TABLE td (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_TOO_MANY_KEYS (1069)
+SET SESSION default_storage_engine = DEFAULT;
+# ---- ENGINE=BLACKHOLE ----
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=BLACKHOLE;
+Got one of the listed errors
+CREATE TABLE te (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL) ENGINE=BLACKHOLE;
+# got:  (0)
+ALTER TABLE te ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+CREATE VECTOR INDEX vk ON te (v) TYPE hnsw (M = 8);
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+INSERT INTO te VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+# got:  (0)
+SELECT COUNT(*) FROM te;
+COUNT(*)
+0
+DROP TABLE te;
+# Converting an InnoDB vector table to BLACKHOLE is refused.
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB;
+ALTER TABLE ti ENGINE=BLACKHOLE;
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SHOW CREATE TABLE ti;
+Table	Create Table
+ti	CREATE TABLE `ti` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE ti;
+# default_storage_engine = BLACKHOLE and no ENGINE clause.
+SET SESSION default_storage_engine = BLACKHOLE;
+CREATE TABLE td (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_TABLE_CANT_HANDLE_INDEX (7035)
+SET SESSION default_storage_engine = DEFAULT;
+# Temporary tables (InnoDB and the TempTable engine) are refused too (DDL-05 h).
+CREATE TEMPORARY TABLE tt (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+Got one of the listed errors
+# got: ER_NOT_SUPPORTED_YET (1235)
+# Implicit internal temporary tables built from a vector table work.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1), (2, STRING_TO_VECTOR('[2,0,0,0]'), 1),
+(3, STRING_TO_VECTOR('[3,0,0,0]'), 2);
+SELECT g, COUNT(*) FROM t1 GROUP BY g ORDER BY g;
+g	COUNT(*)
+1	2
+2	1
+SELECT DISTINCT g FROM t1 ORDER BY g;
+g
+1
+2
+DROP TABLE t1;

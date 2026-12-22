@@ -1,0 +1,104 @@
+#
+# RD-09: ANN inside subqueries and derived tables.
+# The index is used only where the query-block shape holds; results
+# equal the exact path. Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, tag VARCHAR(10));
+ANALYZE TABLE t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+test.t2	analyze	status	OK
+# Derived table.
+EXPLAIN SELECT * FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+2	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `d`.`id` AS `id` from (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[20,0,0,0]'),'EUCLIDEAN') limit 3) `d`
+SELECT * FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d ORDER BY id;
+id
+19
+20
+21
+# Derived table joined back.
+EXPLAIN SELECT t2.tag FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d JOIN t2 USING (id);
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+1	PRIMARY	t2	NULL	eq_ref	PRIMARY	PRIMARY	8	d.id	#	#	NULL
+2	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`tag` AS `tag` from (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[20,0,0,0]'),'EUCLIDEAN') limit 3) `d` join `test`.`t2` where (`test`.`t2`.`id` = `d`.`id`)
+SELECT t2.tag FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d JOIN t2 USING (id) ORDER BY t2.tag;
+tag
+t19
+t20
+t21
+# IN subquery (LIMIT in IN needs a derived wrapper).
+EXPLAIN SELECT tag FROM t2 WHERE id IN (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50.3,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d);
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<subquery2>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+1	PRIMARY	t2	NULL	eq_ref	PRIMARY	PRIMARY	8	<subquery2>.id	#	#	NULL
+2	MATERIALIZED	<derived3>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+3	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`tag` AS `tag` from `test`.`t2` semi join ((/* select#3 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[50.3,0,0,0]'),'EUCLIDEAN') limit 2) `d`) where (`test`.`t2`.`id` = `<subquery2>`.`id`)
+SELECT tag FROM t2 WHERE id IN (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50.3,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d) ORDER BY tag;
+tag
+t50
+t51
+# Scalar subquery in the select list.
+SELECT (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[70,0,0,0]'), 'EUCLIDEAN') LIMIT 1) AS nearest;
+nearest
+70
+# Correlated: nearest row to each t2 row's own vector (exact path).
+EXPLAIN SELECT t2.id, (SELECT t1.id FROM t1 WHERE t1.id <> t2.id ORDER BY DISTANCE(t1.v, (SELECT v FROM t1 x WHERE x.id = t2.id), 'EUCLIDEAN') LIMIT 1) AS nn FROM t2 WHERE t2.id <= 3;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	t2	NULL	range	PRIMARY	PRIMARY	8	NULL	#	#	Using where; Using index
+2	DEPENDENT SUBQUERY	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using where; Using temporary; Using filesort
+3	DEPENDENT SUBQUERY	x	NULL	eq_ref	PRIMARY	PRIMARY	8	test.t2.id	#	#	NULL
+Warnings:
+Note	1276	Field or reference 'test.t2.id' of SELECT #2 was resolved in SELECT #1
+Note	1276	Field or reference 'test.t2.id' of SELECT #3 was resolved in SELECT #1
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id`,(/* select#2 */ select `test`.`t1`.`id` from `test`.`t1` where (`test`.`t1`.`id` <> `test`.`t2`.`id`) order by distance(`test`.`t1`.`v`,(/* select#3 */ select `test`.`x`.`v` from `test`.`t1` `x` where (`test`.`x`.`id` = `test`.`t2`.`id`)),'EUCLIDEAN') limit 1) AS `nn` from `test`.`t2` where (`test`.`t2`.`id` <= 3)
+SELECT t2.id, (SELECT t1.id FROM t1 WHERE t1.id <> t2.id ORDER BY DISTANCE(t1.v, (SELECT v FROM t1 x WHERE x.id = t2.id), 'EUCLIDEAN'), t1.id LIMIT 1) AS nn FROM t2 WHERE t2.id <= 3;
+id	nn
+1	2
+2	1
+3	2
+# CTE.
+WITH nn AS (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3)
+SELECT id FROM nn ORDER BY id;
+id
+29
+30
+31
+EXPLAIN WITH nn AS (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3) SELECT id FROM nn;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+2	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	with `nn` as (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[30,0,0,0]'),'EUCLIDEAN') limit 3) /* select#1 */ select `nn`.`id` AS `id` from `nn`
+# Derived without LIMIT is merged: no index (ORDER BY is dropped).
+EXPLAIN SELECT id FROM (SELECT id, v FROM t1) d ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[30,0,0,0]'),'EUCLIDEAN') limit 3
+SELECT id FROM (SELECT id, v FROM t1) d ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+29
+30
+31
+# EXISTS with an ANN inner block.
+SELECT COUNT(*) FROM t2 WHERE EXISTS (SELECT 1 FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d WHERE d.id = t2.id);
+COUNT(*)
+3
+# Exact-path equivalents.
+SELECT id FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d ORDER BY id;
+id
+19
+20
+21
+DROP TABLE t1, t2;

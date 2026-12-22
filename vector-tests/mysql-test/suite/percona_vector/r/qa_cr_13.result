@@ -1,0 +1,94 @@
+#
+# CR-13: undo / purge interaction.
+# A long-running REPEATABLE READ reader; many updates and deletes; purge
+# runs; crash; restart. The reader sees pre-delete rows until it ends.
+# After restart purged rows are never returned.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+500
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+100
+101
+99
+DELETE FROM t1 WHERE id BETWEEN 90 AND 110;
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 10000, ',0,0,0]')) WHERE id BETWEEN 200 AND 300;
+UPDATE t1 SET id = id + 5000 WHERE id BETWEEN 400 AND 420;
+# Purge cannot remove what the reader still needs.
+SET GLOBAL innodb_purge_run_now = ON;
+# The reader's snapshot: deleted rows are still visible to it by PK...
+SELECT COUNT(*) FROM t1 WHERE id BETWEEN 90 AND 110;
+COUNT(*)
+21
+# ... and through the index (spec section 16: every returned row is
+# visible to the snapshot; with DELETE only, the set does not change).
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+100
+101
+99
+# REVIEW: after UPDATEs a pre-existing row may drop out for this
+# snapshot (spec section 16); record the result.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+249
+250
+251
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[410,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+409
+410
+411
+COMMIT;
+SET GLOBAL innodb_purge_run_now = ON;
+# Purged: never returned.
+# LIMIT 2: rows 88 and 112 tie for third place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+111
+89
+# Crash with a fresh reader open and new deletes pending purge.
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+479
+DELETE FROM t1 WHERE id BETWEEN 1 AND 50;
+SET GLOBAL innodb_purge_stop_now = ON;
+UPDATE t1 SET v = STRING_TO_VECTOR('[-1,-1,-1,-1]') WHERE id = 60;
+# Kill and restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+51
+60
+52
+# LIMIT 2: rows 88 and 112 tie for third place.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+111
+89
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1,-1,-1,-1]'), 'EUCLIDEAN') LIMIT 1;
+id
+60
+SET GLOBAL innodb_purge_run_now = ON;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+51
+60
+52
+invariant_ok rows=429
+# v8: purge frees old versions of aux rows (NE-13); the aux verify stays clean.
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=623 distinct_ids=623 distinct_base_pks=521 dup_ids=0 dup_base_pks=102 labels_contiguous_from_1=1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

@@ -1,0 +1,77 @@
+#
+# DML-10 (disputed): DELETE.
+# The row is never returned. Spec F6: the node is removed. Design section
+# 9: the aux count is unchanged (the node stays, skipped by the label
+# check). The node count is recorded for review.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DELETE FROM t1 WHERE id = 50;
+# REVIEW: nodes=100 (design) or nodes=99 (spec F6).
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Its exact vector no longer returns it.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+49
+51
+SELECT COUNT(*) AS deleted_row_returned FROM
+(SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 50) d
+WHERE id = 50;
+deleted_row_returned
+0
+# LIMIT is still filled from the remaining rows.
+SELECT COUNT(*) FROM
+(SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 10) d;
+COUNT(*)
+10
+# Delete a range, then everything near the entry point.
+DELETE FROM t1 WHERE id BETWEEN 1 AND 40;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+41
+42
+43
+ann_vs_exact q=[20,0,0,0] k=5 top1_match=1 ann=[41,42,43,44,45] exact=[41,42,43,44,45]
+# DELETE ... ORDER BY DISTANCE ... LIMIT (a DML using the ordering).
+DELETE FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT MAX(id) FROM t1;
+MAX(id)
+98
+# Delete inside a transaction, read in the same transaction.
+BEGIN;
+DELETE FROM t1 WHERE id = 60;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[60.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+61
+ROLLBACK;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[60.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+60
+# Delete everything: an index whose every node is dead.
+DELETE FROM t1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[60.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=100 distinct_ids=100 distinct_base_pks=100 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# New rows after that are found.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[503,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+503
+# After purge and a restart the deleted rows still never come back.
+SET GLOBAL innodb_purge_run_now = ON;
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+500
+501
+502
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=110 distinct_ids=110 distinct_base_pks=110 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DROP TABLE t1;

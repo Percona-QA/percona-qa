@@ -1,0 +1,74 @@
+#
+# CC-14 (v8): a snapshot older than the vector index.
+# con1: START TRANSACTION WITH CONSISTENT SNAPSHOT. con2: DELETE a row,
+# then ADD / replace the vector index. con1: ANN query - refused with
+# ER_TABLE_DEF_CHANGED (v7 silently left the deleted row out); with
+# IGNORE INDEX (vk) it still returns the snapshot's rows.
+#
+CREATE TABLE t (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT);
+INSERT INTO t VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1), (2, STRING_TO_VECTOR('[2,0,0,0]'), 2),
+(3, STRING_TO_VECTOR('[30,0,0,0]'), 3), (4, STRING_TO_VECTOR('[40,0,0,0]'), 4),
+(5, STRING_TO_VECTOR('[50,0,0,0]'), 5), (6, STRING_TO_VECTOR('[60,0,0,0]'), 6),
+(7, STRING_TO_VECTOR('[70,0,0,0]'), 7), (8, STRING_TO_VECTOR('[80,0,0,0]'), 8);
+ANALYZE TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	analyze	status	OK
+# ---- first ADD after the snapshot ----
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+DELETE FROM t WHERE id = 1;
+ALTER TABLE t ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+ERROR HY000: Table definition has changed, please retry transaction
+# The first ADD rebuilt the table, so the exact path is refused too
+# (upstream behaviour for any rebuild newer than the snapshot).
+SELECT id FROM t IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+# got: ER_TABLE_DEF_CHANGED (1412)
+SELECT id FROM t ORDER BY id;
+# got: ER_TABLE_DEF_CHANGED (1412)
+COMMIT;
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+2
+3
+# ---- replacing the index after the snapshot ----
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+DELETE FROM t WHERE id = 2;
+ALTER TABLE t DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+ERROR HY000: Table definition has changed, please retry transaction
+SELECT id FROM t IGNORE INDEX (vk2) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+2
+3
+SELECT id FROM t IGNORE INDEX (vk2) ORDER BY id;
+id
+2
+3
+4
+5
+6
+7
+8
+COMMIT;
+# ---- the same with a snapshot opened by a first read ----
+# (of another table: a read of t would hold t's metadata lock until
+# COMMIT and the ALTER below would wait for it)
+CREATE TABLE t_other (id INT PRIMARY KEY);
+INSERT INTO t_other VALUES (1);
+BEGIN;
+SELECT COUNT(*) FROM t_other;
+COUNT(*)
+1
+DELETE FROM t WHERE id = 3;
+ALTER TABLE t DROP KEY vk2, ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+ERROR HY000: Table definition has changed, please retry transaction
+ROLLBACK;
+# A snapshot taken after the ALTER uses the index normally.
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT id FROM t ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+4
+5
+COMMIT;
+DROP TABLE t, t_other;

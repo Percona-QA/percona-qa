@@ -1,0 +1,54 @@
+#
+# CR-06 (F3): the spec section 18 recipe.
+# innodb_flush_log_at_trx_commit=1; insert a row; after COMMIT returns,
+# kill -9; restart. COUNT(*) includes the row, ANN top-1 for its vector
+# returns it, EXPLAIN shows vector_ann, aux count = rows.
+#
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# Enough rows for the vector path; then the one row under test.
+SET GLOBAL innodb_log_checkpoint_now = ON;
+INSERT INTO t1 VALUES (777, STRING_TO_VECTOR('[3.3,4.4,5.5,6.6]'));
+# Kill and restart
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+21
+SELECT COUNT(*) FROM t1 WHERE id = 777;
+COUNT(*)
+1
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3.3,4.4,5.5,6.6]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[3.3,4.4,5.5,6.6]'),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3.3,4.4,5.5,6.6]'), 'EUCLIDEAN') LIMIT 1;
+id
+777
+# Aux count equals the row count.
+invariant_ok rows=21
+# The same for an UPDATE and a PK change committed right before the kill.
+UPDATE t1 SET v = STRING_TO_VECTOR('[-1,-1,-1,-1]') WHERE id = 5;
+UPDATE t1 SET id = 7000 WHERE id = 7;
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+# Kill and restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-1,-1,-1,-1]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7000
+# A multi-statement transaction committed right before the kill.
+SET GLOBAL innodb_flush_log_at_trx_commit = 1;
+BEGIN;
+INSERT INTO t1 VALUES (800, STRING_TO_VECTOR('[800,0,0,0]'));
+INSERT INTO t1 VALUES (801, STRING_TO_VECTOR('[801,0,0,0]'));
+COMMIT;
+# Kill and restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[801,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+801
+800
+invariant_ok rows=23
+# (The global setting is not persisted: the restarts reset it.)
+DROP TABLE t1;

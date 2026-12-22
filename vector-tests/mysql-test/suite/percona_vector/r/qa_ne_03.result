@@ -1,0 +1,123 @@
+#
+# NE-03: memory cap during ADD VECTOR INDEX (COPY and INPLACE).
+# The ALTER fails, the index is not created, no aux is left behind. v8
+# parallel build: exactly one ER_CAPACITY_EXCEEDED condition, no generic
+# "check ulimit" error.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL);
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 65536;
+# ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+ERROR HY000: Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3170	Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(8) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+5
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+ERROR HY000: Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3170	Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+Error	1041	Out of memory; check if mysqld or some other process uses all available memory; if not, you may have to use 'ulimit' to allow mysqld to use more memory or you can add more swap space
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(8) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+5
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8)
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR HY000: Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3170	Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(8) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+5
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8)
+CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8);
+ERROR HY000: Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3170	Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(8) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+5
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+# Parallel build: more threads, still one condition.
+SET SESSION innodb_parallel_read_threads = 8;
+SET SESSION innodb_ddl_threads = 8;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+ERROR HY000: Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3170	Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SET SESSION innodb_parallel_read_threads = DEFAULT;
+SET SESSION innodb_ddl_threads = DEFAULT;
+# Replacing an existing index under the cap keeps the old one.
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+# The build is parallel, so which row gets which label varies: compare
+# the label -> row pairs before and after the refused replace.
+vec_aux_dump: count=3001 max_id=3000
+SET GLOBAL innodb_hnsw_max_memory = 65536;
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+ERROR HY000: Memory capacity of 65536 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(8) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+vec_aux_dump: count=3001 max_id=3000
+label_pk_pairs_unchanged: 1
+# The table is unchanged and the build now succeeds.
+table_unchanged: 1
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk2 (v) TYPE hnsw (M = 16);
+invariant_ok rows=3000
+# The error log has no "ulimit" message.
+include/assert_grep.inc [No generic out-of-memory / ulimit error]
+DROP TABLE t1;

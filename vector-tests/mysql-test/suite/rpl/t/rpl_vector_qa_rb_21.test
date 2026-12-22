@@ -1,0 +1,126 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-21 (new): a rebuild that fits on the source but not on the replica.
+--echo # Each server checks a rebuild against its own innodb_hnsw_max_memory
+--echo # and its own loaded graph (NE-22). Both servers get the same limit,
+--echo # 1.5 L (L = the graph's memory); the source has just restarted (graph
+--echo # not loaded, a rebuild needs about 1 L), the replica serves searches
+--echo # (graph loaded, a rebuild needs about 2 L). 200 vector UPDATEs before
+--echo # leave dead nodes (PS-11823), so a rebuild shows as nodes = rows.
+--echo #   (A) OPTIMIZE TABLE: OK on the source; on the replica the refusal is
+--echo #       only a result row, so replication carries on, but the replica
+--echo #       keeps the old graph (dead nodes and all) without any error;
+--echo #   (B) ALTER TABLE ... FORCE: OK on the source; the replica's applier
+--echo #       stops with ER_CAPACITY_EXCEEDED (3170), table unchanged; after
+--echo #       raising the limit and restarting the applier the replica converges.
+--echo # REVIEW (A): a silent skip on the replica. If the replica stops instead,
+--echo # the sync after OPTIMIZE times out.
+--echo #
+--source include/rpl/init_source_replica.inc
+--let $vq_mem_q = SELECT IFNULL((SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_hnsw_memory_used'), -1)
+--let $vq_m0 = `$vq_mem_q`
+if ($vq_m0 == -1)
+{
+  --skip Needs the status variable Innodb_hnsw_memory_used
+}
+--let $vq_warm = SELECT COUNT(*) FROM (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1000', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 2200) x
+--let $vq_nodes_q = SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(@@session.innodb_interpreter_output, 'nodes=', -1), ' ', 1) AS UNSIGNED)
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+--let $vq_table = t1
+--let $vq_dim = 64
+--let $vq_rows = 2000
+--source suite/percona_vector/include/qa_fill.inc
+--let $vq_dim = 4
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 0.5, REPEAT(',0', 63), ']')) WHERE id <= 200;
+--source include/rpl/sync_to_replica.inc
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-003170");
+call mtr.add_suppression("Memory capacity of [0-9]+ bytes for 'innodb_hnsw_max_memory' exceeded");
+call mtr.add_suppression("The replica coordinator and worker threads are stopped");
+call mtr.add_suppression("Worker .* failed executing transaction");
+# The source restart: the receiver reconnects.
+call mtr.add_suppression("Replica I/O for channel '': .*");
+call mtr.add_suppression("Error reconnecting to source");
+--disable_query_log
+--disable_result_log
+eval $vq_warm;
+--enable_result_log
+--let $vq_l = `$vq_mem_q`
+SET SESSION innodb_interpreter = 'vec_aux_verify test/t1';
+--let $vq_nodes_r = `$vq_nodes_q`
+--let $vq_ok = `SELECT $vq_l > 0 AND $vq_nodes_r > 2000`
+--echo replica: graph loaded, dead nodes from the UPDATEs present: $vq_ok
+--let $vq_cap = `SELECT FLOOR($vq_l * 1.5)`
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+
+--echo # The source restarts, so its graph is not loaded. The receiver is
+--echo # stopped meanwhile (a debug source takes longer than its 10 retries).
+--source include/rpl/stop_receiver.inc
+--let $rpl_server_number = 1
+--source include/rpl/restart_server.inc
+--source include/rpl/connection_replica.inc
+--source include/rpl/start_receiver.inc
+--source include/rpl/connection_source.inc
+--disable_query_log
+--let $vq_ok = `SELECT ($vq_mem_q) = 0`
+--echo source: graph not loaded: $vq_ok
+eval SET GLOBAL innodb_hnsw_max_memory = $vq_cap;
+--enable_query_log
+
+--echo # ==== (A) OPTIMIZE TABLE ====
+OPTIMIZE TABLE t1;
+--source include/rpl/sync_to_replica.inc
+--disable_query_log
+--let $vq_run = query_get_value(SHOW REPLICA STATUS, Replica_SQL_Running, 1)
+--echo replica: applier still running: $vq_run
+--let $vq_ok = `SELECT ($vq_mem_q) >= 0.9 * $vq_l`
+--echo replica: old graph still loaded: $vq_ok
+SET SESSION innodb_interpreter = 'vec_aux_verify test/t1';
+--let $vq_ok = `SELECT ($vq_nodes_q) = $vq_nodes_r`
+--echo replica: same nodes as before OPTIMIZE (not rebuilt): $vq_ok
+--enable_query_log
+
+--echo # ==== (B) ALTER TABLE ... FORCE ====
+--source include/rpl/connection_source.inc
+ALTER TABLE t1 FORCE;
+--source include/rpl/connection_replica.inc
+# 3030: with parallel workers the coordinator may report its own stop.
+--let $slave_sql_errno = 3170, 3030
+--source include/rpl/wait_for_applier_error.inc
+--disable_query_log
+SET SESSION innodb_interpreter = 'vec_aux_verify test/t1';
+--let $vq_ok = `SELECT ($vq_nodes_q) = $vq_nodes_r`
+--echo replica: table not rebuilt: $vq_ok
+--enable_query_log
+--echo # Raise the limit on the replica and restart the applier.
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--source include/rpl/start_applier.inc
+--source include/rpl/connection_source.inc
+--source include/rpl/sync_to_replica.inc
+--let $vq_tn = test/t1
+--source suite/percona_vector/include/qa_invariant.inc
+--let $diff_tables = master:t1, slave:t1
+--source include/diff_tables.inc
+--source include/rpl/connection_source.inc
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+--source suite/percona_vector/include/qa_invariant.inc
+DROP TABLE t1;
+--source include/rpl/deinit.inc

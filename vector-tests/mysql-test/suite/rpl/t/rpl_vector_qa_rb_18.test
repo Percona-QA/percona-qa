@@ -1,0 +1,132 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-18: the replica's vector index differs from the source's.
+--echo # Row events carry only base-table columns, so the replica may index
+--echo # the same table differently:
+--echo #   (a) replica index with another M (and another name, PS-11617);
+--echo #   (b) no vector index on the replica at all;
+--echo #   (c) a vector index on the replica only (the source has none).
+--echo # Source DML (insert, vector update, PK change, delete, REPLACE) must
+--echo # apply cleanly; the replica's graph follows its own definition.
+--echo # A source DDL that names the source's index (DROP INDEX vk) stops the
+--echo # applier on (a) - expected; recorded and skipped.
+--echo # The replica-side ALTERs run with sql_log_bin = 0.
+--echo #
+--source include/rpl/init_source_replica.inc
+--source include/rpl/connection_replica.inc
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-001091");
+call mtr.add_suppression("Replica: Can't DROP .*; check that column/key exists");
+call mtr.add_suppression("The replica coordinator and worker threads are stopped");
+call mtr.add_suppression("Worker .* failed executing transaction");
+call mtr.add_suppression("Replica SQL for channel '': .*Error_code: MY-007040");
+--source include/rpl/connection_source.inc
+CREATE TABLE ta (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE tb (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE tc (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT);
+--source include/rpl/sync_to_replica.inc
+SET SESSION sql_log_bin = 0;
+ALTER TABLE ta DROP INDEX vk, ADD VECTOR INDEX vk_r (v) TYPE hnsw (M = 32);
+ALTER TABLE tb DROP INDEX vk;
+ALTER TABLE tc ADD VECTOR INDEX vk_r (v) TYPE hnsw (M = 4);
+SET SESSION sql_log_bin = 1;
+SHOW CREATE TABLE ta;
+SHOW CREATE TABLE tb;
+SHOW CREATE TABLE tc;
+
+--source include/rpl/connection_source.inc
+--let $vq_t = 3
+while ($vq_t)
+{
+  if ($vq_t == 3)
+  {
+    --let $vq_tbl = ta
+  }
+  if ($vq_t == 2)
+  {
+    --let $vq_tbl = tb
+  }
+  if ($vq_t == 1)
+  {
+    --let $vq_tbl = tc
+  }
+  --disable_query_log
+  eval INSERT INTO $vq_tbl (id, v, c)
+    WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+    SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), n FROM seq;
+  --enable_query_log
+  eval UPDATE $vq_tbl SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id % 10 = 0;
+  eval UPDATE $vq_tbl SET c = -c WHERE id % 3 = 0;
+  eval UPDATE $vq_tbl SET id = id + 5000 WHERE id BETWEEN 1 AND 5;
+  eval DELETE FROM $vq_tbl WHERE id % 7 = 0;
+  eval REPLACE INTO $vq_tbl VALUES (11, STRING_TO_VECTOR('[2011,0,0,0]'), 0);
+  --dec $vq_t
+}
+--source include/rpl/sync_to_replica.inc
+--echo # Base tables identical; each replica graph matches its own definition.
+--let $diff_tables = master:ta, slave:ta
+--source include/diff_tables.inc
+--let $diff_tables = master:tb, slave:tb
+--source include/diff_tables.inc
+--let $diff_tables = master:tc, slave:tc
+--source include/diff_tables.inc
+--let $vq_allow_orphans = 1
+--echo # (a) ta, M = 32 on the replica:
+--let $vq_tn = test/ta
+--let $vq_table = ta
+--source suite/percona_vector/include/qa_invariant.inc
+--source suite/percona_vector/include/qa_all_findable.inc
+SET SESSION innodb_interpreter = 'vec_runtime_info test/ta';
+SELECT @@session.innodb_interpreter_output AS replica_ta_runtime;
+--echo # (b) tb, no index on the replica: no aux, exact path only.
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables
+ WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%';
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM tb ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM tb ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # (c) tc, index on the replica only:
+--let $vq_tn = test/tc
+--let $vq_table = tc
+--source suite/percona_vector/include/qa_invariant.inc
+--source suite/percona_vector/include/qa_all_findable.inc
+
+--echo # ---- a source DDL that names the source's index ----
+--source include/rpl/connection_source.inc
+--let $vq_gtid_before = `SELECT @@global.gtid_executed`
+ALTER TABLE ta DROP INDEX vk;
+--let $vq_failed_gtid = `SELECT GTID_SUBTRACT(@@global.gtid_executed, '$vq_gtid_before')`
+--source include/rpl/connection_replica.inc
+--let $slave_sql_errno = 1091, 7040
+--let $show_sql_error = 1
+--source include/rpl/wait_for_applier_error.inc
+--source suite/percona_vector/include/qa_rpl_skip_failed.inc
+--source include/rpl/connection_source.inc
+INSERT INTO ta VALUES (9000, STRING_TO_VECTOR('[9000,0,0,0]'), 0);
+--source include/rpl/sync_to_replica.inc
+--echo # The replica keeps its own index and keeps indexing.
+SHOW CREATE TABLE ta;
+--let $vq_tn = test/ta
+--let $vq_table = ta
+--source suite/percona_vector/include/qa_all_findable.inc
+
+--source include/rpl/connection_source.inc
+DROP TABLE ta, tb, tc;
+--source include/rpl/deinit.inc

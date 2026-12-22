@@ -1,0 +1,62 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/big_test.inc
+--echo #
+--echo # NE-08: maximum dimensions.
+--echo # VECTOR(16383) (65,532 bytes), M = 200, 1000 rows: works, memory
+--echo # accounting is correct (the cap refuses cleanly just below the need),
+--echo # and COPY and INPLACE builds complete.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16383) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 200));
+--echo # 16384 dimensions is over the type limit.
+--error ER_TOO_BIG_DISPLAYWIDTH,ER_TOO_BIG_FIELDLENGTH,ER_EXCEEDS_VECTOR_MAX_DIMENSIONS
+CREATE TABLE t_over (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(16384) NOT NULL);
+--echo # got: $mysql_errname ($mysql_errno)
+--let $vq_dim = 16383
+--let $vq_rows = 1000
+--source ../include/qa_fill.inc
+SELECT id, LENGTH(v) FROM t1 WHERE id = 1;
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--echo # Builds.
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 200), ALGORITHM=INPLACE;
+--source ../include/qa_invariant.inc
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 200), ALGORITHM=COPY;
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--echo # Memory accounting: 1000 x 65 KB of vectors do not fit in 16 MB.
+--source include/restart_mysqld.inc
+SET @saved = @@global.innodb_hnsw_max_memory;
+SET GLOBAL innodb_hnsw_max_memory = 16777216;
+SELECT COUNT(*) FROM t1;
+--disable_query_log
+SELECT v INTO @vq_q FROM t1 WHERE id = 10;
+--enable_query_log
+--error ER_CAPACITY_EXCEEDED
+SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1;
+--echo # ... but fit in 256 MB.
+SET GLOBAL innodb_hnsw_max_memory = 268435456;
+SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1;
+SET GLOBAL innodb_hnsw_max_memory = @saved;
+--let $vq_dim = 4
+DROP TABLE t1;

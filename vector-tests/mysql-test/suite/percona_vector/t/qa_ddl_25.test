@@ -1,0 +1,158 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # DDL-25: accepted syntax forms for the vector index.
+--echo # Every form below must create the same index (checked with SHOW CREATE
+--echo # TABLE and one ANN query). Any build.
+--echo #
+--let $vq_form_n = 12
+while ($vq_form_n)
+{
+  if ($vq_form_n == 12)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  }
+  if ($vq_form_n == 11)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR INDEX vk (v) TYPE hnsw (M = 8))
+  }
+  if ($vq_form_n == 10)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY (v) TYPE hnsw)
+  }
+  if ($vq_form_n == 9)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8, metric = euclidean))
+  }
+  if ($vq_form_n == 8)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (metric = EUCLIDEAN, m = 8))
+  }
+  if ($vq_form_n == 7)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT, VECTOR KEY vk (v) TYPE hnsw (M = 8), KEY kc (c))
+  }
+  if ($vq_form_n == 6)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY `vk` (`v`) TYPE hnsw (M = 8))
+  }
+  if ($vq_form_n == 5)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (v VECTOR(4) NOT NULL, id BIGINT UNSIGNED NOT NULL, PRIMARY KEY (id), VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  }
+  if ($vq_form_n == 4)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENGINE=InnoDB
+  }
+  if ($vq_form_n == 3)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR INDEX vk (v) TYPE HNSW (M = 8))
+  }
+  if ($vq_form_n == 2)
+  {
+    --let $vq_ddl = CREATE TABLE IF NOT EXISTS t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8))
+  }
+  if ($vq_form_n == 1)
+  {
+    --let $vq_ddl = CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw ( M=8 ))
+  }
+  --echo # ---- form $vq_form_n ----
+  eval $vq_ddl;
+  SHOW CREATE TABLE t1;
+  INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                                (2, STRING_TO_VECTOR('[2,0,0,0]')),
+                                (3, STRING_TO_VECTOR('[3,0,0,0]'));
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2.1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+  DROP TABLE t1;
+  --dec $vq_form_n
+}
+
+--echo # REVIEW: index options after the TYPE clause. The spec grammar does not
+--echo # list them; record whether each parses and what SHOW CREATE prints.
+--error 0,ER_PARSE_ERROR,ER_NOT_SUPPORTED_YET
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8) COMMENT 'emb');
+--echo # got: $mysql_errname ($mysql_errno)
+--error 0,ER_NO_SUCH_TABLE
+SHOW CREATE TABLE t1;
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE IF EXISTS t1;
+--error 0,ER_PARSE_ERROR,ER_NOT_SUPPORTED_YET
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8) VISIBLE);
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE IF EXISTS t1;
+--error 0,ER_PARSE_ERROR,ER_NOT_SUPPORTED_YET
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) COMMENT 'emb' TYPE hnsw (M = 8));
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE IF EXISTS t1;
+
+--echo # ---- ALTER and CREATE INDEX forms ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+ALTER TABLE t1 DROP KEY vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 ADD VECTOR INDEX (v) TYPE hnsw;
+SHOW CREATE TABLE t1;
+ALTER TABLE t1 DROP INDEX v;
+CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8);
+DROP INDEX vk ON t1;
+CREATE VECTOR INDEX vk ON test.t1 (v) TYPE hnsw (M = 8) ALGORITHM=INPLACE LOCK=SHARED;
+DROP INDEX vk ON t1 ALGORITHM=INPLACE;
+
+--echo # USING <type> after the key parts is a synonym of TYPE <type>
+--echo # (vector_index_type_clause), and is what SHOW CREATE TABLE prints.
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) USING hnsw;
+SHOW CREATE TABLE t1;
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) USING hnsw (M = 8);
+SHOW CREATE TABLE t1;
+ALTER TABLE t1 DROP INDEX vk;
+CREATE VECTOR INDEX vk ON t1 (v) USING hnsw (M = 8);
+SHOW CREATE TABLE t1;
+DROP INDEX vk ON t1;
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) USING hnsw (M = 8));
+SHOW CREATE TABLE t2;
+DROP TABLE t2;
+--echo # Keyword spellings are not a vector type name (BTREE is a keyword).
+--error ER_PARSE_ERROR
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) USING btree;
+--echo # USING before the key parts takes only BTREE/RTREE/HASH.
+--error ER_PARSE_ERROR
+ALTER TABLE t1 ADD VECTOR INDEX vk USING hnsw (v);
+--error ER_PARSE_ERROR,ER_INDEX_TYPE_NOT_SUPPORTED
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) USING BTREE TYPE hnsw);
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TABLE t1;
+
+--echo # `vector` and `hnsw` are still usable as identifiers.
+CREATE TABLE vector (id BIGINT UNSIGNED PRIMARY KEY, vector VECTOR(4) NOT NULL,
+                     hnsw INT, type INT, m INT, metric INT,
+                     VECTOR KEY vector (vector) TYPE hnsw (M = 8));
+SHOW CREATE TABLE vector;
+INSERT INTO vector VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1, 1, 1, 1),
+                          (2, STRING_TO_VECTOR('[2,0,0,0]'), 2, 2, 2, 2);
+SELECT id FROM vector ORDER BY DISTANCE(vector, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ALTER TABLE vector DROP KEY vector;
+DROP TABLE vector;
+CREATE TABLE hnsw (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                   VECTOR KEY hnsw (v) TYPE hnsw);
+DROP TABLE hnsw;

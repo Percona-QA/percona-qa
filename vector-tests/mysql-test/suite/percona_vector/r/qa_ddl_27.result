@@ -1,0 +1,174 @@
+#
+# DDL-27: row formats, default page size (16k).
+# The same body runs at 4k and 64k in qa_ddl_27_4k / _64k.
+#
+SELECT @@innodb_page_size;
+@@innodb_page_size
+16384
+# ---- ROW_FORMAT=DYNAMIC ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ROW_FORMAT=DYNAMIC;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# ---- ROW_FORMAT=COMPACT ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ROW_FORMAT=COMPACT;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Compact
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# ---- ROW_FORMAT=REDUNDANT ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ROW_FORMAT=REDUNDANT;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Redundant
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# Wide vectors: each row larger than a small page can hold inline.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(1024) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ROW_FORMAT=DYNAMIC;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=50 distinct_ids=50 distinct_base_pks=50 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# ---- ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8))
+ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Compressed
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# ---- ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8))
+ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Compressed
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=300 distinct_ids=300 distinct_base_pks=300 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# KEY_BLOCK_SIZE on the vector key itself is refused.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8) KEY_BLOCK_SIZE=8)
+ROW_FORMAT=COMPRESSED;
+ERROR 42000: This version of MySQL doesn't yet support 'KEY_BLOCK_SIZE for vector indexes'
+# ---- the aux follows ALTER ... ROW_FORMAT ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8)) ROW_FORMAT=DYNAMIC;
+vec_aux_dump: count=201 max_id=200
+ALTER TABLE t1 ROW_FORMAT=COMPACT;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Compact
+ALTER TABLE t1 ROW_FORMAT=REDUNDANT, ALGORITHM=COPY;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Redundant
+ALTER TABLE t1 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4;
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Compressed
+# BUG (v8): a table-level KEY_BLOCK_SIZE is copied into the vector
+# key's own block_size (prepare_key, sql_table.cc ~7843). Every later
+# ALTER re-creates the key from that value (mysql_prepare_alter_table
+# ~16435) and hits the "no KEY_BLOCK_SIZE on a vector index" check
+# (~7728), so the table can no longer be altered at all - not even
+# back to DYNAMIC with KEY_BLOCK_SIZE=0. When fixed, every statement
+# below succeeds.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4
+ALTER TABLE t1 ROW_FORMAT=DYNAMIC KEY_BLOCK_SIZE=0;
+ERROR 42000: This version of MySQL doesn't yet support 'KEY_BLOCK_SIZE for vector indexes'
+ALTER TABLE t1 ADD COLUMN c INT;
+# got: ER_NOT_SUPPORTED_YET (1235)
+ALTER TABLE t1 RENAME INDEX vk TO vk_r;
+# got: ER_NOT_SUPPORTED_YET (1235)
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	error	This version of MySQL doesn't yet support 'KEY_BLOCK_SIZE for vector indexes'
+test.t1	optimize	status	Operation failed
+Warnings:
+Error	1235	This version of MySQL doesn't yet support 'KEY_BLOCK_SIZE for vector indexes'
+CREATE TABLE t1_like LIKE t1;
+# got: ER_NOT_SUPPORTED_YET (1235)
+DROP TABLE IF EXISTS t1_like;
+Warnings:
+Note	1051	Unknown table 'test.t1_like'
+# Labels unchanged up to here.
+vec_aux_dump: count=201 max_id=200
+label_pk_pairs_unchanged: 1
+# Dropping the index in the same ALTER is the way out. The re-ADD
+# relabels in parallel-scan order (sometimes the same pairs, sometimes
+# not), so the comparison restarts after it.
+ALTER TABLE t1 DROP KEY vk, ROW_FORMAT=DYNAMIC KEY_BLOCK_SIZE=0;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+# Labels unchanged through the ROW_FORMAT changes (no comparison
+# after the re-ADD on compressible page sizes).
+vec_aux_dump: count=201 max_id=200
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=200 distinct_ids=200 distinct_base_pks=200 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# innodb_default_row_format applies to the aux too.
+DROP TABLE t1;
+SET GLOBAL innodb_default_row_format = COMPACT;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Compact
+SET GLOBAL innodb_default_row_format = DEFAULT;
+DROP TABLE t1;

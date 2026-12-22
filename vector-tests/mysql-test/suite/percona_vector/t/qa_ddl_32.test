@@ -1,0 +1,152 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # DDL-32: DISCARD TABLESPACE and a restart (developer request on CR-21).
+--echo # (a) DISCARD on a table with a vector index is refused (DDL-23). The
+--echo #     refusal must change nothing: base and aux .ibd files stay, the
+--echo #     tablespaces stay "normal", labels and graph unchanged, ANN works,
+--echo #     before and after a restart.
+--echo # (b) After the last DROP INDEX the aux is gone and DISCARD works. A
+--echo #     restart with the table discarded must not crash or recreate an aux;
+--echo #     ADD VECTOR INDEX stays refused until IMPORT; then the index can be
+--echo #     added and ANN works.
+--echo # (c) A discarded ordinary table next to a vector table across a restart.
+--echo #
+--let $vq_datadir = `SELECT @@datadir`
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--let $vq_exp = $MYSQL_TMP_DIR/vq_ddl32
+--mkdir $vq_exp
+--disable_query_log
+call mtr.add_suppression("Tablespace .* was discarded");
+call mtr.add_suppression("Cannot calculate statistics for table .* because the .ibd file is missing");
+call mtr.add_suppression("discarded");
+# Upstream InnoDB logs this when a discarded table is opened.
+call mtr.add_suppression("Trying to access missing tablespace");
+--enable_query_log
+
+--echo # ==== (a) DISCARD refused on a table with a vector index ====
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+--let $vq_dump_prev =
+--source ../include/qa_dump_same.inc
+--echo # Files before.
+--list_files $vq_datadir/test t1.*
+--source ../include/qa_files.inc
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE t1 DISCARD TABLESPACE;
+--echo # Under LOCK TABLES as well.
+LOCK TABLES t1 WRITE;
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE t1 DISCARD TABLESPACE;
+UNLOCK TABLES;
+--echo # Nothing changed: files, tablespace state, labels, graph.
+--list_files $vq_datadir/test t1.*
+--source ../include/qa_files.inc
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, state FROM information_schema.innodb_tablespaces
+ WHERE name = 'test/t1' OR name LIKE 'test/percona\\_vec\\_hnsw\\_%' ORDER BY name;
+--source ../include/qa_dump_same.inc
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--echo # The same after a restart.
+--source include/restart_mysqld.inc
+--list_files $vq_datadir/test t1.*
+--source ../include/qa_files.inc
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, state FROM information_schema.innodb_tablespaces
+ WHERE name = 'test/t1' OR name LIKE 'test/percona\\_vec\\_hnsw\\_%' ORDER BY name;
+CHECK TABLE t1;
+--source ../include/qa_dump_same.inc
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DELETE FROM t1 WHERE id = 100;
+
+--echo # ==== (b) DISCARD after the last DROP INDEX, then a restart ====
+ALTER TABLE t1 DROP INDEX vk;
+--echo # The aux is gone with the index.
+--source ../include/qa_files.inc
+--source ../include/qa_aux.inc
+FLUSH TABLES t1 FOR EXPORT;
+--copy_file $vq_datadir/test/t1.ibd $vq_exp/t1.ibd
+--copy_file $vq_datadir/test/t1.cfg $vq_exp/t1.cfg
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+--echo # Base .ibd removed, no aux.
+--list_files $vq_datadir/test t1.*
+--source ../include/qa_files.inc
+--error ER_TABLESPACE_DISCARDED
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--echo # Restart with the table discarded.
+--source include/restart_mysqld.inc
+SHOW CREATE TABLE t1;
+--error ER_TABLESPACE_DISCARDED
+SELECT COUNT(*) FROM t1;
+--error ER_TABLESPACE_DISCARDED
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_TABLESPACE_DISCARDED
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--echo # Still no aux, nothing half-created by the refused ADD.
+--source ../include/qa_files.inc
+--source ../include/qa_aux.inc
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, state FROM information_schema.innodb_tablespaces
+ WHERE name = 'test/t1' OR name LIKE 'test/percona\\_vec\\_hnsw\\_%' ORDER BY name;
+--echo # Listing queries do not crash.
+--disable_result_log
+SELECT * FROM information_schema.innodb_tables;
+SELECT * FROM information_schema.innodb_tablespaces;
+SELECT * FROM information_schema.innodb_datafiles;
+SHOW TABLE STATUS FROM test;
+--enable_result_log
+--echo # IMPORT, then the index comes back.
+--copy_file $vq_exp/t1.ibd $vq_datadir/test/t1.ibd
+--copy_file $vq_exp/t1.cfg $vq_datadir/test/t1.cfg
+ALTER TABLE t1 IMPORT TABLESPACE;
+--remove_file $vq_datadir/test/t1.cfg
+SELECT COUNT(*) FROM t1;
+CHECK TABLE t1;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_files.inc
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_self_top1.inc
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE t1 DISCARD TABLESPACE;
+
+--echo # ==== (c) a discarded ordinary table next to a vector table ====
+CREATE TABLE t2 (id INT PRIMARY KEY, c INT);
+INSERT INTO t2 VALUES (1, 1);
+ALTER TABLE t2 DISCARD TABLESPACE;
+--source include/restart_mysqld.inc
+--error ER_TABLESPACE_DISCARDED
+SELECT * FROM t2;
+--source ../include/qa_self_top1.inc
+--source ../include/qa_files.inc
+DROP TABLE t2;
+DROP TABLE t1;
+--source ../include/qa_no_leftovers.inc
+--remove_file $vq_exp/t1.ibd
+--remove_file $vq_exp/t1.cfg
+--rmdir $vq_exp

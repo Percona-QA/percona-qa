@@ -1,0 +1,72 @@
+#
+# CR-18: upgrade into this version.
+# Start this binary on a datadir created by the base 9.x server (no
+# vector persistence), then CREATE a vector table. Existing tables are
+# unaffected with no upgrade step (spec section 20); new vector indexes
+# work.
+#
+# Needs std_data/qa_base_datadir.zip: a zipped datadir (top
+# directory "data") made by the base server with a few tables, including
+# test.vold with a VECTOR column v and no index. It is not in the
+# repository: manual/run_upgrade_downgrade.sh (step U1) builds it.
+# The test skips without it.
+#
+# restart: --datadir=VQ_OLD/data
+# Existing tables open unchanged.
+SELECT table_schema, table_name, engine FROM information_schema.tables
+WHERE table_schema NOT IN ('mysql', 'sys', 'performance_schema', 'information_schema')
+ORDER BY table_schema, table_name;
+TABLE_SCHEMA	TABLE_NAME	ENGINE
+test	ft	InnoDB
+test	js	InnoDB
+test	part	InnoDB
+test	plain	InnoDB
+test	vold	InnoDB
+# Every user table checks OK (only non-OK lines are printed).
+# No upgrade step touched the tables (no hidden column anywhere).
+SELECT name, n_cols FROM information_schema.innodb_tables
+WHERE name LIKE 'test/%' ORDER BY name;
+name	n_cols
+test/ft	6
+test/fts_TID_IID_index_1	8
+test/fts_TID_IID_index_2	8
+test/fts_TID_IID_index_3	8
+test/fts_TID_IID_index_4	8
+test/fts_TID_IID_index_5	8
+test/fts_TID_IID_index_6	8
+test/fts_TID_being_deleted	4
+test/fts_TID_being_deleted_cache	4
+test/fts_TID_config	5
+test/fts_TID_deleted	4
+test/fts_TID_deleted_cache	4
+test/js	5
+test/part#p#p0	5
+test/part#p#p1	5
+test/part#p#p2	5
+test/part#p#p3	5
+test/plain	5
+test/vold	5
+# A new vector index on the old table (first ADD, a rebuild) and a new table.
+ALTER TABLE test.vold ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+SHOW CREATE TABLE test.vold;
+Table	Create Table
+vold	CREATE TABLE `vold` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COUNT(*) FROM test.vold;
+COUNT(*)
+1000
+CREATE TABLE test.vq_new (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO test.vq_new VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM test.vq_new ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+# restart: --datadir=VQ_OLD/data
+SELECT id FROM test.vq_new ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+# restart:

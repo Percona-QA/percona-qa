@@ -1,0 +1,85 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CC-13: XA transactions.
+--echo # XA START / END / PREPARE, crash, XA COMMIT / ROLLBACK after restart:
+--echo # an orphan node on rollback, the row returned after commit.
+--echo #
+--disable_query_log
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+--enable_query_log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+--echo # Two prepared XA transactions, one to commit and one to roll back.
+--connect (xa1, localhost, root,,)
+XA START 'x1';
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1001,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[1500,0,0,0]') WHERE id = 5;
+XA END 'x1';
+XA PREPARE 'x1';
+--connect (xa2, localhost, root,,)
+XA START 'x2';
+INSERT INTO t1 VALUES (2002, STRING_TO_VECTOR('[2002,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[2500,0,0,0]') WHERE id = 6;
+XA END 'x2';
+XA PREPARE 'x2';
+--connection default
+--source include/kill_and_restart_mysqld.inc
+--disconnect xa1
+--disconnect xa2
+--connection default
+XA RECOVER;
+--echo # Prepared rows are locked but not visible to others yet.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+XA COMMIT 'x1';
+XA ROLLBACK 'x2';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2002,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--echo # Without a crash: XA COMMIT ONE PHASE and XA ROLLBACK of an idle branch.
+XA START 'x3';
+INSERT INTO t1 VALUES (3003, STRING_TO_VECTOR('[3003,0,0,0]'));
+XA END 'x3';
+XA COMMIT 'x3' ONE PHASE;
+XA START 'x4';
+INSERT INTO t1 VALUES (4004, STRING_TO_VECTOR('[4004,0,0,0]'));
+XA END 'x4';
+XA ROLLBACK 'x4';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3500,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # Prepared, disconnected (detached), then committed from another session.
+--connect (xa5, localhost, root,,)
+XA START 'x5';
+INSERT INTO t1 VALUES (5005, STRING_TO_VECTOR('[5005,0,0,0]'));
+XA END 'x5';
+XA PREPARE 'x5';
+--disconnect xa5
+--connection default
+XA COMMIT 'x5';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5005,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_invariant.inc
+DROP TABLE t1;

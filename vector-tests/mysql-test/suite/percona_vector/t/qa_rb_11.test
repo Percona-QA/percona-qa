@@ -1,0 +1,81 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # RB-11: partial backup / transportable tablespace.
+--echo # FLUSH TABLES ... FOR EXPORT + copy, then import: refused for a table
+--echo # with a vector index (spec sections 14 and 20), documented as
+--echo # unsupported. (XtraBackup --export uses the same .cfg path and is run
+--echo # outside MTR.)
+--echo #
+--let $vq_datadir = `SELECT @@datadir`
+--let $vq_exp = $MYSQL_TMP_DIR/vq_rb11
+--mkdir $vq_exp
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+FLUSH TABLES t1 FOR EXPORT;
+SHOW WARNINGS;
+--copy_file $vq_datadir/test/t1.ibd $vq_exp/t1.ibd
+--copy_file $vq_datadir/test/t1.cfg $vq_exp/t1.cfg
+--echo # The aux .ibd is not exported (no .cfg for it).
+--list_files $vq_datadir/test *.cfg
+UNLOCK TABLES;
+
+--echo # Import into a table with the same vector index: DISCARD is refused.
+CREATE DATABASE db2;
+CREATE TABLE db2.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--error ER_NOT_ALLOWED_COMMAND
+ALTER TABLE db2.t1 DISCARD TABLESPACE;
+DROP TABLE db2.t1;
+
+--echo # Import into a table without the index: refused by the .cfg.
+CREATE TABLE db2.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE db2.t1 DISCARD TABLESPACE;
+--copy_file $vq_exp/t1.ibd $vq_datadir/db2/t1.ibd
+--copy_file $vq_exp/t1.cfg $vq_datadir/db2/t1.cfg
+--replace_regex /Index.*//
+--error ER_TABLE_SCHEMA_MISMATCH
+ALTER TABLE db2.t1 IMPORT TABLESPACE;
+DROP TABLE db2.t1;
+--remove_files_wildcard $vq_datadir/db2 t1.*
+
+--echo # Supported route: drop the index on the source, export, import, re-add.
+ALTER TABLE t1 DROP KEY vk;
+FLUSH TABLES t1 FOR EXPORT;
+--copy_file $vq_datadir/test/t1.ibd $vq_exp/t1b.ibd
+--copy_file $vq_datadir/test/t1.cfg $vq_exp/t1b.cfg
+UNLOCK TABLES;
+CREATE TABLE db2.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE db2.t1 DISCARD TABLESPACE;
+--copy_file $vq_exp/t1b.ibd $vq_datadir/db2/t1.ibd
+--copy_file $vq_exp/t1b.cfg $vq_datadir/db2/t1.cfg
+ALTER TABLE db2.t1 IMPORT TABLESPACE;
+--remove_file $vq_datadir/db2/t1.cfg
+ALTER TABLE db2.t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+--let $vq_tn = db2/t1
+--let $vq_table = db2.t1
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+DROP DATABASE db2;
+DROP TABLE t1;
+--remove_files_wildcard $vq_exp *
+--rmdir $vq_exp

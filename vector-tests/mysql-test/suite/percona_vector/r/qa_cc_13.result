@@ -1,0 +1,72 @@
+#
+# CC-13: XA transactions.
+# XA START / END / PREPARE, crash, XA COMMIT / ROLLBACK after restart:
+# an orphan node on rollback, the row returned after commit.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# Two prepared XA transactions, one to commit and one to roll back.
+XA START 'x1';
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1001,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[1500,0,0,0]') WHERE id = 5;
+XA END 'x1';
+XA PREPARE 'x1';
+XA START 'x2';
+INSERT INTO t1 VALUES (2002, STRING_TO_VECTOR('[2002,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[2500,0,0,0]') WHERE id = 6;
+XA END 'x2';
+XA PREPARE 'x2';
+# Kill and restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	2	0	x1
+1	2	0	x2
+# Prepared rows are locked but not visible to others yet.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+30
+XA COMMIT 'x1';
+XA ROLLBACK 'x2';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1001,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1001
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2002,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+6
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+invariant_ok rows=31
+# Without a crash: XA COMMIT ONE PHASE and XA ROLLBACK of an idle branch.
+XA START 'x3';
+INSERT INTO t1 VALUES (3003, STRING_TO_VECTOR('[3003,0,0,0]'));
+XA END 'x3';
+XA COMMIT 'x3' ONE PHASE;
+XA START 'x4';
+INSERT INTO t1 VALUES (4004, STRING_TO_VECTOR('[4004,0,0,0]'));
+XA END 'x4';
+XA ROLLBACK 'x4';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3500,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+3003
+5
+# Prepared, disconnected (detached), then committed from another session.
+XA START 'x5';
+INSERT INTO t1 VALUES (5005, STRING_TO_VECTOR('[5005,0,0,0]'));
+XA END 'x5';
+XA PREPARE 'x5';
+XA COMMIT 'x5';
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5005,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5005
+invariant_ok rows=33
+DROP TABLE t1;

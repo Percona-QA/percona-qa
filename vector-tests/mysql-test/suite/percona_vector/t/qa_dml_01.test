@@ -1,0 +1,53 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-01: single insert into an empty index.
+--echo # Aux gets the node row and record 0; the label is non-zero; ANN returns it.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+INSERT INTO t1 VALUES (7, STRING_TO_VECTOR('[1,2,3,4]'));
+--echo # One node, label 1 (non-zero), record 0 names it as the entry point.
+--source ../include/qa_verify.inc
+--disable_query_log
+SET SESSION innodb_interpreter = 'vec_aux_dump test/t1';
+--enable_query_log
+--replace_regex /level=[0-9]+/level=#/ /nb=[0-9,]*/nb=#/
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+--source ../include/qa_next_id.inc
+--echo # ANN returns the row (LIMIT must be below the row estimate for the
+--echo # vector path, so the plan is recorded, not asserted, on one row).
+--let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 1
+--source ../include/qa_explain.inc
+SELECT id, VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 1;
+SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[9,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Survives a restart (cold load of a one-node graph).
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_verify.inc
+--echo # Autocommit off, explicit COMMIT.
+SET autocommit = 0;
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[5,5,5,5]'));
+COMMIT;
+SET autocommit = 1;
+--source ../include/qa_invariant.inc
+DROP TABLE t1;

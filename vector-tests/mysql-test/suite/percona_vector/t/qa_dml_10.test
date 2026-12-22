@@ -1,0 +1,74 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-10 (disputed): DELETE.
+--echo # The row is never returned. Spec F6: the node is removed. Design section
+--echo # 9: the aux count is unchanged (the node stays, skipped by the label
+--echo # check). The node count is recorded for review.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+--source ../include/qa_verify.inc
+DELETE FROM t1 WHERE id = 50;
+--echo # REVIEW: nodes=100 (design) or nodes=99 (spec F6).
+--source ../include/qa_verify.inc
+--echo # Its exact vector no longer returns it.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT COUNT(*) AS deleted_row_returned FROM
+  (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 50) d
+ WHERE id = 50;
+--echo # LIMIT is still filled from the remaining rows.
+SELECT COUNT(*) FROM
+  (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 10) d;
+
+--echo # Delete a range, then everything near the entry point.
+DELETE FROM t1 WHERE id BETWEEN 1 AND 40;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--let $vq_qv = [20,0,0,0]
+--let $vq_k = 5
+--source ../include/qa_ann_vs_exact.inc
+--echo # DELETE ... ORDER BY DISTANCE ... LIMIT (a DML using the ordering).
+DELETE FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT MAX(id) FROM t1;
+--echo # Delete inside a transaction, read in the same transaction.
+BEGIN;
+DELETE FROM t1 WHERE id = 60;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[60.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ROLLBACK;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[60.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Delete everything: an index whose every node is dead.
+DELETE FROM t1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[60.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source ../include/qa_verify.inc
+--echo # New rows after that are found.
+--let $vq_start = 500
+--let $vq_rows = 10
+--source ../include/qa_fill.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[503,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # After purge and a restart the deleted rows still never come back.
+SET GLOBAL innodb_purge_run_now = ON;
+--source include/wait_innodb_all_purged.inc
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--source ../include/qa_verify.inc
+DROP TABLE t1;

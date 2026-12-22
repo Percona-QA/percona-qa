@@ -1,0 +1,86 @@
+#
+# DDL-01: CREATE TABLE with a vector key.
+# One aux table per index, hidden from user-facing catalogs; the hidden
+# label column is in the DD and InnoDB but invisible to SQL.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+# Exactly one aux table, registered in InnoDB's dictionary.
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+percona_vec_hnsw_<TID>_<IID>.ibd
+# Not in SHOW TABLES or INFORMATION_SCHEMA.TABLES.
+SHOW TABLES;
+Tables_in_test
+t1
+SELECT table_name FROM information_schema.tables
+WHERE table_schema = 'test' ORDER BY table_name;
+TABLE_NAME
+t1
+# The hidden column is invisible to every user-facing surface.
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DESCRIBE t1;
+Field	Type	Null	Key	Default	Extra
+id	bigint unsigned	NO	PRI	NULL	
+v	vector(4)	NO	MUL	NULL	
+SELECT column_name FROM information_schema.columns
+WHERE table_schema = 'test' AND table_name = 't1' ORDER BY ordinal_position;
+COLUMN_NAME
+id
+v
+SELECT percona_vec_aux_id FROM t1;
+ERROR 42S22: Unknown column 'percona_vec_aux_id' in 'field list'
+# ... but present in the DD and in InnoDB's column count (2 + 3 + 1 = 6).
+SELECT c.name, c.ordinal_position FROM mysql.columns c
+JOIN mysql.tables t ON c.table_id = t.id
+JOIN mysql.schemata s ON t.schema_id = s.id
+WHERE s.name = 'test' AND t.name = 't1'
+        AND c.name IN ('percona_vec_aux_id', 'FTS_DOC_ID')
+ORDER BY c.ordinal_position;
+name	ordinal_position
+percona_vec_aux_id	3
+SELECT n_cols FROM information_schema.innodb_tables WHERE name = 'test/t1';
+n_cols
+6
+# An empty index has no nodes and no entry point.
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=0 distinct_ids=0 distinct_base_pks=0 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# Rows go into the graph and the index answers.
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=20 distinct_ids=20 distinct_base_pks=20 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[7,0,0,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7.2,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+id
+7
+8
+6
+self_top1_within_tolerance: 1
+# Survives a restart.
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=20 distinct_ids=20 distinct_base_pks=20 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+DROP TABLE t1;
+# Nothing left behind.
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format

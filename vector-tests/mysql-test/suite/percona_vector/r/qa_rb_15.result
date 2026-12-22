@@ -1,0 +1,55 @@
+#
+# RB-15: point-in-time recovery from the binary log.
+# A vector workload (DML, index DROP/ADD, TRUNCATE) is binlogged, then an
+# "accident" deletes half the rows. The schema is dropped and the
+# binlog replayed with mysqlbinlog up to the position before the
+# accident. The recovered table must equal the pre-accident table, and
+# its graph (rebuilt by replay - the aux is never binlogged) must be
+# clean: invariant holds, every row is top-1 for its own vector.
+# Replayed with --skip-gtids so the server re-executes the events.
+#
+CREATE DATABASE pitr;
+FLUSH BINARY LOGS;
+# ---- the workload ----
+CREATE TABLE pitr.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+UPDATE pitr.t1 SET c = id;
+UPDATE pitr.t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id % 10 = 0;
+DELETE FROM pitr.t1 WHERE id % 7 = 0;
+ALTER TABLE pitr.t1 DROP INDEX vk;
+INSERT INTO pitr.t1 VALUES (500, STRING_TO_VECTOR('[500,0,0,0]'), 500);
+ALTER TABLE pitr.t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 16);
+INSERT INTO pitr.t1 VALUES (501, STRING_TO_VECTOR('[501,0,0,0]'), 501);
+CREATE TABLE pitr.t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk2 (v) TYPE hnsw (M = 8));
+INSERT INTO pitr.t2 SELECT id, v FROM pitr.t1;
+TRUNCATE TABLE pitr.t2;
+INSERT INTO pitr.t2 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# ---- the accident ----
+DELETE FROM pitr.t1 WHERE id % 2 = 0;
+UPDATE pitr.t2 SET v = STRING_TO_VECTOR('[9,9,9,9]');
+FLUSH BINARY LOGS;
+# ---- recovery: drop, replay up to the position before the accident ----
+DROP DATABASE pitr;
+CREATE DATABASE pitr;
+# ---- checks ----
+SHOW CREATE TABLE pitr.t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+t1_equals_pre_accident: 1
+t2_equals_pre_accident: 1
+t1_row_count_matches: 1
+invariant_ok rows=260
+unfindable_rows_within_tolerance: 1
+invariant_ok rows=2
+unfindable_rows_within_tolerance: 1
+# After a restart (graph loaded from the replayed aux).
+# restart
+unfindable_rows_within_tolerance: 1
+DROP DATABASE pitr;

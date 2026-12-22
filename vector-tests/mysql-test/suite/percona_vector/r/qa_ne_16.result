@@ -1,0 +1,82 @@
+#
+# NE-16: privilege checks.
+# A user with SELECT only runs ANN; users without privileges are refused
+# by the base table's rules. Only base-table privileges matter; the aux
+# is never exposed.
+#
+# In its own schema: MTR's bootstrap grants every user rights on test.*.
+CREATE DATABASE privdb;
+USE privdb;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, secret INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+privdb.t1	analyze	status	OK
+CREATE USER reader@localhost, colreader@localhost, nobody@localhost, writer@localhost, ddl@localhost;
+GRANT SELECT ON privdb.t1 TO reader@localhost;
+GRANT SELECT (id, v) ON privdb.t1 TO colreader@localhost;
+GRANT SELECT, INSERT, UPDATE, DELETE ON privdb.t1 TO writer@localhost;
+GRANT ALTER, INDEX, SELECT, CREATE, DROP, INSERT ON privdb.* TO ddl@localhost;
+GRANT USAGE ON *.* TO nobody@localhost;
+# Wildcard grants on the schema do not reveal the aux either.
+GRANT SELECT ON privdb.* TO nobody@localhost;
+REVOKE SELECT ON privdb.* FROM nobody@localhost;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `privdb`.`t1`.`id` AS `id` from `privdb`.`t1` order by distance(`privdb`.`t1`.`v`,to_vector('[5,0,0,0]'),'EUCLIDEAN') limit 1
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'), 0);
+ERROR 42000: INSERT command denied to user 'reader'@'localhost' for table 't1'
+ALTER TABLE t1 DROP INDEX vk;
+ERROR 42000: ALTER command denied to user 'reader'@'localhost' for table 't1'
+SELECT * FROM `percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_TABLEACCESS_DENIED_ERROR (1142)
+SHOW TABLES;
+Tables_in_privdb
+t1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT secret FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ERROR 42000: SELECT command denied to user 'colreader'@'localhost' for column 'secret' in table 't1'
+SELECT percona_vec_aux_id FROM t1;
+Got one of the listed errors
+# got: ER_COLUMNACCESS_DENIED_ERROR (1143)
+SELECT id FROM privdb.t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ERROR 42000: SELECT command denied to user 'nobody'@'localhost' for table 't1'
+SELECT * FROM privdb.`percona_vec_hnsw_<AUX>`;
+Got one of the listed errors
+# got: ER_TABLEACCESS_DENIED_ERROR (1142)
+SHOW TABLES FROM privdb;
+ERROR 42000: Access denied for user 'nobody'@'localhost' to database 'privdb'
+# INNODB_TABLES needs PROCESS, so the aux name cannot be found there either.
+SELECT COUNT(*) FROM information_schema.innodb_tables WHERE name LIKE 'privdb/%';
+ERROR 42000: Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'), 0);
+UPDATE t1 SET v = STRING_TO_VECTOR('[200,0,0,0]') WHERE id = 100;
+DELETE FROM t1 WHERE id = 1;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[200,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+100
+TRUNCATE TABLE t1;
+ERROR 42000: DROP command denied to user 'writer'@'localhost' for table 't1'
+ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 12);
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+DROP TABLE t2;
+# Definer-rights routine: a user with only EXECUTE runs an ANN query.
+CREATE PROCEDURE nearest(IN q VARCHAR(100)) SQL SECURITY DEFINER
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(q), 'EUCLIDEAN') LIMIT 1;
+GRANT EXECUTE ON PROCEDURE privdb.nearest TO nobody@localhost;
+CALL privdb.nearest('[7,0,0,0]');
+id
+7
+DROP PROCEDURE nearest;
+DROP USER reader@localhost, colreader@localhost, nobody@localhost, writer@localhost, ddl@localhost;
+DROP TABLE t1;
+USE test;
+DROP DATABASE privdb;

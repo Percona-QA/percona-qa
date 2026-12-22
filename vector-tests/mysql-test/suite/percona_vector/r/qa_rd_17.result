@@ -1,0 +1,90 @@
+#
+# RD-17 (v8): HANDLER READ on the vector key.
+# Every read mode through the vector key: ER_NOT_SUPPORTED_YET. PRIMARY
+# works as usual. Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT, KEY kc (c),
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 10), (2, STRING_TO_VECTOR('[2,0,0,0]'), 20),
+(3, STRING_TO_VECTOR('[3,0,0,0]'), 30);
+HANDLER t1 OPEN;
+HANDLER t1 READ vk FIRST;
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER t1 READ vk NEXT;
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER t1 READ vk PREV;
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER t1 READ vk LAST;
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER t1 READ vk = (STRING_TO_VECTOR('[2,0,0,0]'));
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER t1 READ vk >= (STRING_TO_VECTOR('[2,0,0,0]'));
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER t1 READ vk FIRST WHERE c > 10 LIMIT 2;
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+# Other keys and the table scan.
+HANDLER t1 READ `PRIMARY` FIRST;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+HANDLER t1 READ `PRIMARY` NEXT;
+id	v	c
+2	0x00000040000000000000000000000000	20
+HANDLER t1 READ `PRIMARY` = (3);
+id	v	c
+3	0x00004040000000000000000000000000	30
+HANDLER t1 READ kc LAST;
+id	v	c
+3	0x00004040000000000000000000000000	30
+HANDLER t1 READ FIRST;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+HANDLER t1 READ NEXT LIMIT 5;
+id	v	c
+2	0x00000040000000000000000000000000	20
+3	0x00004040000000000000000000000000	30
+HANDLER t1 CLOSE;
+# With an alias.
+HANDLER t1 OPEN AS h;
+HANDLER h READ vk FIRST;
+ERROR 42000: This version of MySQL doesn't yet support 'HANDLER ... READ on a vector index'
+HANDLER h READ `PRIMARY` LAST;
+id	v	c
+3	0x00004040000000000000000000000000	30
+HANDLER h CLOSE;
+# A table-level DDL in the session that has the HANDLER open closes
+# it (upstream behaviour). Control first: replacing an ordinary key.
+# The ALTER runs in the HANDLER's own session. From another session it
+# waits until this one runs a statement (upstream MDL behaviour), which
+# is what hung an earlier version of this test. lock_wait_timeout
+# stops any hang from stalling the run.
+SET SESSION lock_wait_timeout = 10;
+HANDLER t1 OPEN;
+HANDLER t1 READ `PRIMARY` FIRST;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+ALTER TABLE t1 DROP KEY kc, ADD KEY kc2 (c);
+# got:  (0)
+HANDLER t1 CLOSE;
+# The same with the vector index.
+HANDLER t1 OPEN;
+HANDLER t1 READ `PRIMARY` FIRST;
+id	v	c
+1	0x0000803F000000000000000000000000	10
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8);
+# got:  (0)
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `kc2` (`c`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+HANDLER t1 READ vk2 FIRST;
+Got one of the listed errors
+# got: ER_UNKNOWN_TABLE (1109)
+HANDLER t1 CLOSE;
+SET SESSION lock_wait_timeout = DEFAULT;
+DROP TABLE t1;

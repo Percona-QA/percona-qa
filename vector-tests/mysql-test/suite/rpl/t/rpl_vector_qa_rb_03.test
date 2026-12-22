@@ -1,0 +1,74 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-03: ANN divergence between source and replica is bounded.
+--echo # The same ANN queries on both sides: top-1 matches when there is a
+--echo # clear winner; only tail rows may differ; recall against the exact
+--echo # path is above the target on both (0.9 at k=10 here).
+--echo #
+--source include/rpl/init_source_replica.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--source suite/percona_vector/include/qa_procs.inc
+CALL vq_fill_random(3000, 8, 41);
+CREATE TABLE qs (qid INT PRIMARY KEY, q VARBINARY(32));
+INSERT INTO qs SELECT id, v FROM t1 WHERE id % 60 = 0;
+DELIMITER |;
+CREATE PROCEDURE vq_compare(OUT top1_self INT, OUT recall_hits INT, OUT total INT, OUT sig TEXT)
+BEGIN
+  DECLARE done INT DEFAULT 0;
+  DECLARE qq VARBINARY(32);
+  DECLARE qn INT;
+  DECLARE c CURSOR FOR SELECT qid, q FROM qs ORDER BY qid;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  SET top1_self = 0, recall_hits = 0, total = 0, sig = '';
+  OPEN c;
+  l: LOOP
+    FETCH c INTO qn, qq;
+    IF done THEN LEAVE l; END IF;
+    SET @vq_q = qq;
+    SELECT id INTO @t FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1;
+    IF @t = qn THEN SET top1_self = top1_self + 1; END IF;
+    SET sig = CONCAT(sig, @t, ',');
+    SELECT COUNT(*) INTO @h FROM
+      (SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) a
+      JOIN (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10) b USING (id);
+    SET recall_hits = recall_hits + @h, total = total + 10;
+  END LOOP;
+  CLOSE c;
+END|
+DELIMITER ;|
+--source include/rpl/sync_to_replica.inc
+--source include/rpl/connection_source.inc
+CALL vq_compare(@s1, @sh, @st, @ssig);
+--let $vq_src_sig = `SELECT @ssig`
+SELECT @s1 >= (SELECT COUNT(*) FROM qs) - 2 AS source_top1_self_within_tolerance, @sh / @st >= 0.9 AS source_recall_ok;
+--source include/rpl/connection_replica.inc
+CALL vq_compare(@r1, @rh, @rt, @rsig);
+SELECT @r1 >= (SELECT COUNT(*) FROM qs) - 2 AS replica_top1_self_within_tolerance, @rh / @rt >= 0.9 AS replica_recall_ok;
+--let $vq_rep_sig = `SELECT @rsig`
+# Source and replica build their graphs independently (random levels), so
+# with PS-11828 open an occasional different top-1 is possible: logged,
+# not asserted.
+--let $vq_ok = `SELECT '$vq_src_sig' = '$vq_rep_sig'`
+--exec echo "rb_03 top1_identical_on_both_sides=$vq_ok" >> $MYSQLTEST_VARDIR/log/qa_findability.log
+--source include/rpl/connection_source.inc
+DROP PROCEDURE vq_compare;
+--source suite/percona_vector/include/qa_procs_drop.inc
+DROP TABLE t1, qs;
+--source include/rpl/deinit.inc

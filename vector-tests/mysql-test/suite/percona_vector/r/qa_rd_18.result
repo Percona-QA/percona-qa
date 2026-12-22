@@ -1,0 +1,94 @@
+#
+# RD-18 (v8): NULL or non-finite query vector.
+# NULL (literal, user variable, statement parameter): exact path
+# (type=ALL), COUNT of the result = LIMIT n (v7 returned 0 through the
+# index). NaN/Inf bytes: ER_DATA_OUT_OF_RANGE, no assertion or crash.
+# Any build.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 5;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,NULL,'EUCLIDEAN') limit 5
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)
+5
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(NULL, v, 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)
+5
+SET @q = NULL;
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,(@`q`),'EUCLIDEAN') limit 5
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)
+5
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, @undefined_var, 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)
+5
+PREPARE s FROM 'SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 5) d';
+EXECUTE s USING @q;
+COUNT(*)
+5
+SET @q = STRING_TO_VECTOR('[3,0,0,0]');
+EXECUTE s USING @q;
+COUNT(*)
+5
+SET @q = NULL;
+EXECUTE s USING @q;
+COUNT(*)
+5
+DEALLOCATE PREPARE s;
+# NULL from a function/subquery.
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, (SELECT NULL), 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)
+5
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(NULL), 'EUCLIDEAN') LIMIT 5) d;
+COUNT(*)
+5
+# NULL query + WHERE.
+SELECT COUNT(*) FROM (SELECT id FROM t1 WHERE id > 10 ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 50) d;
+COUNT(*)
+10
+# ---- non-finite query vectors ----
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN') limit 1
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t1`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
+ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t1`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
+# +Inf and -Inf in different positions.
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'000000000000807F0000000000000000', 'EUCLIDEAN') LIMIT 1;
+ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t1`.`v`,0x000000000000807f0000000000000000,'EUCLIDEAN')'
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'000000000000000000000000000080FF', 'EUCLIDEAN') LIMIT 1;
+ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t1`.`v`,0x000000000000000000000000000080ff,'EUCLIDEAN')'
+# Huge but finite components (overflow to Inf inside the distance).
+# Every distance is Inf here, so which row comes back is arbitrary.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3e38,3e38,3e38,3e38]'), 'EUCLIDEAN') LIMIT 1;
+id
+<ID>
+# got:  (0)
+# Wrong-length binary as the query vector.
+# BUG PS-11580: a 1-d query vector returns a row through the index.
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000803F', 'EUCLIDEAN') LIMIT 1;
+# got: ER_WRONG_ARGUMENTS (1210)
+SELECT id FROM t1 ORDER BY DISTANCE(v, X'0000803F00', 'EUCLIDEAN') LIMIT 1;
+# got: ER_WRONG_ARGUMENTS (1210)
+SET @q = X'0000C07F000000000000000000000000';
+SELECT id FROM t1 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
+ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t1`.`v`,(@`q`),'EUCLIDEAN')'
+# The server is fine and the index answers.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+DROP TABLE t1;

@@ -1,0 +1,77 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-04: crash on the very first insert into an empty index.
+--echo # Record 0 may not exist yet. The index loads as empty; later inserts
+--echo # work and every committed row is returned.
+--echo #
+--echo # Crash point: 'vec_id_record_committed' (before any aux write). The
+--echo # exact window (node row written, record 0 not yet) needs the hook
+--echo # 'vec_aux_before_entry_point_upsert' (README).
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+if (!$vq_crash_point)
+{
+  --let $vq_crash_point = vec_id_record_committed
+}
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--connect (con1, localhost, root,,)
+eval SET DEBUG_SYNC = '$vq_crash_point SIGNAL at_crash WAIT_FOR never_comes';
+--send INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'))
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+--source include/kill_and_restart_mysqld.inc
+--connection con1
+--error 2013,2006
+--reap
+--disconnect con1
+--connection default
+SELECT COUNT(*) FROM t1;
+--echo # The index loads as empty (or with one orphan node) and answers.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+--source ../include/qa_verify.inc
+--echo # Later inserts work; all committed rows are returned.
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source ../include/qa_self_top1.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_self_top1.inc
+
+--echo # The same with a crash on the first insert after a TRUNCATE.
+TRUNCATE TABLE t1;
+--connect (con1, localhost, root,,)
+eval SET DEBUG_SYNC = '$vq_crash_point SIGNAL at_crash WAIT_FOR never_comes';
+--send INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'))
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR at_crash';
+--source include/kill_and_restart_mysqld.inc
+--connection con1
+--error 2013,2006
+--reap
+--disconnect con1
+--connection default
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+INSERT INTO t1 VALUES (2, STRING_TO_VECTOR('[2,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+DROP TABLE t1;

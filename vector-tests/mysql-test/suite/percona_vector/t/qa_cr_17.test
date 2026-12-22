@@ -1,0 +1,82 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_component_keyring_file.inc
+--source include/not_valgrind.inc
+--echo #
+--echo # CR-17: encrypted tablespaces.
+--echo # With a keyring component: create encrypted vector tables (explicit
+--echo # ENCRYPTION='Y' and via default_table_encryption), restart, rotate the
+--echo # master key. The aux is encrypted with the base and loads after restart
+--echo # and rotation.
+--echo #
+--source suite/component_keyring_file/inc/setup_component.inc
+# Keep the build's plugin path out of the result.
+--let $do_not_echo_parameters = 1
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8)) ENCRYPTION = 'Y';
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+--echo # The aux tablespace carries the encryption flag of the base.
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, encryption FROM information_schema.innodb_tablespaces
+ WHERE name LIKE 'test/%' ORDER BY name;
+--source ../include/qa_verify.inc
+--echo # The aux .ibd does not contain the vectors in clear text: a vector of
+--echo # a distinctive float pattern is searched for in the file.
+INSERT INTO t1 VALUES (9999, X'0D0C0B0A0D0C0B0A0D0C0B0A0D0C0B0A');
+SET GLOBAL innodb_buf_flush_list_now = ON;
+--let $vq_datadir = `SELECT @@datadir`
+--let $vq_aux = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+--let SEARCH_FILE = $vq_datadir/test/$vq_aux.ibd
+--let SEARCH_PATTERN = \x0D\x0C\x0B\x0A\x0D\x0C\x0B\x0A
+--source include/search_pattern.inc
+--echo # Restart and query (the aux must be decrypted on load).
+--source include/restart_mysqld.inc
+--source ../include/qa_self_top1.inc
+--echo # Master key rotation.
+ALTER INSTANCE ROTATE INNODB MASTER KEY;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+INSERT INTO t1 VALUES (5000, STRING_TO_VECTOR('[5000,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Toggling encryption rebuilds; the aux follows.
+ALTER TABLE t1 ENCRYPTION = 'N';
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, encryption FROM information_schema.innodb_tablespaces
+ WHERE name LIKE 'test/%' ORDER BY name;
+ALTER TABLE t1 ENCRYPTION = 'Y';
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, encryption FROM information_schema.innodb_tablespaces
+ WHERE name LIKE 'test/%' ORDER BY name;
+--source ../include/qa_verify.inc
+--echo # default_table_encryption=ON and a first ADD on an encrypted table.
+SET SESSION default_table_encryption = ON;
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t2 SELECT id, v FROM t1;
+ALTER TABLE t2 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
+SET SESSION default_table_encryption = DEFAULT;
+--replace_regex /percona_vec_hnsw_[0-9a-f]+_[0-9a-f]+/percona_vec_hnsw_<TID>_<IID>/
+SELECT name, encryption FROM information_schema.innodb_tablespaces
+ WHERE name LIKE 'test/%' ORDER BY name;
+--source include/kill_and_restart_mysqld.inc
+SELECT id FROM t2 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t1, t2;
+--source suite/component_keyring_file/inc/teardown_component.inc

@@ -1,0 +1,70 @@
+#
+# DML-15: multi-table UPDATE / DELETE touching the vector table.
+# Same rules as single-table DML.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE ctl (id BIGINT UNSIGNED PRIMARY KEY, newv VARCHAR(100), del INT);
+INSERT INTO ctl VALUES (5, '[500,0,0,0]', 0), (6, '[600,0,0,0]', 0),
+(7, NULL, 1), (8, NULL, 1), (9, '[900,0,0,0]', 0);
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=51
+# Multi-table UPDATE of the vector.
+UPDATE t1 JOIN ctl ON t1.id = ctl.id SET t1.v = STRING_TO_VECTOR(ctl.newv)
+WHERE ctl.newv IS NOT NULL;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=55
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+6
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[6,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+7
+# Multi-table UPDATE of both tables, non-vector column on t1.
+UPDATE t1, ctl SET t1.c = 1, ctl.del = ctl.del + 10 WHERE t1.id = ctl.id;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=56
+# Multi-table UPDATE of the PK.
+UPDATE t1 JOIN ctl ON t1.id = ctl.id SET t1.id = t1.id + 1000 WHERE ctl.id = 9;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[900,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1009
+# Multi-table UPDATE with a short vector: refused, nothing changes.
+UPDATE ctl SET newv = '[1,2]' WHERE id = 5;
+UPDATE t1 JOIN ctl ON t1.id = ctl.id SET t1.v = STRING_TO_VECTOR(ctl.newv), ctl.del = 99
+WHERE ctl.id = 5;
+ERROR HY000: Column 'v' has a vector without the 4 dimensions its vector index needs.
+SELECT del FROM ctl WHERE id = 5;
+del
+10
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+# Multi-table DELETE.
+DELETE t1 FROM t1 JOIN ctl ON t1.id = ctl.id WHERE ctl.del = 11;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+id
+10
+4
+# Delete from both tables.
+DELETE t1, ctl FROM t1 JOIN ctl ON t1.id = ctl.id WHERE ctl.id = 6;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[600,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+# DELETE with a subquery on the vector table itself (by distance).
+DELETE FROM t1 WHERE id IN
+(SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d);
+SELECT MAX(id) FROM t1 WHERE id < 1000;
+MAX(id)
+47
+# UPDATE ... WHERE id IN (ANN subquery).
+UPDATE t1 SET v = STRING_TO_VECTOR('[-5,0,0,0]') WHERE id IN
+(SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1) d);
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1
+invariant_ok rows=44
+DROP TABLE t1, ctl;

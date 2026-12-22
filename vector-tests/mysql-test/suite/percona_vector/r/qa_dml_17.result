@@ -1,0 +1,79 @@
+#
+# DML-17 (v8): off-page vectors.
+# VECTOR(3000) (12,000 bytes, stored externally): PK change, vector UPDATE,
+# INPLACE and COPY builds, FORCE rebuild. Every path succeeds; ANN top-1
+# matches the exact scan (no false wrong-dimensions error).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(3000) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT id, LENGTH(v) FROM t1 WHERE id = 1;
+id	LENGTH(v)
+1	12000
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=40 distinct_ids=40 distinct_base_pks=40 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+self_top1_within_tolerance: 1
+# PK change.
+UPDATE t1 SET id = 1000 WHERE id = 25;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[25', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[25', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+# Vector UPDATE (still off-page).
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[500', REPEAT(',1', 2999), ']')) WHERE id = 10;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[500', REPEAT(',1', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+10
+# Non-vector UPDATE on a row with an external vector.
+ALTER TABLE t1 ADD COLUMN c INT;
+UPDATE t1 SET c = id;
+# Rebuilds.
+ALTER TABLE t1 FORCE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=40 distinct_ids=40 distinct_base_pks=40 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+ALTER TABLE t1 DROP KEY vk;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=40 distinct_ids=40 distinct_base_pks=40 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[25', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+ALTER TABLE t1 DROP KEY vk;
+ALTER TABLE t1 ADD VECTOR KEY vk (v) TYPE hnsw (M = 8), ALGORITHM=COPY;
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=40 distinct_ids=40 distinct_base_pks=40 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[25', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8);
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=40 distinct_ids=40 distinct_base_pks=40 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+# REPLACE and ODKU with an external vector.
+REPLACE INTO t1 (id, v, c) VALUES (1, STRING_TO_VECTOR(CONCAT('[777', REPEAT(',0', 2999), ']')), 1);
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[777', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1
+# Wrong dimension still refused on an external vector.
+UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[1', REPEAT(',0', 2998), ']')) WHERE id = 2;
+ERROR HY000: Column 'v' has a vector without the 3000 dimensions its vector index needs.
+# ROW_FORMAT=COMPACT keeps a 768-byte prefix inline.
+ALTER TABLE t1 ROW_FORMAT=COMPACT;
+UPDATE t1 SET id = 2000 WHERE id = 30;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[30', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+2000
+invariant_ok rows=40
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[25', REPEAT(',0', 2999), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1000
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

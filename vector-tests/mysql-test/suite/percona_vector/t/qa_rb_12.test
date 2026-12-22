@@ -1,0 +1,78 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # RB-12: logical dump and reload.
+--echo # mysqldump (and mysqlpump-style options): the dump has rows and the
+--echo # index DDL, no hidden column. The reload builds a new graph: top-1
+--echo # stable, tail may differ. (MySQL Shell dump/load is run outside MTR.)
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 12));
+--source ../include/qa_procs.inc
+CALL vq_fill_random(1500, 8, 51);
+UPDATE t1 SET c = id % 3;
+DELETE FROM t1 WHERE id % 40 = 0;
+--let $vq_ck = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+SET @vq_q = STRING_TO_VECTOR('[1,2,3,4,5,6,7,8]');
+--let $vq_top1 = `SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+--let $vq_dump = $MYSQLTEST_VARDIR/tmp/vq_rb12.sql
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --hex-blob --single-transaction test t1 > $vq_dump
+--echo # The dump: index DDL present, hidden column absent.
+--let $assert_file = $vq_dump
+--let $assert_select = VECTOR KEY `vk` \(`v`\)
+--let $assert_count = 1
+--let $assert_text = Dump carries the vector index DDL
+--source include/assert_grep.inc
+--let $assert_select = percona_vec
+--let $assert_count = 0
+--let $assert_text = Dump has no hidden column or aux table
+--source include/assert_grep.inc
+--echo # Reload into another schema and into the same name.
+CREATE DATABASE db2;
+--exec $MYSQL db2 < $vq_dump
+DROP TABLE t1;
+--exec $MYSQL test < $vq_dump
+--let $vq_ck2 = query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_ck' = '$vq_ck2'`
+--echo reloaded_rows_identical: $vq_ok
+SHOW CREATE TABLE t1;
+--source ../include/qa_ncols.inc
+--source ../include/qa_verify.inc
+--echo # Labels restart from 1 in the reloaded table (a fresh graph).
+--let $vq_t1 = `SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+--let $vq_ok = `SELECT $vq_t1 = $vq_top1`
+--echo reload_top1_stable: $vq_ok
+--let $vq_t2 = `SELECT id FROM db2.t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 1`
+--let $vq_ok = `SELECT $vq_t2 = $vq_top1`
+--echo other_schema_top1_stable: $vq_ok
+--echo # --no-data and --no-create-info separately.
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --compact --no-data test t1
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --compact --no-create-info --hex-blob --where="id <= 2" test t1
+--echo # Dump with --skip-add-drop-table into a table that exists without the
+--echo # index: rows load, the index is not added (INSERT only).
+--exec $MYSQL_DUMP --set-gtid-purged=OFF --no-create-info --hex-blob test t1 > $vq_dump
+CREATE TABLE db2.t3 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(8) NOT NULL, c INT);
+--exec sed -e 's/`t1`/`t3`/g' $vq_dump | $MYSQL db2
+SELECT COUNT(*) FROM db2.t3;
+SHOW CREATE TABLE db2.t3;
+--remove_file $vq_dump
+--source ../include/qa_procs_drop.inc
+DROP DATABASE db2;
+DROP TABLE t1;

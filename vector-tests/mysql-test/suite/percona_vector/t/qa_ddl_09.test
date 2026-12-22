@@ -1,0 +1,122 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-09: tables that cannot be rebuilt in place.
+--echo # A FULLTEXT index blocks an in-place rebuild, so the first ADD and the
+--echo # last DROP (both rebuilds in v8) are refused INPLACE and run by COPY.
+--echo # Adding or dropping a virtual column inside the last DROP's rebuild is
+--echo # refused INPLACE too.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+--echo # ---- FULLTEXT: first ADD ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 d VARCHAR(20), FULLTEXT KEY fd (d));
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+UPDATE t1 SET d = CONCAT('word', id);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8), LOCK=NONE;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--source ../include/qa_ncols.inc
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--echo # FULLTEXT still works.
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('word7');
+
+--echo # ---- FULLTEXT: replacing the vector index (not the last DROP) ----
+--echo # Allowed INPLACE: no rebuild (the hidden column stays).
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8), ALGORITHM=INPLACE;
+--source ../include/qa_verify.inc
+
+--echo # ---- FULLTEXT: last DROP ----
+--let $vq_key = `SELECT index_name FROM information_schema.statistics WHERE table_schema = 'test' AND table_name = 't1' AND index_name IN ('vk', 'vk2') LIMIT 1`
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+eval ALTER TABLE t1 DROP KEY $vq_key, ALGORITHM=INPLACE;
+eval ALTER TABLE t1 DROP KEY $vq_key;
+--source ../include/qa_ncols.inc
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_aux.inc
+SELECT id FROM t1 WHERE MATCH(d) AGAINST ('word7');
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- FULLTEXT and VECTOR in one CREATE, then both dropped ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 d VARCHAR(20), FULLTEXT KEY fd (d), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+ALTER TABLE t1 DROP KEY fd, DROP KEY vk;
+--source ../include/qa_ncols.inc
+--source ../include/qa_hidden_col.inc
+DROP TABLE t1;
+
+--echo # ---- virtual column dropped with the last DROP ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 c INT, g INT GENERATED ALWAYS AS (c + 1) VIRTUAL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+UPDATE t1 SET c = id;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP KEY vk, DROP COLUMN g, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP KEY vk, DROP COLUMN g, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t1 DROP KEY vk, DROP COLUMN g;
+--source ../include/qa_ncols.inc
+SELECT COUNT(*), SUM(c) FROM t1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- virtual column added with the last DROP ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+UPDATE t1 SET c = id;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 DROP KEY vk, ADD COLUMN g INT GENERATED ALWAYS AS (c * 2) VIRTUAL,
+  ADD KEY kg (g), ALGORITHM=INPLACE;
+ALTER TABLE t1 DROP KEY vk, ADD COLUMN g INT GENERATED ALWAYS AS (c * 2) VIRTUAL,
+  ADD KEY kg (g);
+SELECT COUNT(*) FROM t1 WHERE g > 60;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- replacing the index while adding a virtual column: no rebuild ----
+--echo # The hidden column stays, so INPLACE is allowed and labels are kept.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+DELETE FROM t1 WHERE id = 5;
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+--enable_info
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 8),
+  ADD COLUMN g INT GENERATED ALWAYS AS (c + 1) VIRTUAL, ALGORITHM=INPLACE;
+--disable_info
+--echo # Same label -> pk pairs as before; the counter moved only by the probe (+1).
+--source ../include/qa_dump.inc
+--source ../include/qa_next_id.inc
+CHECK TABLE t1;
+DROP TABLE t1;

@@ -1,0 +1,264 @@
+#
+# RB-06: DDL replication and lag.
+# CREATE / ALTER / RENAME / TRUNCATE / DROP on the source: the replica's
+# aux is created and dropped consistently; refusals fail on the source
+# and never reach the replica; ADD VECTOR INDEX on a large table is a
+# non-online build on the replica (lag measured; 20k rows here, 1M in
+# the performance runs).
+#
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+[connection master]
+# Each DDL, then the replica's view.
+# ---- ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16) ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 16);
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=3
+[connection master]
+# ---- ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=INPLACE ----
+ALTER TABLE t1 ADD COLUMN d INT, ALGORITHM=INPLACE;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=4
+[connection master]
+# ---- ALTER TABLE t1 FORCE ----
+ALTER TABLE t1 FORCE;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=5
+[connection master]
+# ---- RENAME TABLE t1 TO t1r ----
+RENAME TABLE t1 TO t1r;
+INSERT INTO t1r (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1r;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1r;
+Table	Create Table
+t1r	CREATE TABLE `t1r` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=6
+[connection master]
+# ---- RENAME TABLE t1r TO t1 ----
+RENAME TABLE t1r TO t1;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=7
+[connection master]
+# ---- TRUNCATE TABLE t1 ----
+TRUNCATE TABLE t1;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk2` (`v`) USING `hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=1
+[connection master]
+# ---- ALTER TABLE t1 DROP KEY vk2 ----
+ALTER TABLE t1 DROP KEY vk2;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+[connection master]
+# ---- CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8) ----
+CREATE VECTOR INDEX vk ON t1 (v) TYPE hnsw (M = 8);
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=3
+[connection master]
+# ---- OPTIMIZE TABLE t1 ----
+OPTIMIZE TABLE t1;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=4
+[connection master]
+# ---- ALTER TABLE t1 RENAME INDEX vk TO vk9 ----
+ALTER TABLE t1 RENAME INDEX vk TO vk9;
+INSERT INTO t1 (id, v) SELECT COALESCE(MAX(id), 0) + 1, STRING_TO_VECTOR('[7,7,7,7]') FROM t1;
+include/rpl/sync_to_replica.inc
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  `c` int DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk9` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT name, row_format FROM information_schema.innodb_tables
+WHERE name LIKE 'test/percona\_vec\_hnsw\_%' ORDER BY name;
+name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+invariant_ok rows=5
+[connection master]
+# Refused on the source, never sent.
+include/rpl/save_binlog_file_position.inc
+ALTER TABLE t1 ADD VECTOR KEY k2 (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'multiple vector indexes on a single table'
+ALTER TABLE t1 ADD COLUMN e INT, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: InnoDB does not support ALGORITHM=INSTANT on a table with a vector index. Try ALGORITHM=COPY/INPLACE.
+ALTER TABLE t1 PARTITION BY HASH(id) PARTITIONS 2;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+nothing_binlogged_for_refusals: 1
+include/rpl/sync_to_replica.inc
+SELECT COUNT(*) AS applier_errors FROM performance_schema.replication_applier_status_by_worker WHERE last_error_number <> 0;
+applier_errors
+0
+[connection master]
+# Large first ADD: the replica rebuilds on its own (lag is recorded as
+# a yes/no over 0 s, the value itself is for the performance report).
+DROP TABLE t1;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+include/rpl/sync_to_replica.inc
+[connection master]
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+include/rpl/sync_to_replica.inc
+replica_caught_up_after_build: 1
+invariant_ok rows=20000
+[connection master]
+# DROP TABLE and DROP DATABASE remove the replica's aux too.
+CREATE DATABASE db2;
+CREATE TABLE db2.t (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+DROP TABLE t1;
+DROP DATABASE db2;
+include/rpl/sync_to_replica.inc
+SELECT COUNT(*) AS replica_aux_left FROM information_schema.innodb_tables WHERE name LIKE '%percona\\_vec\\_hnsw\\_%';
+replica_aux_left
+0
+[connection master]
+include/rpl/deinit.inc

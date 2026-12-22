@@ -1,0 +1,83 @@
+#
+# NE-06 (F8): transient aux insert failure.
+# vec_aux_insert_transient_fail: the statement fails (ER_RECORD_FILE_FULL),
+# later callbacks of the same statement short-circuit, later inserts are
+# fine, and the index is not marked corrupt.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 4));
+SELECT @@session.innodb_interpreter_output AS vec_aux_dump;
+vec_aux_dump
+count=31 max_id=30
+id=0 base_pk=<ENTRY> nb=<NB>
+id=1 base_pk=1 nb=<NB>
+id=2 base_pk=2 nb=<NB>
+id=3 base_pk=3 nb=<NB>
+id=4 base_pk=4 nb=<NB>
+id=5 base_pk=5 nb=<NB>
+id=6 base_pk=6 nb=<NB>
+id=7 base_pk=7 nb=<NB>
+id=8 base_pk=8 nb=<NB>
+id=9 base_pk=9 nb=<NB>
+id=10 base_pk=10 nb=<NB>
+id=11 base_pk=11 nb=<NB>
+id=12 base_pk=12 nb=<NB>
+id=13 base_pk=13 nb=<NB>
+id=14 base_pk=14 nb=<NB>
+id=15 base_pk=15 nb=<NB>
+id=16 base_pk=16 nb=<NB>
+id=17 base_pk=17 nb=<NB>
+id=18 base_pk=18 nb=<NB>
+id=19 base_pk=19 nb=<NB>
+id=20 base_pk=20 nb=<NB>
+id=21 base_pk=21 nb=<NB>
+id=22 base_pk=22 nb=<NB>
+id=23 base_pk=23 nb=<NB>
+id=24 base_pk=24 nb=<NB>
+id=25 base_pk=25 nb=<NB>
+id=26 base_pk=26 nb=<NB>
+id=27 base_pk=27 nb=<NB>
+id=28 base_pk=28 nb=<NB>
+id=29 base_pk=29 nb=<NB>
+id=30 base_pk=30 nb=<NB>
+
+SET DEBUG = '+d,vec_aux_insert_transient_fail';
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+ERROR HY000: The table 't1' is full
+# Multi-row: the first row's failure stops the statement.
+INSERT INTO t1 VALUES (101, STRING_TO_VECTOR('[101,0,0,0]')), (102, STRING_TO_VECTOR('[102,0,0,0]'));
+ERROR HY000: The table 't1' is full
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+ERROR HY000: The table 't1' is full
+UPDATE t1 SET id = 600 WHERE id = 6;
+ERROR HY000: The table 't1' is full
+# Inside a transaction: the statement fails, the transaction continues.
+BEGIN;
+INSERT INTO t1 VALUES (200, STRING_TO_VECTOR('[200,0,0,0]'));
+ERROR HY000: The table 't1' is full
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+30
+COMMIT;
+SET DEBUG = '-d,vec_aux_insert_transient_fail';
+SELECT id FROM t1 WHERE id >= 100 ORDER BY id;
+id
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+not_corrupt
+dims=4 M=4 ef_construction=200 loaded=1 corrupted=0
+# The committed graph is intact (orphans of failed statements allowed).
+invariant_ok rows=30
+self_top1_within_tolerance: 1
+# Later inserts are fine.
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]')), (101, STRING_TO_VECTOR('[101,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[500,0,0,0]') WHERE id = 5;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[101,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+101
+# restart
+invariant_ok rows=32
+DROP TABLE t1;

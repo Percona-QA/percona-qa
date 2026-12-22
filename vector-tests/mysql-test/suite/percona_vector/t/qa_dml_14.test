@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-14: savepoint rollback.
+--echo # Insert 3 rows, savepoint, insert 2, rollback to the savepoint, commit:
+--echo # exactly 3 rows returnable.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--echo # Background rows so the vector path is chosen.
+--let $vq_start = 1000
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+BEGIN;
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                      (2, STRING_TO_VECTOR('[2,0,0,0]')),
+                      (3, STRING_TO_VECTOR('[3,0,0,0]'));
+SAVEPOINT sp1;
+INSERT INTO t1 VALUES (4, STRING_TO_VECTOR('[4,0,0,0]')),
+                      (5, STRING_TO_VECTOR('[5,0,0,0]'));
+UPDATE t1 SET v = STRING_TO_VECTOR('[900,0,0,0]') WHERE id = 1;
+ROLLBACK TO SAVEPOINT sp1;
+--echo # Inside the transaction after the partial rollback.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+COMMIT;
+SELECT id FROM t1 WHERE id < 1000 ORDER BY id;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[900,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+
+--echo # Nested savepoints.
+BEGIN;
+INSERT INTO t1 VALUES (10, STRING_TO_VECTOR('[10,0,0,0]'));
+SAVEPOINT a;
+INSERT INTO t1 VALUES (11, STRING_TO_VECTOR('[11,0,0,0]'));
+SAVEPOINT b;
+INSERT INTO t1 VALUES (12, STRING_TO_VECTOR('[12,0,0,0]'));
+ROLLBACK TO SAVEPOINT b;
+RELEASE SAVEPOINT a;
+COMMIT;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[11,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # ROLLBACK TO a savepoint, then full ROLLBACK.
+BEGIN;
+INSERT INTO t1 VALUES (20, STRING_TO_VECTOR('[20,0,0,0]'));
+SAVEPOINT c;
+INSERT INTO t1 VALUES (21, STRING_TO_VECTOR('[21,0,0,0]'));
+ROLLBACK TO SAVEPOINT c;
+ROLLBACK;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+DROP TABLE t1;

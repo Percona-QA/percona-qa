@@ -1,0 +1,161 @@
+#
+# DDL-05: refused column and index shapes (spec section 14), and the
+# accepted STORED generated column.
+#
+# a. Nullable vector column.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4), VECTOR KEY (v) TYPE hnsw);
+ERROR HY000: A VECTOR index may only contain a VECTOR NOT NULL type column.
+# b. Two columns in one vector key.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+VECTOR KEY (v, w) TYPE hnsw);
+ERROR 42000: Too many key parts specified; max 1 parts allowed
+# c. Virtual generated column (derived from a non-vector column: a
+#    generated expression may not reference another VECTOR column).
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, emb_text TEXT NOT NULL,
+g VECTOR(4) AS (STRING_TO_VECTOR(emb_text)) VIRTUAL NOT NULL,
+VECTOR KEY (g) TYPE hnsw);
+ERROR HY000: 'Vector index on virtual generated column' is not supported for generated columns.
+#    Referencing a VECTOR column in the expression is refused by MySQL itself.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+g VECTOR(4) AS (v) STORED NOT NULL, VECTOR KEY (g) TYPE hnsw);
+ERROR HY000: Incorrect type for argument v in function GENERATED COLUMN.
+# d. STORED generated column: accepted.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, emb_text TEXT NOT NULL,
+g VECTOR(4) AS (STRING_TO_VECTOR(emb_text)) STORED NOT NULL,
+VECTOR KEY vk (g) TYPE hnsw (M = 8));
+INSERT INTO t5 (id, emb_text) VALUES (1, '[1,0,0,0]'), (2, '[0,1,0,0]'), (3, '[0,0,1,0]'),
+(4, '[0,0,0,1]'), (5, '[1,1,0,0]'), (6, '[0,1,1,0]');
+INSERT INTO t5 (id, emb_text, g) VALUES (7, '[1,0,0,0]', STRING_TO_VECTOR('[1,0,0,0]'));
+ERROR HY000: The value specified for generated column 'g' in table 't5' is not allowed.
+#    A malformed source value fails the INSERT and leaves no aux row.
+INSERT INTO t5 (id, emb_text) VALUES (8, 'not a vector');
+ERROR HY000: Data cannot be converted to a valid vector: 'not a vector'
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=6 distinct_ids=6 distinct_base_pks=6 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+EXPLAIN SELECT id FROM t5 ORDER BY DISTANCE(g, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t5	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t5`.`id` AS `id` from `test`.`t5` order by distance(`test`.`t5`.`g`,to_vector('[0,0,1,0]'),'EUCLIDEAN') limit 1
+SELECT id FROM t5 ORDER BY DISTANCE(g, STRING_TO_VECTOR('[0,0,1,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+#    Updating the source recomputes g and moves the row in the graph.
+UPDATE t5 SET emb_text = '[9,9,9,9]' WHERE id = 3;
+SELECT id FROM t5 ORDER BY DISTANCE(g, STRING_TO_VECTOR('[9,9,9,9]'), 'EUCLIDEAN') LIMIT 1;
+id
+3
+#    Turning g virtual would reach the refused shape.
+ALTER TABLE t5 MODIFY g VECTOR(4) AS (STRING_TO_VECTOR(emb_text)) VIRTUAL NOT NULL;
+ERROR HY000: 'Changing the STORED status' is not supported for generated columns.
+DROP TABLE t5;
+# e. Invisible vector index, at CREATE and through ALTER.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw INVISIBLE);
+ERROR 42000: This version of MySQL doesn't yet support 'invisible vector indexes'
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ALTER TABLE t5 ALTER INDEX vk INVISIBLE;
+ERROR 42000: This version of MySQL doesn't yet support 'invisible vector indexes'
+SHOW INDEXES FROM t5 WHERE Key_name = 'vk';
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression
+t5	1	vk	1	v	NULL	0	NULL	NULL		VECTOR			YES	NULL
+DROP TABLE t5;
+# f. UNIQUE or ordinary key on a VECTOR column.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, UNIQUE KEY (v));
+ERROR HY000: Non-scalar (e.g., vector) column 'v' cannot be used as key.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, KEY (v));
+ERROR HY000: Non-scalar (e.g., vector) column 'v' cannot be used as key.
+# g. Partitioned tables.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8))
+PARTITION BY HASH(id) PARTITIONS 2;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8))
+PARTITION BY KEY(id) PARTITIONS 2;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL) PARTITION BY HASH(id) PARTITIONS 2;
+INSERT INTO t5 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]'));
+ALTER TABLE t5 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+CREATE VECTOR INDEX vk ON t5 (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+SHOW CREATE TABLE t5;
+Table	Create Table
+t5	CREATE TABLE `t5` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+/*!50100 PARTITION BY HASH (`id`)
+PARTITIONS 2 */
+DROP TABLE t5;
+# h. Temporary tables.
+CREATE TEMPORARY TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on temporary tables'
+CREATE TEMPORARY TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+ALTER TABLE t5 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on temporary tables'
+CREATE VECTOR INDEX vk ON t5 (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on temporary tables'
+DROP TEMPORARY TABLE t5;
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+#    LIKE copies the vector key, so it hits the same refusal.
+CREATE TEMPORARY TABLE t5 LIKE t1;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on temporary tables'
+# i. Non-InnoDB engines.
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw) ENGINE=MyISAM;
+ERROR HY000: The used table type doesn't support vector indexes
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw) ENGINE=MEMORY;
+ERROR HY000: The used table type doesn't support vector indexes
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[0,1,0,0]'));
+#    Changing the engine of a vector table is refused by the engine check.
+ALTER TABLE t1 ENGINE=MyISAM;
+ERROR HY000: The used table type doesn't support vector indexes
+ALTER TABLE t1 ENGINE=MEMORY;
+ERROR HY000: The used table type doesn't support vector indexes
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SET SESSION default_storage_engine = MyISAM;
+CREATE TABLE t5 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw);
+ERROR HY000: The used table type doesn't support vector indexes
+SET SESSION default_storage_engine = DEFAULT;
+# j. Partitioning an existing vector table; t1 must be unchanged.
+ALTER TABLE t1 PARTITION BY HASH(id) PARTITIONS 2;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+ALTER TABLE t1 PARTITION BY KEY(id) PARTITIONS 2;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+ALTER TABLE t1 PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (3),
+PARTITION p1 VALUES LESS THAN MAXVALUE);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+ALTER TABLE t1 ADD COLUMN c INT PARTITION BY HASH(id) PARTITIONS 2;
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` bigint unsigned NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=2 distinct_ids=2 distinct_base_pks=2 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,1,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+#    After the last DROP the table is ordinary, so it may be partitioned,
+#    and the index cannot be added back to the partitioned table.
+ALTER TABLE t1 DROP INDEX vk;
+ALTER TABLE t1 PARTITION BY HASH(id) PARTITIONS 2;
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+ERROR 42000: This version of MySQL doesn't yet support 'vector indexes on partitioned tables'
+DROP TABLE t1;
+# No aux table left from any refused statement.
+SELECT COUNT(*) AS aux_tables FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\_vec\_hnsw\_%';
+aux_tables
+0

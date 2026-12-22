@@ -1,0 +1,53 @@
+#
+# DML-02: multi-row and bulk insert.
+# INSERT ... VALUES x 1000, INSERT ... SELECT, LOAD DATA: one node per
+# row, no duplicate labels, every row findable.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+# ---- one INSERT with 1000 VALUES tuples ----
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1000
+invariant_ok rows=1000
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=1001
+self_top1_within_tolerance: 1
+# ---- INSERT ... SELECT ----
+CREATE TABLE src (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t1 SELECT * FROM src;
+invariant_ok rows=2000
+# INSERT ... SELECT from the table itself.
+INSERT INTO t1 SELECT id + 10000, v FROM t1 WHERE id <= 100;
+invariant_ok rows=2100
+# ---- LOAD DATA ----
+LOAD DATA INFILE 'VQ_FILE' INTO TABLE t1 (id, @s) SET v = STRING_TO_VECTOR(@s);
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3100
+invariant_ok rows=3100
+# Rows from each path are findable through the index. The paths
+# copied rows, so vectors repeat (1 and 10001, 1500 and 21500): compare
+# distances, not ids.
+ann_vs_exact q=[1500,0,0,0] k=1 top1_match=1 ann=[0] exact=[0]
+ann_vs_exact q=[1,0,0,0] k=3 top1_match=1 ann=[0,0,1] exact=[0,0,1]
+# A bulk INSERT that fails half way (duplicate key) leaves no row and
+# no reissued label.
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=3102
+INSERT INTO t1 VALUES (50000, STRING_TO_VECTOR('[1,1,1,1]')), (1, STRING_TO_VECTOR('[2,2,2,2]'));
+ERROR 23000: Duplicate entry '1' for key 't1.PRIMARY'
+SELECT COUNT(*) FROM t1 WHERE id = 50000;
+COUNT(*)
+0
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=3105
+invariant_ok rows=3100
+# restart
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=3101 distinct_ids=3101 distinct_base_pks=3101 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=0
+DROP TABLE t1, src;

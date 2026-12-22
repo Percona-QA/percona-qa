@@ -1,0 +1,49 @@
+#
+# DML-09: UPDATE to an identical vector (SET v = v).
+# REVIEW: intended behaviour to be confirmed - new label or not. The
+# result file records it; the index must stay correct either way.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=21
+UPDATE t1 SET v = v WHERE id = 5;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t1 SET v = STRING_TO_VECTOR('[5,0,0,0]') WHERE id = 5;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t1 SET v = v, c = 1 WHERE id = 6;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET v = v;
+affected rows: 0
+info: Rows matched: 20  Changed: 0  Warnings: 0
+# Labels consumed by the four statements above (0 if identical values
+# are skipped; 1 + 1 + 1 + 20 if each rewrites the node).
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=22
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=20 distinct_ids=20 distinct_base_pks=20 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+self_top1_within_tolerance: 1
+# Byte-identical but written differently ('5' vs '5.0').
+UPDATE t1 SET v = STRING_TO_VECTOR('[5.0,0.0,0.0,0.0]') WHERE id = 5;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=23
+# -0.0 vs 0.0 is a different byte pattern with the same distance.
+UPDATE t1 SET v = STRING_TO_VECTOR('[5,-0.0,0,0]') WHERE id = 5;
+SELECT @@session.innodb_interpreter_output AS next_label;
+next_label
+id=25
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+5
+invariant_ok rows=20
+DROP TABLE t1;

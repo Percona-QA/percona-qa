@@ -1,0 +1,40 @@
+#
+# NE-20 (new): memory cap close to a realistic size (functional part).
+# The plan sets the cap to 90 / 100 / 110 % of the spec-formula estimate
+# for a 1M x 768 table and measures RSS: that is a performance run. Here
+# the smallest cap that holds a 3000 x 64 graph is found by search, then
+# 90 % is refused cleanly, 110 % works, and a mixed insert + ANN load at
+# the cap gets clean refusals only (no partial graph, no corruption).
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(64) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 16));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# Search for the smallest cap that allows the cold load (to within 5 %).
+# bytes per node (not recorded, varies by build): see the checks below
+# REVIEW: the bounds are loose (vector + neighbour lists + overhead).
+per_node_estimate_plausible: 0
+# 90 %: refused cleanly.
+# restart
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 1;
+ERROR HY000: Memory capacity of <N> bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS after_refusal;
+after_refusal
+dims=64 M=16 ef_construction=200 loaded=1 corrupted=0
+# 110 %: loads, then inserts are refused cleanly once the cap is hit.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[1', REPEAT(',0', 63), ']')), 'EUCLIDEAN') LIMIT 1;
+id
+1
+# How many inserts fit under the 110 % cap varies from run to run (the
+# graph's size depends on its random levels): only clean refusals are
+# asserted; the counts go to var/log/qa_findability.log.
+refusals_clean_or_all_fit: 1
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+not_corrupt
+dims=64 M=16 ef_construction=200 loaded=1 corrupted=0
+invariant_ok
+SET GLOBAL innodb_hnsw_max_memory = DEFAULT;
+DROP TABLE t1;

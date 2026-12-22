@@ -1,0 +1,102 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_binlog_format_row.inc
+--source include/big_test.inc
+--echo #
+--echo # RB-05: parallel applier.
+--echo # replica_parallel_workers=8 with replica_preserve_commit_order ON and
+--echo # OFF, concurrent writers on the source: no applier deadlock or error on
+--echo # the aux; vec_aux_verify is clean on the replica.
+--echo #
+--source include/have_debug.inc
+--source include/rpl/init_source_replica.inc
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+DELIMITER |;
+CREATE PROCEDURE w(IN base INT, IN n INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < n DO
+    INSERT INTO t1 VALUES (base + i, STRING_TO_VECTOR(CONCAT('[', base + i, ',', i % 5, ',0,0]')), 0);
+    IF i % 4 = 3 THEN
+      UPDATE t1 SET v = STRING_TO_VECTOR(CONCAT('[', base + i, ',9,9,9]')) WHERE id = base + i - 2;
+    END IF;
+    IF i % 9 = 8 THEN
+      DELETE FROM t1 WHERE id = base + i - 5;
+    END IF;
+    SET i = i + 1;
+  END WHILE;
+END|
+DELIMITER ;|
+--source include/rpl/sync_to_replica.inc
+
+--let $vq_pco_n = 2
+while ($vq_pco_n)
+{
+  --source include/rpl/connection_replica.inc
+  --source include/rpl/stop_replica.inc
+  SET @saved_workers = @@global.replica_parallel_workers;
+  SET @saved_pco = @@global.replica_preserve_commit_order;
+  SET GLOBAL replica_parallel_workers = 8;
+  if ($vq_pco_n == 2)
+  {
+    SET GLOBAL replica_preserve_commit_order = ON;
+  }
+  if ($vq_pco_n == 1)
+  {
+    SET GLOBAL replica_preserve_commit_order = OFF;
+  }
+  --source include/rpl/start_replica.inc
+  --source include/rpl/connection_source.inc
+  --let $vq_w = 1
+  while ($vq_w <= 6)
+  {
+    --connect (w$vq_w, 127.0.0.1, root,, test, $MASTER_MYPORT)
+    --let $vq_base = `SELECT $vq_pco_n * 1000000 + $vq_w * 10000`
+    --send_eval CALL w($vq_base, 300)
+    --inc $vq_w
+  }
+  --let $vq_w = 1
+  while ($vq_w <= 6)
+  {
+    --connection w$vq_w
+    --reap
+    --disconnect w$vq_w
+    --inc $vq_w
+  }
+  --source include/rpl/connection_source.inc
+  --source include/rpl/sync_to_replica.inc
+  SELECT @@global.replica_preserve_commit_order AS pco;
+  --let $diff_tables = master:t1, slave:t1
+  --source include/diff_tables.inc
+  --source include/rpl/connection_replica.inc
+  --let $vq_tn = test/t1
+  --let $vq_table = t1
+  --let $vq_allow_orphans = 1
+  --source suite/percona_vector/include/qa_invariant.inc
+  SELECT COUNT(*) AS applier_errors FROM performance_schema.replication_applier_status_by_worker
+   WHERE last_error_number <> 0;
+  --source include/rpl/stop_replica.inc
+  SET GLOBAL replica_parallel_workers = @saved_workers;
+  SET GLOBAL replica_preserve_commit_order = @saved_pco;
+  --source include/rpl/start_replica.inc
+  --dec $vq_pco_n
+}
+--source include/rpl/connection_source.inc
+DROP PROCEDURE w;
+DROP TABLE t1;
+--source include/rpl/deinit.inc

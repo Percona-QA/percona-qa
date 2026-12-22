@@ -1,0 +1,113 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-08 (v8): the index is not used where it must not be.
+--echo # COUNT(*), FORCE INDEX (vk) on COUNT, range/equality predicates on v,
+--echo # GROUP BY g, v ... ORDER BY DISTANCE ... LIMIT, SELECT DISTINCT, window
+--echo # functions, a block with MATCH(), UNION branches. Never vector_ann,
+--echo # exact results, no assertion or crash (the GROUP BY case crashed a v7
+--echo # debug server). A DISTINCT the optimizer removes (over the PK) may use
+--echo # the index. Any build (most valuable on debug).
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+                 d VARCHAR(40), FULLTEXT KEY fd (d), VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--disable_query_log
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 60)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), n % 3, CONCAT('word', n % 4) FROM s;
+--enable_query_log
+ANALYZE TABLE t1;
+--let $q = STRING_TO_VECTOR('[10,0,0,0]')
+
+--let $vq_n = 14
+while ($vq_n)
+{
+  if ($vq_n == 14)
+  {
+    --let $vq_query = SELECT COUNT(*) FROM t1
+  }
+  if ($vq_n == 13)
+  {
+    --let $vq_query = SELECT COUNT(*) FROM t1 FORCE INDEX (vk)
+  }
+  if ($vq_n == 12)
+  {
+    --let $vq_query = SELECT id FROM t1 FORCE INDEX (vk) WHERE v = $q
+  }
+  if ($vq_n == 11)
+  {
+    --let $vq_query = SELECT id FROM t1 FORCE INDEX (vk) WHERE v > $q ORDER BY id LIMIT 3
+  }
+  if ($vq_n == 10)
+  {
+    --let $vq_query = SELECT g, COUNT(*) FROM t1 GROUP BY g, v ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_query = SELECT g FROM t1 GROUP BY g ORDER BY MIN(DISTANCE(v, $q, 'EUCLIDEAN')) LIMIT 2
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_query = SELECT DISTINCT g FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 2
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_query = SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_query = SELECT id FROM t1 WHERE MATCH(d) AGAINST ('word1') ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 5)
+  {
+    # [10.3]: no tie for the second row (9 and 11 are equidistant from [10]).
+    --let $vq_query = (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10.3,0,0,0]'), 'EUCLIDEAN') LIMIT 2) UNION (SELECT id FROM t1 WHERE id = 1)
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_query = SELECT id FROM t1 UNION ALL SELECT id FROM t1 ORDER BY 1 LIMIT 3
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_query = SELECT id, MAX(g) OVER () FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_query = SELECT id FROM t1 GROUP BY id ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_query = SELECT DISTINCT id FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  --echo # $vq_query
+  --replace_column 10 # 11 #
+  --error 0,ER_KEY_DOES_NOT_EXITS,ER_NOT_SUPPORTED_YET,ER_WRONG_ARGUMENTS,ER_FIELD_IN_ORDER_NOT_SELECT
+  eval EXPLAIN $vq_query;
+  --echo # got: $mysql_errname ($mysql_errno)
+  --sorted_result
+  --error 0,ER_KEY_DOES_NOT_EXITS,ER_NOT_SUPPORTED_YET,ER_WRONG_ARGUMENTS,ER_FIELD_IN_ORDER_NOT_SELECT
+  eval $vq_query;
+  --echo # got: $mysql_errname ($mysql_errno)
+  --dec $vq_n
+}
+--echo # Exact answers for comparison (IGNORE INDEX).
+SELECT g, COUNT(*) FROM t1 IGNORE INDEX (vk) GROUP BY g, v ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--error 0,ER_FIELD_IN_ORDER_NOT_SELECT
+SELECT DISTINCT g FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # The server is still alive and the index still answers.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t1;

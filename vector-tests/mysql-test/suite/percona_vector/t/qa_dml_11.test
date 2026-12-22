@@ -1,0 +1,75 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-11: PK reuse.
+--echo # Delete id 7, insert a new id 7 with a different vector. The old node
+--echo # is skipped by the label check; the new row appears at its true
+--echo # distance and only once.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+DELETE FROM t1 WHERE id = 7;
+INSERT INTO t1 VALUES (7, STRING_TO_VECTOR('[700,0,0,0]'));
+--echo # Old position: 7 is not returned (the old node still names pk 7).
+--echo # LIMIT 2: rows 5 and 9 tie for third place.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+--echo # New position.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[700,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Returned once, never twice, for any LIMIT.
+SELECT COUNT(*) AS times_returned FROM
+  (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d
+ WHERE id = 7;
+--echo # Two nodes name pk 7; only the newest label is live.
+--source ../include/qa_dump.inc
+
+--echo # Same in one transaction, and reusing the same vector.
+BEGIN;
+DELETE FROM t1 WHERE id = 8;
+INSERT INTO t1 VALUES (8, STRING_TO_VECTOR('[8,0,0,0]'));
+COMMIT;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[8,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT COUNT(*) AS times_returned FROM
+  (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[8,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d
+ WHERE id = 8;
+--echo # Reuse many times.
+--let $vq_i = 1
+--disable_query_log
+while ($vq_i <= 20)
+{
+  DELETE FROM t1 WHERE id = 9;
+  eval INSERT INTO t1 VALUES (9, STRING_TO_VECTOR('[$vq_i.5,0,0,0]'));
+  --inc $vq_i
+}
+--enable_query_log
+SELECT id, VECTOR_TO_STRING(v) FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+SELECT COUNT(*) AS times_returned FROM
+  (SELECT id FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 49) d
+ WHERE id = 9;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source include/restart_mysqld.inc
+--echo # LIMIT 2: rows 5 and 9 tie for third place.
+--sorted_result
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 2;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[700,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+DROP TABLE t1;

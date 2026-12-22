@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-01: CREATE TABLE with a vector key.
+--echo # One aux table per index, hidden from user-facing catalogs; the hidden
+--echo # label column is in the DD and InnoDB but invisible to SQL.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+
+--echo # Exactly one aux table, registered in InnoDB's dictionary.
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+
+--echo # Not in SHOW TABLES or INFORMATION_SCHEMA.TABLES.
+SHOW TABLES;
+SELECT table_name FROM information_schema.tables
+ WHERE table_schema = 'test' ORDER BY table_name;
+
+--echo # The hidden column is invisible to every user-facing surface.
+SHOW CREATE TABLE t1;
+DESCRIBE t1;
+SELECT column_name FROM information_schema.columns
+ WHERE table_schema = 'test' AND table_name = 't1' ORDER BY ordinal_position;
+--error ER_BAD_FIELD_ERROR
+SELECT percona_vec_aux_id FROM t1;
+
+--echo # ... but present in the DD and in InnoDB's column count (2 + 3 + 1 = 6).
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_ncols.inc
+
+--echo # An empty index has no nodes and no entry point.
+--source ../include/qa_verify.inc
+
+--echo # Rows go into the graph and the index answers.
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+--let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1
+--source ../include/qa_explain.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7.2,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--source ../include/qa_self_top1.inc
+
+--echo # Survives a restart.
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+
+DROP TABLE t1;
+--echo # Nothing left behind.
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc

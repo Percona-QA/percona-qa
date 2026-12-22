@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # CC-08: cold-load race.
+--echo # Restart; 16 sessions (32 in the stress runs) issue their first ANN
+--echo # query or INSERT at the same instant. Exactly one graph is built (CAS
+--echo # publish), no double load, all succeed and the graph is consistent.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 3000
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+DELIMITER |;
+CREATE PROCEDURE first_touch(IN w INT)
+BEGIN
+  IF w % 2 = 0 THEN
+    INSERT INTO t1 VALUES (100000 + w, STRING_TO_VECTOR(CONCAT('[', 1500 + w / 100, ',1,0,0]')));
+  ELSE
+    SELECT id INTO @x FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', w * 100, ',0,0,0]')), 'EUCLIDEAN') LIMIT 1;
+    INSERT INTO results VALUES (w, @x);
+  END IF;
+END|
+DELIMITER ;|
+CREATE TABLE results (w INT PRIMARY KEY, got BIGINT);
+--let $vq_round = 1
+while ($vq_round <= 3)
+{
+  --source include/restart_mysqld.inc
+  SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+  SELECT @@session.innodb_interpreter_output AS before_first_touch;
+  DELETE FROM results;
+  DELETE FROM t1 WHERE id > 100000;
+  --let $vq_par_n = 16
+  --let $vq_par_call = CALL first_touch
+  --source ../include/qa_parallel.inc
+  --echo # round $vq_round
+  SELECT COUNT(*) AS readers_ok, SUM(got = w * 100) AS right_answers FROM results;
+  SELECT COUNT(*) AS inserts_ok FROM t1 WHERE id > 100000;
+  SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+  SELECT @@session.innodb_interpreter_output AS after_first_touch;
+  --let $vq_allow_orphans = 1
+  --source ../include/qa_invariant.inc
+  --inc $vq_round
+}
+--echo # Exactly one load: the error log has no duplicate-load or publish warnings.
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_cc_08
+--let $assert_select = [Dd]ouble load|graph already published|lost the race
+--let $assert_count = 0
+--let $assert_text = No double graph load
+--source include/assert_grep.inc
+DROP PROCEDURE first_touch;
+DROP TABLE t1, results;

@@ -1,0 +1,130 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-02 (v8): the fallback matrix (spec section 9).
+--echo # EUCLIDEAN_SQUARED, swapped arguments, a WHERE filter and an ORDER BY
+--echo # alias use the index. Everything else is type=ALL + Using filesort with
+--echo # exact results. Any build.
+--echo #
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, w VECTOR(4) NOT NULL,
+                 cat INT, VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--disable_query_log
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), STRING_TO_VECTOR(CONCAT('[0,', n, ',0,0]')), n % 5 FROM s;
+--enable_query_log
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, name VARCHAR(10));
+INSERT INTO t2 SELECT id, CONCAT('n', id) FROM t1;
+ANALYZE TABLE t1, t2;
+--let $q = STRING_TO_VECTOR('[10,0,0,0]')
+
+--echo # ---- index expected ----
+--let $vq_n = 4
+while ($vq_n)
+{
+  if ($vq_n == 4)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN_SQUARED') LIMIT 3
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE($q, v, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_query = SELECT id FROM t1 WHERE cat = 3 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_query = SELECT id, DISTANCE(v, $q, 'EUCLIDEAN') AS d FROM t1 ORDER BY d LIMIT 3
+  }
+  --echo # $vq_query
+  --source ../include/qa_explain.inc
+  # Rows 9 and 11 are equidistant from [10]: their order is not defined.
+  --sorted_result
+  eval $vq_query;
+  --dec $vq_n
+}
+
+--echo # ---- exact path expected ----
+--let $vq_n = 11
+while ($vq_n)
+{
+  if ($vq_n == 11)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN')
+  }
+  if ($vq_n == 10)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN') DESC LIMIT 3
+  }
+  if ($vq_n == 9)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'COSINE') LIMIT 3
+  }
+  if ($vq_n == 8)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'DOT') LIMIT 3
+  }
+  if ($vq_n == 7)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'MANHATTAN') LIMIT 3
+  }
+  if ($vq_n == 6)
+  {
+    --let $vq_query = SELECT id FROM t1 WHERE DISTANCE(v, $q, 'EUCLIDEAN') < 0.5
+  }
+  if ($vq_n == 5)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, w, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(v, $q, 'EUCLIDEAN'), id LIMIT 5
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_query = SELECT t1.id, t2.name FROM t1 JOIN t2 ON t1.id = t2.id ORDER BY DISTANCE(t1.v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY DISTANCE(w, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_query = SELECT id FROM t1 ORDER BY id, DISTANCE(v, $q, 'EUCLIDEAN') LIMIT 3
+  }
+  --echo # $vq_query
+  --source ../include/qa_explain.inc
+  --disable_result_log
+  eval $vq_query;
+  --enable_result_log
+  --dec $vq_n
+}
+--echo # Results of the exact-path queries (sorted where ties could occur).
+--sorted_result
+SELECT id FROM t1 WHERE DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') < 1.5;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN'), id LIMIT 5;
+--sorted_result
+SELECT t1.id, t2.name FROM t1 JOIN t2 ON t1.id = t2.id ORDER BY DISTANCE(t1.v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') DESC LIMIT 3;
+--echo # The EUCLIDEAN_SQUARED index answer equals the exact one.
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN_SQUARED') LIMIT 3;
+--echo # The WHERE-filtered index answer equals the exact one.
+SELECT id FROM t1 IGNORE INDEX (vk) WHERE cat = 3 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[10,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+DROP TABLE t1, t2;

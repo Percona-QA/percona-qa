@@ -1,0 +1,175 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # PS-11751 verification: VIRTUAL generated columns read through the HNSW
+--echo # index (vector_ann) are computed for every row. Before the fix the scan
+--echo # skipped update_generated_read_fields(): every row showed the value left
+--echo # in the record buffer, and WHERE on a virtual column filtered on it.
+--echo # Complements the developer's index_virtual test with: several virtual
+--echo # column types (arithmetic, chained, string, JSON, TEXT length, NULL),
+--echo # a functional index (hidden virtual column), batch refills, restart,
+--echo # prepared statements, a stored-procedure cursor, INSERT ... SELECT and
+--echo # FOR UPDATE. Every check compares a virtual column with its expression
+--echo # recomputed from the base columns of the same row, so the result does
+--echo # not depend on which rows the approximate search returns.
+--echo # Expected everywhere: mismatches 0, checks 1.
+--echo #
+--disable_query_log
+CREATE TABLE t1 (
+  id BIGINT UNSIGNED PRIMARY KEY,
+  v VECTOR(4) NOT NULL,
+  a INT NOT NULL,
+  j JSON,
+  t TEXT,
+  g INT GENERATED ALWAYS AS (id * 2 + a) VIRTUAL,
+  g2 INT GENERATED ALWAYS AS (g + 1) VIRTUAL,
+  gs VARCHAR(30) GENERATED ALWAYS AS (CONCAT('r', id, '-', a)) VIRTUAL,
+  gj VARCHAR(10) GENERATED ALWAYS AS (j->>'$.tag') VIRTUAL,
+  gt INT GENERATED ALWAYS AS (LENGTH(t)) VIRTUAL,
+  gn INT GENERATED ALWAYS AS (IF(id % 4 = 0, NULL, id)) VIRTUAL,
+  s INT GENERATED ALWAYS AS (id * 3) STORED,
+  KEY kg (g),
+  KEY fx ((id * 5)),
+  VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 (id, v, a, j, t)
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 60)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',', (n * 7) % 11, ',', (n * 3) % 13, ',0]')),
+         n % 5, JSON_OBJECT('n', n, 'tag', CONCAT('t', n % 3)), REPEAT('x', n)
+    FROM s;
+ANALYZE TABLE t1;
+SET @q = STRING_TO_VECTOR('[20.4,3.3,5.2,0.1]');
+# The query log stays off: only result sets and echo lines are recorded.
+
+# Number of returned rows whose virtual columns differ from their
+# expressions, for an ANN query with optional WHERE ($vq_where) and LIMIT.
+--let $vq_bad = NOT (g <=> id * 2 + a AND g2 <=> id * 2 + a + 1 AND gs <=> CONCAT('r', id, '-', a) AND gj <=> JSON_UNQUOTE(JSON_EXTRACT(j, '\$.tag')) AND gt <=> LENGTH(t) AND gn <=> IF(id % 4 = 0, NULL, id) AND s <=> id * 3)
+
+--echo # ---- the plan is the vector index scan ----
+--let $vq_p = query_get_value("EXPLAIN SELECT id, g FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5", type, 1)
+--let $vq_k = query_get_value("EXPLAIN SELECT id, g FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5", key, 1)
+--echo plan: $vq_p $vq_k
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 FORCE INDEX (vk) WHERE g > 60 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5", type, 1)
+--echo plan_with_where_on_g: $vq_p
+--let $vq_p = query_get_value("EXPLAIN SELECT id FROM t1 FORCE INDEX (vk) WHERE id * 5 > 150 ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5", type, 1)
+--echo plan_with_functional_index_predicate: $vq_p
+
+--echo # ---- (1) select list, row by row (no derived table) ----
+SELECT g = id * 2 + a AS g_ok, g2 = g + 1 AS g2_ok, gs = CONCAT('r', id, '-', a) AS gs_ok, gj = j->>'$.tag' AS gj_ok, gt = LENGTH(t) AS gt_ok, gn <=> IF(id % 4 = 0, NULL, id) AS gn_ok, s = id * 3 AS s_ok FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 3;
+
+--echo # ---- (2) all columns through a derived table ----
+--let $vq_m = `SELECT SUM($vq_bad) FROM (SELECT * FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 10) d`
+--echo mismatches_limit_10: $vq_m
+
+--echo # ---- (3) the RD-14 symptom: no repeated stale value ----
+--disable_result_log
+SELECT g FROM t1 WHERE id = 1;
+--enable_result_log
+--let $vq_c = `SELECT COUNT(DISTINCT g) = COUNT(*) FROM (SELECT id, g FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 8) d`
+--echo distinct_g_per_row_after_priming: $vq_c
+
+--echo # ---- (4) WHERE on virtual columns ----
+--let $vq_n = 4
+while ($vq_n)
+{
+  if ($vq_n == 4)
+  {
+    --let $vq_w = g > 60
+    --let $vq_wr = id * 2 + a > 60
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_w = gj = 't1'
+    --let $vq_wr = JSON_UNQUOTE(JSON_EXTRACT(j, '\$.tag')) = 't1'
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_w = gn IS NULL
+    --let $vq_wr = id % 4 = 0
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_w = id * 5 > 150
+    --let $vq_wr = id > 30
+  }
+  --let $vq_r = `SELECT COUNT(*) > 0 FROM (SELECT * FROM t1 FORCE INDEX (vk) WHERE $vq_w ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5) d`
+  --let $vq_x = `SELECT COUNT(*) FROM (SELECT * FROM t1 FORCE INDEX (vk) WHERE $vq_w ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5) d WHERE NOT ($vq_wr)`
+  --let $vq_m = `SELECT SUM($vq_bad) FROM (SELECT * FROM t1 FORCE INDEX (vk) WHERE $vq_w ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 5) d`
+  --echo where [$vq_w]: rows_returned $vq_r, rows_violating $vq_x, mismatches $vq_m
+  --dec $vq_n
+}
+
+--echo # ---- (5) many batches: ef_search = 1, LIMIT 45 ----
+SET SESSION innodb_hnsw_ef_search = 1;
+--let $vq_m = `SELECT SUM($vq_bad) FROM (SELECT * FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 45) d`
+--let $vq_r = `SELECT COUNT(*) >= 40 FROM (SELECT * FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 45) d`
+SET SESSION innodb_hnsw_ef_search = DEFAULT;
+--echo mismatches_limit_45_ef_1: $vq_m
+--echo at_least_40_rows: $vq_r
+
+--echo # ---- (6) FOR UPDATE ----
+BEGIN;
+SELECT g = id * 2 + a AS g_ok, gs = CONCAT('r', id, '-', a) AS gs_ok, gn <=> IF(id % 4 = 0, NULL, id) AS gn_ok FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 3 FOR UPDATE;
+COMMIT;
+
+--echo # ---- (7) INSERT ... SELECT copies computed values ----
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, g INT, gs VARCHAR(30), gn INT);
+INSERT INTO t2 SELECT id, g, gs, gn FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 6;
+--let $vq_m = `SELECT COUNT(*) FROM t2 JOIN t1 USING (id) WHERE NOT (t2.g <=> t1.g AND t2.gs <=> t1.gs AND t2.gn <=> t1.gn)`
+--let $vq_c = `SELECT COUNT(*) FROM t2`
+--echo insert_select_rows: $vq_c mismatches_vs_pk: $vq_m
+DROP TABLE t2;
+
+--echo # ---- (8) prepared statement, executed twice ----
+PREPARE ps FROM "SELECT SUM(g <=> id * 2 + a) = COUNT(*) AS ok FROM (SELECT id, a, g FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 7) d";
+EXECUTE ps;
+EXECUTE ps;
+DEALLOCATE PREPARE ps;
+
+--echo # ---- (9) stored procedure with a cursor over the ANN rows ----
+DELIMITER |;
+CREATE PROCEDURE p_cur(OUT bad INT, OUT n INT)
+BEGIN
+  DECLARE done INT DEFAULT 0;
+  DECLARE xid BIGINT UNSIGNED;
+  DECLARE xa, xg INT;
+  DECLARE xgs VARCHAR(30);
+  DECLARE c CURSOR FOR SELECT id, a, g, gs FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 6;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  SET bad = 0, n = 0;
+  OPEN c;
+  l: LOOP
+    FETCH c INTO xid, xa, xg, xgs;
+    IF done THEN LEAVE l; END IF;
+    SET n = n + 1;
+    IF NOT (xg <=> xid * 2 + xa AND xgs <=> CONCAT('r', xid, '-', xa)) THEN SET bad = bad + 1; END IF;
+  END LOOP;
+  CLOSE c;
+END|
+DELIMITER ;|
+CALL p_cur(@bad, @n);
+SELECT @n AS cursor_rows, @bad AS cursor_mismatches;
+DROP PROCEDURE p_cur;
+
+--echo # ---- (10) after a restart (graph loaded from the aux) ----
+--source include/restart_mysqld.inc
+--disable_query_log
+SET @q = STRING_TO_VECTOR('[20.4,3.3,5.2,0.1]');
+--let $vq_m = `SELECT SUM($vq_bad) FROM (SELECT * FROM t1 FORCE INDEX (vk) ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 10) d`
+--echo mismatches_after_restart: $vq_m
+
+DROP TABLE t1;
+--enable_query_log

@@ -1,0 +1,122 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-15: changing the indexed column.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+
+--echo # ---- dimension change ----
+--echo # Populated table: widening is refused because the index needs every
+--echo # row to have exactly N dimensions (the 4-d rows would not); narrowing
+--echo # is refused by the column itself (the rows do not fit).
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+ALTER TABLE t1 MODIFY v VECTOR(8) NOT NULL;
+--error ER_DATA_TOO_LONG
+ALTER TABLE t1 MODIFY v VECTOR(2) NOT NULL;
+SHOW CREATE TABLE t1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # On an empty table the change is accepted and the index follows it.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+ALTER TABLE t1 MODIFY v VECTOR(8) NOT NULL;
+SHOW CREATE TABLE t1;
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+--let $vq_rows = 20
+--let $vq_dim = 8
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+--source ../include/qa_verify.inc
+--echo # Observed (v8): the rejected INSERT above burned label 1, so the 20
+--echo # rows hold labels 2..21 (a gap is allowed, like auto-increment).
+--source ../include/qa_dump.inc
+--source ../include/qa_self_top1.inc
+--echo # Narrowing back with 8-d rows present is refused by the column.
+--error ER_DATA_TOO_LONG
+ALTER TABLE t1 MODIFY v VECTOR(4) NOT NULL;
+--echo # Once the table is empty it is accepted and the index follows it.
+DELETE FROM t1;
+ALTER TABLE t1 MODIFY v VECTOR(4) NOT NULL;
+SHOW CREATE TABLE t1;
+--echo # Too many dimensions: refused by the column before the index sees it.
+--error ER_DATA_TOO_LONG
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0,0,0,0,0]'));
+--echo # Fewer dimensions fit the column but not the index.
+--error ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0]'));
+INSERT INTO t1 (id, v) VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # ---- renames keep the index and the labels ----
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+--source ../include/qa_dump.inc
+ALTER TABLE t1 CHANGE v emb VECTOR(4) NOT NULL;
+SHOW CREATE TABLE t1;
+--source ../include/qa_dump.inc
+SELECT id FROM t1 ORDER BY DISTANCE(emb, STRING_TO_VECTOR('[7,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+ALTER TABLE t1 RENAME COLUMN emb TO v;
+--source ../include/qa_dump.inc
+--source ../include/qa_self_top1.inc
+
+--echo # ---- incompatible changes are refused ----
+--error ER_INDEX_MUST_HAVE_COMPATIBLE_COLUMN
+ALTER TABLE t1 MODIFY v VECTOR(4) NULL;
+--error ER_INDEX_MUST_HAVE_COMPATIBLE_COLUMN,ER_NON_SCALAR_USED_AS_KEY,ER_BLOB_KEY_WITHOUT_LENGTH
+ALTER TABLE t1 MODIFY v BLOB NOT NULL;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_INDEX_MUST_HAVE_COMPATIBLE_COLUMN,ER_WRONG_SUB_KEY,ER_BLOB_KEY_WITHOUT_LENGTH
+ALTER TABLE t1 MODIFY v VARBINARY(16) NOT NULL;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_INDEX_MUST_HAVE_COMPATIBLE_COLUMN,ER_UNSUPPORTED_ACTION_ON_GENERATED_COLUMN,ER_WRONG_USAGE
+ALTER TABLE t1 MODIFY v VECTOR(4) GENERATED ALWAYS AS (STRING_TO_VECTOR('[1,0,0,0]')) VIRTUAL NOT NULL;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE t1;
+--source ../include/qa_verify.inc
+
+--echo # ---- changing another column keeps everything ----
+ALTER TABLE t1 MODIFY c BIGINT;
+ALTER TABLE t1 CHANGE c c2 BIGINT, ALGORITHM=INPLACE;
+--source ../include/qa_dump.inc
+
+--echo # ---- dropping the indexed column drops the index ----
+ALTER TABLE t1 ADD COLUMN w VECTOR(4) NULL;
+UPDATE t1 SET w = v;
+ALTER TABLE t1 MODIFY w VECTOR(4) NOT NULL;
+ALTER TABLE t1 DROP COLUMN v;
+SHOW CREATE TABLE t1;
+--source ../include/qa_ncols.inc
+--source ../include/qa_hidden_col.inc
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+CHECK TABLE t1;
+--echo # A new index on the remaining vector column labels from 1.
+ALTER TABLE t1 ADD VECTOR KEY vw (w) TYPE hnsw (M = 8);
+--source ../include/qa_next_id.inc
+DROP TABLE t1;

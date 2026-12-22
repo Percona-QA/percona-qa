@@ -1,0 +1,95 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--echo #
+--echo # RB-15: point-in-time recovery from the binary log.
+--echo # A vector workload (DML, index DROP/ADD, TRUNCATE) is binlogged, then an
+--echo # "accident" deletes half the rows. The schema is dropped and the
+--echo # binlog replayed with mysqlbinlog up to the position before the
+--echo # accident. The recovered table must equal the pre-accident table, and
+--echo # its graph (rebuilt by replay - the aux is never binlogged) must be
+--echo # clean: invariant holds, every row is top-1 for its own vector.
+--echo # Replayed with --skip-gtids so the server re-executes the events.
+--echo #
+--let $vq_datadir = `SELECT @@datadir`
+CREATE DATABASE pitr;
+FLUSH BINARY LOGS;
+--let $vq_binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+--let $vq_start_pos = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
+
+--echo # ---- the workload ----
+CREATE TABLE pitr.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT,
+                      VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = pitr.t1
+--let $vq_rows = 300
+--source ../include/qa_fill.inc
+UPDATE pitr.t1 SET c = id;
+UPDATE pitr.t1 SET v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id % 10 = 0;
+DELETE FROM pitr.t1 WHERE id % 7 = 0;
+ALTER TABLE pitr.t1 DROP INDEX vk;
+INSERT INTO pitr.t1 VALUES (500, STRING_TO_VECTOR('[500,0,0,0]'), 500);
+ALTER TABLE pitr.t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 16);
+INSERT INTO pitr.t1 VALUES (501, STRING_TO_VECTOR('[501,0,0,0]'), 501);
+CREATE TABLE pitr.t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                      VECTOR KEY vk2 (v) TYPE hnsw (M = 8));
+INSERT INTO pitr.t2 SELECT id, v FROM pitr.t1;
+TRUNCATE TABLE pitr.t2;
+INSERT INTO pitr.t2 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+--let $vq_sum1 = query_get_value(CHECKSUM TABLE pitr.t1, Checksum, 1)
+--let $vq_sum2 = query_get_value(CHECKSUM TABLE pitr.t2, Checksum, 1)
+--let $vq_cnt1 = `SELECT COUNT(*) FROM pitr.t1`
+--let $vq_stop_pos = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
+
+--echo # ---- the accident ----
+DELETE FROM pitr.t1 WHERE id % 2 = 0;
+UPDATE pitr.t2 SET v = STRING_TO_VECTOR('[9,9,9,9]');
+FLUSH BINARY LOGS;
+
+--echo # ---- recovery: drop, replay up to the position before the accident ----
+DROP DATABASE pitr;
+CREATE DATABASE pitr;
+--exec $MYSQL_BINLOG --skip-gtids --start-position=$vq_start_pos --stop-position=$vq_stop_pos $vq_datadir/$vq_binlog > $MYSQLTEST_VARDIR/tmp/qa_rb_15.sql
+--exec $MYSQL --force < $MYSQLTEST_VARDIR/tmp/qa_rb_15.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/qa_rb_15.sql
+
+--echo # ---- checks ----
+SHOW CREATE TABLE pitr.t1;
+--let $vq_now = query_get_value(CHECKSUM TABLE pitr.t1, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_now' = '$vq_sum1'`
+--echo t1_equals_pre_accident: $vq_ok
+--let $vq_now = query_get_value(CHECKSUM TABLE pitr.t2, Checksum, 1)
+--let $vq_ok = `SELECT '$vq_now' = '$vq_sum2'`
+--echo t2_equals_pre_accident: $vq_ok
+--let $vq_now = `SELECT COUNT(*) FROM pitr.t1`
+--let $vq_ok = `SELECT $vq_now = $vq_cnt1`
+--echo t1_row_count_matches: $vq_ok
+--let $vq_tn = pitr/t1
+--let $vq_table = pitr.t1
+--source ../include/qa_invariant.inc
+--source ../include/qa_all_findable.inc
+--let $vq_tn = pitr/t2
+--let $vq_table = pitr.t2
+--source ../include/qa_invariant.inc
+--source ../include/qa_all_findable.inc
+--echo # After a restart (graph loaded from the replayed aux).
+--source include/restart_mysqld.inc
+--let $vq_tn = pitr/t1
+--let $vq_table = pitr.t1
+--source ../include/qa_all_findable.inc
+DROP DATABASE pitr;

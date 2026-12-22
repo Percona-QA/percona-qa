@@ -1,0 +1,65 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--disable_query_log
+call mtr.add_suppression("The table '.*' is full");
+--enable_query_log
+--echo #
+--echo # NE-07 (F9): tablespace full.
+--echo # "The table 't1' is full" is transient: the graph is untouched, a retry
+--echo # succeeds, no corrupt flag. A real full disk cannot be produced inside
+--echo # MTR portably; it is simulated here with the injection the branch uses
+--echo # for exactly this error (DB_OUT_OF_FILE_SPACE from the aux insert). The
+--echo # real disk-full run is manual (README).
+--echo #
+--disable_query_log
+call mtr.add_suppression("The table 't1' is full");
+--enable_query_log
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_rows = 30
+--source ../include/qa_fill.inc
+--source ../include/qa_dump.inc
+SET DEBUG = '+d,vec_aux_insert_transient_fail';
+--error ER_RECORD_FILE_FULL
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+SHOW WARNINGS;
+--echo # The same through a first ADD (the build writes the aux in bulk).
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t2 SELECT * FROM t1;
+--error 0,ER_RECORD_FILE_FULL
+ALTER TABLE t2 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 4), ALGORITHM=COPY;
+--echo # got: $mysql_errname ($mysql_errno)
+SHOW CREATE TABLE t2;
+SET DEBUG = '-d,vec_aux_insert_transient_fail';
+--echo # Graph untouched, not corrupt.
+--source ../include/qa_dump.inc
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+--echo # Retry succeeds.
+INSERT INTO t1 VALUES (100, STRING_TO_VECTOR('[100,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # The error log records the full table (transient, not corruption).
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_only_after = CURRENT_TEST: percona_vector.qa_ne_07
+--let $assert_select = [Cc]orrupt(?!ed=)
+--let $assert_count = 0
+--let $assert_text = A full table is not reported as corruption
+--source include/assert_grep.inc
+DROP TABLE t1, t2;

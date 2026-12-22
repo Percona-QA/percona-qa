@@ -1,0 +1,99 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-20: DROP TABLE and DROP DATABASE.
+--echo # The aux goes with its base table; nothing is left in InnoDB's
+--echo # dictionary or on disk, and DROP waits for sessions using the index.
+--echo #
+--source include/count_sessions.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 100
+--source ../include/qa_fill.inc
+
+--echo # DROP waits for an open transaction that used the index.
+--connect (con1, localhost, root,,)
+BEGIN;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--connection default
+--send DROP TABLE t1
+--connection con1
+let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for table metadata lock' AND info = 'DROP TABLE t1';
+--source include/wait_condition.inc
+--echo # The reader still sees its rows while DROP waits.
+SELECT COUNT(*) FROM t1;
+COMMIT;
+--disconnect con1
+--connection default
+--reap
+--source include/wait_until_count_sessions.inc
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+
+--echo # DROP TABLE of several tables, some with vector indexes.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 16));
+CREATE TABLE t3 (id INT PRIMARY KEY);
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_aux.inc
+DROP TABLE t1, t2, t3;
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+--error ER_BAD_TABLE_ERROR
+DROP TABLE t1;
+DROP TABLE IF EXISTS t1;
+
+--echo # DROP immediately after a restart, before the graph is loaded.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--source ../include/qa_fill.inc
+--source include/restart_mysqld.inc
+DROP TABLE t1;
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+
+--echo # DROP DATABASE.
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE db1.t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = db1.t1
+--source ../include/qa_fill.inc
+--let $vq_tn = db1/t1
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+DROP DATABASE db1;
+SELECT COUNT(*) AS leftovers FROM information_schema.innodb_tables WHERE name LIKE 'db1/%';
+--let $vq_datadir = `SELECT @@datadir`
+--error 1
+--file_exists $vq_datadir/db1
+
+--echo # Recreate the database and the table: clean slate.
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                     VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--source ../include/qa_verify.inc
+--source ../include/qa_next_id.inc
+DROP DATABASE db1;

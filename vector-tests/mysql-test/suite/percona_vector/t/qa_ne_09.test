@@ -1,0 +1,64 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # NE-09: dimension 1.
+--echo # A VECTOR(1) index works; ANN equals the exact ordering.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(1) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 4));
+--let $vq_dim = 1
+--let $vq_rows = 500
+--source ../include/qa_fill.inc
+--let $vq_dim = 4
+ANALYZE TABLE t1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 5;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 5;
+SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 5;
+--echo # Full ordering agrees for LIMIT 50 at several points.
+--let $vq_n = 0
+--let $vq_bad = 0
+--disable_query_log
+while ($vq_n < 10)
+{
+  --let $vq_p = `SELECT $vq_n * 53 + 0.3`
+  --let $vq_a = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[$vq_p]'), 'EUCLIDEAN') LIMIT 50) d`
+  --let $vq_e = `SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[$vq_p]'), 'EUCLIDEAN') LIMIT 50) d`
+  if ($vq_a != $vq_e)
+  {
+    --inc $vq_bad
+  }
+  --inc $vq_n
+}
+--enable_query_log
+--echo ordering_mismatches: $vq_bad
+--echo # Negative values, updates, the wrong dimension.
+INSERT INTO t1 VALUES (1000, STRING_TO_VECTOR('[-5]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[-4]'), 'EUCLIDEAN') LIMIT 1;
+UPDATE t1 SET v = STRING_TO_VECTOR('[1000]') WHERE id = 3;
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[999]'), 'EUCLIDEAN') LIMIT 1;
+--error ER_DATA_TOO_LONG,ER_VECTOR_INDEX_WRONG_DIMENSIONS
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1,2]'));
+--echo # got: $mysql_errname ($mysql_errno)
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--source include/restart_mysqld.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250.4]'), 'EUCLIDEAN') LIMIT 3;
+DROP TABLE t1;

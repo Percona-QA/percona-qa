@@ -1,0 +1,138 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DDL-18: table names and renames.
+--echo # The aux name pattern percona_vec_hnsw_<hex>_<hex> is reserved; renaming
+--echo # a base table (also across schemas) moves its aux with it.
+--echo #
+--echo # ---- reserved names ----
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_1_2 (id INT PRIMARY KEY);
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_0000000000000042_0000000000000099 (id INT PRIMARY KEY);
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE `percona_vec_hnsw_ab_cd` (id INT PRIMARY KEY);
+--echo # Upper-case hex digits in the id fields are still reserved.
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_AB_CD (id INT PRIMARY KEY);
+--echo # The prefix is matched case-sensitively, so an upper-case prefix is an
+--echo # ordinary name (with lower_case_table_names=0).
+CREATE TABLE PERCONA_VEC_HNSW_1_2 (id INT PRIMARY KEY);
+DROP TABLE PERCONA_VEC_HNSW_1_2;
+CREATE TABLE t_ren (id INT PRIMARY KEY);
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_1_2 LIKE t_ren;
+--error ER_WRONG_TABLE_NAME
+CREATE TABLE percona_vec_hnsw_1_2 AS SELECT 1 AS a;
+--echo # REVIEW: temporary tables never get an aux; record whether the name is refused.
+--error 0,ER_WRONG_TABLE_NAME
+CREATE TEMPORARY TABLE percona_vec_hnsw_1_2 (id INT PRIMARY KEY);
+--echo # got: $mysql_errname ($mysql_errno)
+DROP TEMPORARY TABLE IF EXISTS percona_vec_hnsw_1_2;
+--echo # REVIEW: a view is not an InnoDB table; record whether the name is refused.
+--error 0,ER_WRONG_TABLE_NAME
+CREATE VIEW percona_vec_hnsw_1_2 AS SELECT 1 AS a;
+--echo # got: $mysql_errname ($mysql_errno)
+DROP VIEW IF EXISTS percona_vec_hnsw_1_2;
+--error ER_WRONG_TABLE_NAME
+RENAME TABLE t_ren TO percona_vec_hnsw_1_2;
+--error ER_WRONG_TABLE_NAME
+ALTER TABLE t_ren RENAME TO percona_vec_hnsw_1_2;
+--error ER_WRONG_TABLE_NAME
+ALTER TABLE t_ren RENAME TO percona_vec_hnsw_1_2, ALGORITHM=COPY;
+
+--echo # Look-alikes are ordinary names.
+RENAME TABLE t_ren TO percona_vec_hnsw_1_2xyz;
+RENAME TABLE percona_vec_hnsw_1_2xyz TO percona_vec_hnsw_notanid;
+RENAME TABLE percona_vec_hnsw_notanid TO percona_vec_1_2;
+RENAME TABLE percona_vec_1_2 TO vec_hnsw_1_2;
+DROP TABLE vec_hnsw_1_2;
+CREATE TABLE percona_vec_hnsw_1 (id INT PRIMARY KEY);
+DROP TABLE percona_vec_hnsw_1;
+
+--echo # The real aux cannot be reached by name.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_table = t1
+--let $vq_rows = 50
+--source ../include/qa_fill.inc
+--let $vq_aux = `SELECT SUBSTRING_INDEX(name, '/', -1) FROM information_schema.innodb_tables WHERE name LIKE 'test/percona\\_vec\\_hnsw\\_%'`
+--disable_query_log
+--error ER_NO_SUCH_TABLE,ER_WRONG_TABLE_NAME
+eval SELECT * FROM $vq_aux;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_NO_SUCH_TABLE,ER_WRONG_TABLE_NAME,ER_BAD_TABLE_ERROR
+eval DROP TABLE $vq_aux;
+--echo # got: $mysql_errname ($mysql_errno)
+--error ER_NO_SUCH_TABLE,ER_WRONG_TABLE_NAME
+eval RENAME TABLE $vq_aux TO stolen;
+--echo # got: $mysql_errname ($mysql_errno)
+--enable_query_log
+SHOW TABLES;
+
+--echo # ---- renaming the base table ----
+RENAME TABLE t1 TO t2;
+--let $vq_tn = test/t2
+--let $vq_table = t2
+--source ../include/qa_aux.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+ALTER TABLE t2 RENAME TO t3;
+ALTER TABLE t3 RENAME TO t4, ALGORITHM=INPLACE;
+--let $vq_tn = test/t4
+--let $vq_table = t4
+--source ../include/qa_verify.inc
+--echo # Rename together with a change.
+ALTER TABLE t4 RENAME TO t1, ADD COLUMN c INT;
+--let $vq_tn = test/t1
+--let $vq_table = t1
+--source ../include/qa_verify.inc
+--echo # Swap two tables in one RENAME.
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, c INT);
+RENAME TABLE t1 TO tmp, t2 TO t1, tmp TO t2;
+SHOW CREATE TABLE t1;
+SHOW CREATE TABLE t2;
+--let $vq_tn = test/t2
+--let $vq_table = t2
+--source ../include/qa_verify.inc
+DROP TABLE t1;
+
+--echo # ---- across schemas ----
+CREATE DATABASE db2;
+RENAME TABLE test.t2 TO db2.t2;
+--let $vq_tn = db2/t2
+--let $vq_table = db2.t2
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+--let $vq_tn = test/t2
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc
+--let $vq_tn = db2/t2
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+--source include/restart_mysqld.inc
+--source ../include/qa_verify.inc
+--source ../include/qa_self_top1.inc
+ALTER TABLE db2.t2 RENAME TO test.t2;
+--let $vq_tn = test/t2
+--let $vq_table = t2
+--source ../include/qa_verify.inc
+DROP DATABASE db2;
+DROP TABLE t2;
+--source ../include/qa_aux.inc
+--source ../include/qa_files.inc

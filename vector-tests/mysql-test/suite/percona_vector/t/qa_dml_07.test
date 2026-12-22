@@ -1,0 +1,46 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--echo #
+--echo # DML-07: UPDATE of PK and vector in one statement.
+--echo # Exactly one new label, not two.
+--echo #
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 20
+--source ../include/qa_fill.inc
+--source ../include/qa_next_id.inc
+UPDATE t1 SET id = 70, v = STRING_TO_VECTOR('[700,0,0,0]') WHERE id = 7;
+--echo # One label for the UPDATE: previous probe + 2 (probe + UPDATE), not + 3.
+--source ../include/qa_next_id.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[700,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # [7.3]: a stale node for row 7 would win (0.3); row 8 (0.7) must.
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[7.3,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--echo # Same, with the SET order reversed.
+UPDATE t1 SET v = STRING_TO_VECTOR('[800,0,0,0]'), id = 80 WHERE id = 8;
+--source ../include/qa_next_id.inc
+--echo # Three rows in one statement: three new labels.
+UPDATE t1 SET id = id + 1000, v = STRING_TO_VECTOR(CONCAT('[', id + 1000, ',0,0,0]')) WHERE id BETWEEN 1 AND 3;
+--source ../include/qa_next_id.inc
+--source ../include/qa_dump.inc
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1002,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+--let $vq_allow_orphans = 1
+--source ../include/qa_invariant.inc
+--let $vq_allow_orphans = 0
+DROP TABLE t1;

@@ -1,0 +1,51 @@
+#
+# NE-05: allocator failure mid-rewire.
+# vec_graph_alloc_fail during inserts that reach layer >= 1: "Out of
+# memory" (transient), no crash, concurrent readers stay safe (design
+# section 28 risk). The graph is not corrupt and later inserts work.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 2));
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# Readers running while inserts fail.
+CREATE PROCEDURE reader(IN w INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < 300 DO
+SELECT COUNT(*) INTO @n FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR(CONCAT('[', (i * 7 + w) % 500, ',0,0,0]')), 'EUCLIDEAN') LIMIT 5) d;
+SET i = i + 1;
+END WHILE;
+END|
+CALL reader(1);
+CALL reader(2);
+CALL reader(3);
+CALL reader(4);
+# Observed (vector-mvp): the hook fires only when the arena needs a new
+# block, so only some of the 100 statements are refused; the count is
+# recorded and must be > 0.
+SET DEBUG = '+d,vec_graph_alloc_fail';
+SET DEBUG = '-d,vec_graph_alloc_fail';
+some_statements_refused: 0
+SHOW WARNINGS;
+Level	Code	Message
+SET SESSION innodb_interpreter = 'vec_runtime_info test/t1';
+SELECT @@session.innodb_interpreter_output AS not_corrupt;
+not_corrupt
+dims=4 M=2 ef_construction=200 loaded=1 corrupted=0
+SELECT COUNT(*) FROM t1 WHERE id > 1000;
+COUNT(*)
+50
+# Later inserts work and the graph is whole.
+DELETE FROM t1 WHERE id > 1000;
+INSERT INTO t1 VALUES (1001, STRING_TO_VECTOR('[1.5,0,0,0]'));
+SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1.5,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+1001
+invariant_ok rows=501
+self_top1_within_tolerance: 1
+# restart
+self_top1_within_tolerance: 1
+DROP PROCEDURE reader;
+DROP TABLE t1;

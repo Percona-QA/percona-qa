@@ -1,0 +1,127 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--echo #
+--echo # CC-10: DDL against in-flight DML and scans.
+--echo # An ANN scan and inserts are running while DROP INDEX, TRUNCATE, RENAME
+--echo # and OPTIMIZE are issued: each DDL waits for the MDL; no
+--echo # get_ref_count()==0 assertion; no leaked scan.
+--echo #
+--source include/count_sessions.inc
+--let $vq_tn = test/t1
+--let $vq_table = t1
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--let $vq_rows = 500
+--source ../include/qa_fill.inc
+ANALYZE TABLE t1;
+
+--let $vq_n = 5
+while ($vq_n)
+{
+  if ($vq_n == 5)
+  {
+    --let $vq_ddl = ALTER TABLE t1 DROP INDEX vk, ADD VECTOR INDEX vk (v) TYPE hnsw (M = 12)
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_ddl = OPTIMIZE TABLE t1
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_ddl = RENAME TABLE t1 TO t1_tmp, t1_tmp TO t1
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_ddl = ALTER TABLE t1 DROP INDEX vk
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_ddl = TRUNCATE TABLE t1
+  }
+  --echo # ---- $vq_ddl vs an open ANN scan and a pending insert ----
+  --connect (scan, localhost, root,,)
+  BEGIN;
+  --disable_result_log
+  SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[250,0,0,0]'), 'EUCLIDEAN') LIMIT 5;
+  --enable_result_log
+  --connect (ins, localhost, root,,)
+  BEGIN;
+  INSERT INTO t1 VALUES (100000, STRING_TO_VECTOR('[1,2,3,4]'));
+  --connect (ddl, localhost, root,,)
+  --send_eval $vq_ddl
+  --connection default
+  let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+    WHERE state = 'Waiting for table metadata lock';
+  --source include/wait_condition.inc
+  --echo # The DDL waits; the scan's transaction still reads.
+  --connection scan
+  SELECT COUNT(*) FROM t1;
+  COMMIT;
+  --connection ins
+  ROLLBACK;
+  --connection ddl
+  --disable_result_log
+  --reap
+  --enable_result_log
+  --disconnect ddl
+  --disconnect ins
+  --disconnect scan
+  --connection default
+  --source include/wait_until_count_sessions.inc
+  SHOW CREATE TABLE t1;
+  if (`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = 'test' AND table_name = 't1' AND index_name = 'vk'`)
+  {
+    --let $vq_allow_orphans = 1
+    --source ../include/qa_invariant.inc
+  }
+  --dec $vq_n
+}
+--echo # ---- DROP TABLE while an ANN cursor is open in a stored procedure ----
+ALTER TABLE t1 ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);
+--let $vq_rows = 200
+--source ../include/qa_fill.inc
+DELIMITER |;
+CREATE PROCEDURE slow_scan()
+BEGIN
+  DECLARE done INT DEFAULT 0;
+  DECLARE x BIGINT;
+  DECLARE c CURSOR FOR SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[100,0,0,0]'), 'EUCLIDEAN') LIMIT 50;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  OPEN c;
+  l: LOOP
+    FETCH c INTO x;
+    IF done THEN LEAVE l; END IF;
+    DO SLEEP(0.01);
+  END LOOP;
+  CLOSE c;
+END|
+DELIMITER ;|
+--connect (scan, localhost, root,,)
+--send CALL slow_scan()
+--connection default
+DROP TABLE t1;
+--connection scan
+--error 0,ER_NO_SUCH_TABLE
+--reap
+--echo # got: $mysql_errname ($mysql_errno)
+--disconnect scan
+--connection default
+--source include/wait_until_count_sessions.inc
+DROP PROCEDURE slow_scan;
+--source ../include/qa_no_leftovers.inc

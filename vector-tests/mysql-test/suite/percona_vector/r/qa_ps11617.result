@@ -1,0 +1,71 @@
+#
+# PS-11617 verification: a same-name DROP + ADD of a vector index with
+# different parameters rebuilds the index; the same parameters written
+# differently keep it. Complements the developer's index_replace_params
+# with: each parameter changed on its own on a 100-row table (graph
+# checked after every step), explicit ALGORITHM=INPLACE / COPY, a change
+# combined with ADD COLUMN, a rebuild refused by the memory cap (old
+# index kept), restart, the repair of a corrupt index by a same-name
+# change, and an ANN reader while the same-name rebuild is in progress
+# (the path PS-11615 fixed, which a no-op never reached).
+# Each step prints: rebuilt (INDEX_ID changed), the parameters in SHOW
+# CREATE TABLE, and the runtime's M and ef_construction.
+#
+# ---- each parameter on its own ----
+(a) M 8 -> 12: rebuilt=1 params=`hnsw` (`M`=12, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=12 ef_construction=200 corrupted=0
+invariant_ok rows=100
+self_top1_within_tolerance: 1
+(b) ef_construction 200 -> 300: rebuilt=1 params=`hnsw` (`M`=12, `ef_construction`=300, `metric`=`euclidean`) runtime: dims=4 M=12 ef_construction=300 corrupted=0
+invariant_ok rows=100
+self_top1_within_tolerance: 1
+(c) identical definition: rebuilt=0 params=`hnsw` (`M`=12, `ef_construction`=300, `metric`=`euclidean`) runtime: dims=4 M=12 ef_construction=300 corrupted=0
+invariant_ok rows=100
+(d) same parameters, other order, case and zeros: rebuilt=0 params=`hnsw` (`M`=12, `ef_construction`=300, `metric`=`euclidean`) runtime: dims=4 M=12 ef_construction=300 corrupted=0
+invariant_ok rows=100
+(e) metric euclidean -> cosine: rebuilt=1 params=`hnsw` (`M`=12, `ef_construction`=300, `metric`=`cosine`) runtime: dims=4 M=12 ef_construction=300 corrupted=0
+invariant_ok rows=100
+# The cosine index serves COSINE queries. The plan is read after
+# ANALYZE TABLE: right after the rebuild a LIMIT 3 query got ALL (see
+# qa_repro_cosine_plan).
+cosine index, FORCE INDEX: plan vector_ann vk, top-1 is the exact COSINE nearest: 1
+cosine index after ANALYZE: COSINE query plan vector_ann, EUCLIDEAN query plan ALL
+# ---- algorithms and combinations ----
+(f) back to euclidean, M 16, ALGORITHM=INPLACE: rebuilt=1 params=`hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=16 ef_construction=200 corrupted=0
+invariant_ok rows=100
+self_top1_within_tolerance: 1
+euclidean index: EUCLIDEAN query plan vector_ann, COSINE query plan ALL
+(g) M 16 -> 10 with ADD COLUMN c: rebuilt=1 params=`hnsw` (`M`=10, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=10 ef_construction=200 corrupted=0
+invariant_ok rows=100
+self_top1_within_tolerance: 1
+column_c_added: 1
+(h) M 10 -> 14, ALGORITHM=COPY: rebuilt=1 params=`hnsw` (`M`=14, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=14 ef_construction=200 corrupted=0
+invariant_ok rows=100
+self_top1_within_tolerance: 1
+# ---- a refused rebuild keeps the old index ----
+ERROR HY000: Memory capacity of 4096 bytes for 'innodb_hnsw_max_memory' exceeded. The vector index graph was left unchanged. Raise innodb_hnsw_max_memory and retry.
+(i) M 14 -> 20 under a 4 KB memory cap: error=ER_CAPACITY_EXCEEDED rebuilt=0 params=`hnsw` (`M`=14, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=14 ef_construction=200 corrupted=0
+invariant_ok rows=100
+# ---- restart: the new parameters persist ----
+# restart
+after restart: params=`hnsw` (`M`=14, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=14 ef_construction=200 corrupted=0
+self_top1_within_tolerance: 1
+# ---- repairing a corrupt index with a same-name change ----
+# restart
+corrupted by the hook: ER_INNODB_INDEX_CORRUPT
+# The identical definition is still a no-op, so it does not repair.
+(j) identical definition on a corrupt index: rebuilt=0 params=`hnsw` (`M`=14, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=14 ef_construction=200 corrupted=0
+invariant_ok rows=100
+ann after (j): [ER_INDEX_CORRUPT]
+# A same-name change of M rebuilds and repairs it.
+(k) M 14 -> 8 on a corrupt index: rebuilt=1 params=`hnsw` (`M`=8, `ef_construction`=200, `metric`=`euclidean`) runtime: dims=4 M=8 ef_construction=200 corrupted=0
+invariant_ok rows=100
+self_top1_within_tolerance: 1
+ann after (k): []
+# ---- an ANN reader while the same-name rebuild is in progress ----
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+alter_parked_at_lock_downgrade: 1
+mid_alter: plan vector_ann key vk top1 3
+after_alter: params=`hnsw` (`M`=16, `ef_construction`=200, `metric`=`euclidean`) top1 3
+invariant_ok rows=200
+include/assert_grep.inc [No vector runtime errors or assertions]

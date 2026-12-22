@@ -1,0 +1,92 @@
+#
+# DDL-31 (vector-mvp): aux metadata in INFORMATION_SCHEMA on any build.
+# vector-mvp fixed a release-build gap: reading an aux table's index
+# records parsed its name only inside ut_d(), so release builds never
+# set the parent id. Run this on a RELEASE build as well as debug; the
+# result must be the same on both. No debug-only commands here.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')), (2, STRING_TO_VECTOR('[2,0,0,0]'));
+# ---- after CREATE ----
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS aux_name, t.row_format, t.space_type
+FROM information_schema.innodb_tables t WHERE t.name LIKE '%/percona_vec_hnsw_%' ORDER BY aux_name;
+aux_name	row_format	space_type
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic	Single
+SELECT COUNT(*) AS aux_named_after_parent FROM information_schema.innodb_tables a
+JOIN information_schema.innodb_tables p
+ON a.name LIKE CONCAT(SUBSTRING_INDEX(p.name, '/', 1), '/percona_vec_hnsw_', LPAD(LOWER(HEX(p.table_id)), 16, '0'), '_%')
+WHERE p.name NOT LIKE '%/percona_vec_hnsw_%';
+aux_named_after_parent
+1
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS table_name, i.name AS index_name, i.n_fields
+FROM information_schema.innodb_indexes i JOIN information_schema.innodb_tables t USING (table_id)
+WHERE t.name LIKE '%/percona_vec_hnsw_%' OR t.name LIKE '%/t1' OR t.name LIKE '%/t2' ORDER BY table_name, index_name;
+table_name	index_name	n_fields
+test/percona_vec_hnsw_<TID>_<IID>	VEC_AUX_TABLE_PK	7
+test/t1	PRIMARY	5
+test/t1	vk	1
+SELECT REGEXP_REPLACE(name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS space_name, row_format
+FROM information_schema.innodb_tablespaces WHERE name LIKE '%/percona_vec_hnsw_%' ORDER BY space_name;
+space_name	row_format
+test/percona_vec_hnsw_<TID>_<IID>	Dynamic
+# ---- after a replace, a rename and a cross-schema move ----
+ALTER TABLE t1 DROP KEY vk, ADD VECTOR KEY vk2 (v) TYPE hnsw (M = 4);
+RENAME TABLE t1 TO t2;
+CREATE DATABASE db2;
+RENAME TABLE t2 TO db2.t1;
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS aux_name, t.row_format, t.space_type
+FROM information_schema.innodb_tables t WHERE t.name LIKE '%/percona_vec_hnsw_%' ORDER BY aux_name;
+aux_name	row_format	space_type
+db2/percona_vec_hnsw_<TID>_<IID>	Dynamic	Single
+SELECT COUNT(*) AS aux_named_after_parent FROM information_schema.innodb_tables a
+JOIN information_schema.innodb_tables p
+ON a.name LIKE CONCAT(SUBSTRING_INDEX(p.name, '/', 1), '/percona_vec_hnsw_', LPAD(LOWER(HEX(p.table_id)), 16, '0'), '_%')
+WHERE p.name NOT LIKE '%/percona_vec_hnsw_%';
+aux_named_after_parent
+1
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS table_name, i.name AS index_name, i.n_fields
+FROM information_schema.innodb_indexes i JOIN information_schema.innodb_tables t USING (table_id)
+WHERE t.name LIKE '%/percona_vec_hnsw_%' OR t.name LIKE '%/t1' OR t.name LIKE '%/t2' ORDER BY table_name, index_name;
+table_name	index_name	n_fields
+db2/percona_vec_hnsw_<TID>_<IID>	VEC_AUX_TABLE_PK	7
+db2/t1	PRIMARY	5
+db2/t1	vk2	1
+SELECT REGEXP_REPLACE(name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS space_name, row_format
+FROM information_schema.innodb_tablespaces WHERE name LIKE '%/percona_vec_hnsw_%' ORDER BY space_name;
+space_name	row_format
+db2/percona_vec_hnsw_<TID>_<IID>	Dynamic
+# ---- after a restart (the DD reload path) ----
+# restart
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS aux_name, t.row_format, t.space_type
+FROM information_schema.innodb_tables t WHERE t.name LIKE '%/percona_vec_hnsw_%' ORDER BY aux_name;
+aux_name	row_format	space_type
+db2/percona_vec_hnsw_<TID>_<IID>	Dynamic	Single
+SELECT COUNT(*) AS aux_named_after_parent FROM information_schema.innodb_tables a
+JOIN information_schema.innodb_tables p
+ON a.name LIKE CONCAT(SUBSTRING_INDEX(p.name, '/', 1), '/percona_vec_hnsw_', LPAD(LOWER(HEX(p.table_id)), 16, '0'), '_%')
+WHERE p.name NOT LIKE '%/percona_vec_hnsw_%';
+aux_named_after_parent
+1
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS table_name, i.name AS index_name, i.n_fields
+FROM information_schema.innodb_indexes i JOIN information_schema.innodb_tables t USING (table_id)
+WHERE t.name LIKE '%/percona_vec_hnsw_%' OR t.name LIKE '%/t1' OR t.name LIKE '%/t2' ORDER BY table_name, index_name;
+table_name	index_name	n_fields
+db2/percona_vec_hnsw_<TID>_<IID>	VEC_AUX_TABLE_PK	7
+db2/t1	PRIMARY	5
+db2/t1	vk2	1
+SELECT REGEXP_REPLACE(name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS space_name, row_format
+FROM information_schema.innodb_tablespaces WHERE name LIKE '%/percona_vec_hnsw_%' ORDER BY space_name;
+space_name	row_format
+db2/percona_vec_hnsw_<TID>_<IID>	Dynamic
+SELECT id FROM db2.t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[2,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
+id
+2
+# ---- after DROP: nothing left ----
+DROP DATABASE db2;
+SELECT REGEXP_REPLACE(t.name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS aux_name, t.row_format, t.space_type
+FROM information_schema.innodb_tables t WHERE t.name LIKE '%/percona_vec_hnsw_%' ORDER BY aux_name;
+aux_name	row_format	space_type
+SELECT REGEXP_REPLACE(name, '_[0-9a-f]{16}_[0-9a-f]{16}', '_<TID>_<IID>') AS space_name, row_format
+FROM information_schema.innodb_tablespaces WHERE name LIKE '%/percona_vec_hnsw_%' ORDER BY space_name;
+space_name	row_format

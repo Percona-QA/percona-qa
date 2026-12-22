@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # NE-18: non-InnoDB engines.
+--echo # A vector key on MyISAM, MEMORY, ARCHIVE, CSV, BLACKHOLE: "The used
+--echo # table type doesn't support vector indexes". MyRocks is covered by
+--echo # qa_ne_18_rocksdb. Any build.
+--echo #
+--let $vq_n = 5
+while ($vq_n)
+{
+  if ($vq_n == 5)
+  {
+    --let $vq_engine = MyISAM
+  }
+  if ($vq_n == 4)
+  {
+    --let $vq_engine = MEMORY
+  }
+  if ($vq_n == 3)
+  {
+    --let $vq_engine = ARCHIVE
+  }
+  if ($vq_n == 2)
+  {
+    --let $vq_engine = CSV
+  }
+  if ($vq_n == 1)
+  {
+    --let $vq_engine = BLACKHOLE
+  }
+  --source ../include/qa_ne_18_engine.inc
+  --dec $vq_n
+}
+--echo # Temporary tables (InnoDB and the TempTable engine) are refused too (DDL-05 h).
+--error ER_NOT_SUPPORTED_YET,ER_TABLE_CANT_HANDLE_INDEX
+CREATE TEMPORARY TABLE tt (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                           VECTOR KEY vk (v) TYPE hnsw (M = 8));
+--echo # got: $mysql_errname ($mysql_errno)
+--echo # Implicit internal temporary tables built from a vector table work.
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]'), 1), (2, STRING_TO_VECTOR('[2,0,0,0]'), 1),
+                      (3, STRING_TO_VECTOR('[3,0,0,0]'), 2);
+SELECT g, COUNT(*) FROM t1 GROUP BY g ORDER BY g;
+SELECT DISTINCT g FROM t1 ORDER BY g;
+DROP TABLE t1;

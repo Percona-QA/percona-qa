@@ -1,0 +1,64 @@
+# Copyright (c) 2026 Percona LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301
+# USA
+
+--echo #
+--echo # RD-09: ANN inside subqueries and derived tables.
+--echo # The index is used only where the query-block shape holds; results
+--echo # equal the exact path. Any build.
+--echo #
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL, g INT,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY, tag VARCHAR(10));
+--disable_query_log
+INSERT INTO t1
+  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100)
+  SELECT n, STRING_TO_VECTOR(CONCAT('[', n, ',0,0,0]')), n % 4 FROM s;
+INSERT INTO t2 SELECT id, CONCAT('t', id) FROM t1;
+--enable_query_log
+ANALYZE TABLE t1, t2;
+--echo # Derived table.
+--replace_column 10 # 11 #
+EXPLAIN SELECT * FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d;
+SELECT * FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d ORDER BY id;
+--echo # Derived table joined back.
+--replace_column 10 # 11 #
+EXPLAIN SELECT t2.tag FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d JOIN t2 USING (id);
+SELECT t2.tag FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d JOIN t2 USING (id) ORDER BY t2.tag;
+--echo # IN subquery (LIMIT in IN needs a derived wrapper).
+--replace_column 10 # 11 #
+EXPLAIN SELECT tag FROM t2 WHERE id IN (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50.3,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d);
+SELECT tag FROM t2 WHERE id IN (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[50.3,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d) ORDER BY tag;
+--echo # Scalar subquery in the select list.
+SELECT (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[70,0,0,0]'), 'EUCLIDEAN') LIMIT 1) AS nearest;
+--echo # Correlated: nearest row to each t2 row's own vector (exact path).
+--replace_column 10 # 11 #
+EXPLAIN SELECT t2.id, (SELECT t1.id FROM t1 WHERE t1.id <> t2.id ORDER BY DISTANCE(t1.v, (SELECT v FROM t1 x WHERE x.id = t2.id), 'EUCLIDEAN') LIMIT 1) AS nn FROM t2 WHERE t2.id <= 3;
+SELECT t2.id, (SELECT t1.id FROM t1 WHERE t1.id <> t2.id ORDER BY DISTANCE(t1.v, (SELECT v FROM t1 x WHERE x.id = t2.id), 'EUCLIDEAN'), t1.id LIMIT 1) AS nn FROM t2 WHERE t2.id <= 3;
+--echo # CTE.
+WITH nn AS (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3)
+SELECT id FROM nn ORDER BY id;
+--replace_column 10 # 11 #
+EXPLAIN WITH nn AS (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3) SELECT id FROM nn;
+--echo # Derived without LIMIT is merged: no index (ORDER BY is dropped).
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM (SELECT id, v FROM t1) d ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--sorted_result
+SELECT id FROM (SELECT id, v FROM t1) d ORDER BY DISTANCE(v, STRING_TO_VECTOR('[30,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
+--echo # EXISTS with an ANN inner block.
+SELECT COUNT(*) FROM t2 WHERE EXISTS (SELECT 1 FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d WHERE d.id = t2.id);
+--echo # Exact-path equivalents.
+SELECT id FROM (SELECT id FROM t1 IGNORE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d ORDER BY id;
+DROP TABLE t1, t2;

@@ -1,0 +1,96 @@
+#
+# CC-03: searches during inserts.
+# 8 readers + 8 writers (16 + 16 for 10 minutes in the stress runs):
+# no crash; readers never see uncommitted rows; order stays ascending.
+# Writers commit rows with v[3] = 0 and roll back rows with v[3] = 999;
+# a reader that ever returns a v[3] = 999 row saw uncommitted data.
+#
+CREATE TABLE t1 (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+VECTOR KEY vk (v) TYPE hnsw (M = 8));
+CREATE TABLE findings (w INT, queries INT, dirty INT, order_violations INT, short_results INT);
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+CREATE PROCEDURE worker(IN w INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE done INT DEFAULT 0;
+DECLARE d DOUBLE;
+DECLARE marker DOUBLE;
+DECLARE prev DOUBLE;
+DECLARE nq INT DEFAULT 0;
+DECLARE dirty INT DEFAULT 0;
+DECLARE bad INT DEFAULT 0;
+DECLARE shortr INT DEFAULT 0;
+DECLARE n INT;
+DECLARE c CURSOR FOR
+SELECT DISTANCE(v, @vq_q, 'EUCLIDEAN'), ABS(DISTANCE(v, STRING_TO_VECTOR('[0,0,0,1]'), 'DOT'))
+FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+IF w % 2 = 0 THEN
+WHILE i < 400 DO
+INSERT INTO t1 VALUES (100000 * w + i, STRING_TO_VECTOR(CONCAT('[', 500 + (i % 50) + w / 100, ',', i, ',0,0]')));
+START TRANSACTION;
+INSERT INTO t1 VALUES (100000 * w + 50000 + i, STRING_TO_VECTOR(CONCAT('[', 500 + (i % 50), ',', i, ',0,999]')));
+DO SLEEP(0);
+ROLLBACK;
+SET i = i + 1;
+END WHILE;
+ELSE
+WHILE i < 400 DO
+SET @vq_q = STRING_TO_VECTOR(CONCAT('[', 500 + (i % 50), ',', i, ',0,500]'));
+SET done = 0, prev = NULL, n = 0;
+OPEN c;
+rd: LOOP
+FETCH c INTO d, marker;
+IF done THEN LEAVE rd; END IF;
+SET n = n + 1;
+IF marker > 998 THEN SET dirty = dirty + 1; END IF;
+IF prev IS NOT NULL AND d < prev THEN SET bad = bad + 1; END IF;
+SET prev = d;
+END LOOP;
+CLOSE c;
+IF n < 10 THEN SET shortr = shortr + 1; END IF;
+SET nq = nq + 1, i = i + 1;
+END WHILE;
+INSERT INTO findings VALUES (w, nq, dirty, bad, shortr);
+END IF;
+END|
+# The readers' cursor query uses a user variable: record its plan.
+SET @vq_q = STRING_TO_VECTOR('[510,5,0,500]');
+EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, @vq_q, 'EUCLIDEAN') LIMIT 10;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,(@`vq_q`),'EUCLIDEAN') limit 10
+CALL worker(1);
+CALL worker(2);
+CALL worker(3);
+CALL worker(4);
+CALL worker(5);
+CALL worker(6);
+CALL worker(7);
+CALL worker(8);
+CALL worker(9);
+CALL worker(10);
+CALL worker(11);
+CALL worker(12);
+CALL worker(13);
+CALL worker(14);
+CALL worker(15);
+CALL worker(16);
+SELECT COUNT(*) AS readers, SUM(queries) AS queries, SUM(dirty) AS dirty_rows_seen,
+SUM(order_violations) AS order_violations, SUM(short_results) AS short_results
+FROM findings;
+readers	queries	dirty_rows_seen	order_violations	short_results
+8	3200	0	0	0
+# No rolled-back row is in the table; committed rows all have nodes.
+SELECT COUNT(*) AS rolled_back_rows_present FROM t1 WHERE id % 100000 >= 50000;
+rolled_back_rows_present
+0
+invariant_ok rows=5200
+SELECT @@session.innodb_interpreter_output AS vec_aux_verify;
+vec_aux_verify
+nodes=8400 distinct_ids=8400 distinct_base_pks=8400 dup_ids=0 dup_base_pks=0 labels_contiguous_from_1=1
+DROP PROCEDURE worker;
+DROP TABLE t1, findings;
