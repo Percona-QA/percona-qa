@@ -87,6 +87,7 @@ use Time::HiRes qw(time);
 use GenTest;
 use GenTest::Constants;
 use GenTest::Reporter;
+use GenTest::VectorQuery;
 
 my %first;          # table => { t, rows, recall10, p95 }
 my %xfail;          # "kind:table" => number of expected failures seen
@@ -172,12 +173,9 @@ sub perturb_vector_string {
 	return '[' . join(',', map { sprintf('%.4f', $_ + (rand() * 2 - 1) * $noise) } @c) . ']';
 }
 
-# From the text of SHOW CREATE TABLE: (key name, column, the whole key clause) of the first VECTOR key, or ().
-# The server prints it as  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)  with an optional COMMENT; the clause is re-usable in ADD.
+# (key name, column, key clause) of the table's vector index, see GenTest::VectorQuery::vector_key.
 sub parse_vector_key {
-	my ($create) = @_;
-	return () unless defined $create && $create =~ /(VECTOR\s+KEY\s+`?(\w+)`?\s*\(\s*`?(\w+)`?\s*\)(?:[^,\n()]|\([^)\n]*\))*)/i;
-	return ($2, $3, $1);
+	return GenTest::VectorQuery::vector_key(@_);
 }
 
 # What a fresh index would gain over the live one (rebuilt - live); undef if either is unknown.
@@ -267,6 +265,13 @@ sub recall_over {
 	return ($n ? $sum / $n : undef, $cok, $cn, \@f);
 }
 
+# Does ORDER BY distance ... LIMIT $k on $T go through the vector index?  A scan would score perfect recall and hide decay.
+sub ann_indexed {
+	my ($dbh, $T, $qs, $k) = @_;
+	my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs'), 'EUCLIDEAN')";
+	return GenTest::VectorQuery::uses_vector_index($dbh, "SELECT $dist AS d FROM $T ORDER BY $dist LIMIT $k");
+}
+
 # recall@10 of a FRESH vector index built over a copy of the table's current rows, on the same queries; undef if the
 # table is too big, has no parsable vector key, or any step fails.  The copy lives only for the duration of the call.
 sub measure_rebuilt {
@@ -284,7 +289,8 @@ sub measure_rebuilt {
 		$dbh->do($sql);
 		if ($dbh->err) { $ok = 0; last; }
 	}
-	($r10) = recall_over($dbh, $T2, 10, $queries) if $ok;
+	$dbh->do("ANALYZE TABLE $T2") if $ok;     # a private copy: give the optimizer real row counts
+	($r10) = recall_over($dbh, $T2, 10, $queries) if $ok && ann_indexed($dbh, $T2, $queries->[0], 10);
 	$dbh->do("DROP TABLE IF EXISTS $T2");
 	return $r10;
 }
@@ -316,6 +322,7 @@ sub measure_table {
 	# recall and completeness
 	foreach my $k (10, 100) {
 		next if $rows < $k;
+		if (!ann_indexed($dbh, $T, $qs[0], $k)) { push @{$s{no_index}}, $k; next; }
 		my ($rec, $cok, $cn, $f) = recall_over($dbh, $T, $k, \@qs);
 		$s{"recall$k"} = $rec;
 		$s{complete_ok} += $cok; $s{complete_n} += $cn;
@@ -324,7 +331,12 @@ sub measure_table {
 
 	# reachability: each sampled seed row must be the nearest neighbour of its own vector
 	my $label = $ENV{VECTOR_DRIFT_REACH_LABEL} || 'seed';
-	my $ids = $dbh->selectcol_arrayref("SELECT id FROM $T WHERE label = " . $dbh->quote($label) . " ORDER BY RAND() LIMIT 40");
+	my $ids = [];
+	if (ann_indexed($dbh, $T, $qs[0], 1)) {
+		$ids = $dbh->selectcol_arrayref("SELECT id FROM $T WHERE label = " . $dbh->quote($label) . " ORDER BY RAND() LIMIT 40");
+	} else {
+		push @{$s{no_index}}, 1;
+	}
 	my @miss;
 	foreach my $id (@{$ids || []}) {
 		# returns ('skip') when there is no evidence (SQL error, row vanished), ('none') when the ANN answered
@@ -354,7 +366,7 @@ sub measure_table {
 
 	# latency: ANN LIMIT 10 against the exact scan, same queries
 	my (@ann, @scan);
-	foreach my $i (0 .. 9) {
+	foreach my $i (ann_indexed($dbh, $T, $qs[0], 10) ? (0 .. 9) : ()) {
 		my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs[$i]'), 'EUCLIDEAN')";
 		my $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T ORDER BY $dist LIMIT 10"); push @ann, 1000 * (time - $t0);
 		if ($i < 4) { $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T USE INDEX () ORDER BY $dist LIMIT 10"); push @scan, 1000 * (time - $t0); }
@@ -398,6 +410,8 @@ sub monitor {
 		if ($s->{skipped}) { say("VectorRecallDrift t=${t}s table=$table rows=$s->{rows} (too few rows to measure)"); next; }
 		$first{$table} ||= { t => $t, rows => $s->{rows}, recall10 => $s->{recall10}, p95 => $s->{p95} };
 		say(format_sample($s, $first{$table}));
+		say("VectorRecallDrift t=${t}s table=$table: no verdict for LIMIT " . join(',', @{$s->{no_index}}) . ", the plan does not use the vector index")
+			if $s->{no_index};
 
 		# latency: only a regression that persists for several samples in a row counts
 		my $lat = latency_regression($s);

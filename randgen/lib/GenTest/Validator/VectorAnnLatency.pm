@@ -44,7 +44,10 @@ use GenTest::Validator;
 
 my $MIN_SAMPLES = 20;     # timings needed for a shape before it is judged
 my $MAX_HISTORY = 500;    # most recent timings kept per shape
+my $FLOOR = 0.050;        # seconds; nothing faster than this is ever reported
+my $FACTOR = 20;          # times the median of the shape
 my %outliers_seen;        # shape => count, for the periodic summary
+my %latency_history;      # shape => recent timings (the validator object is an array, so it cannot hold them)
 
 # Collapse literals so queries that differ only in constants share a history.
 sub query_shape {
@@ -57,21 +60,16 @@ sub query_shape {
 }
 
 # Decide whether $elapsed (seconds) is an outlier given $history (array ref of
-# earlier timings for the same shape, oldest first, at least $MIN_SAMPLES long).
-# Return 1 to report it, 0 to accept it.
+# earlier timings for the same shape, at least $MIN_SAMPLES long).  Return 1 to
+# report it, 0 to accept it.  It has to be BOTH slow in absolute terms (ANN
+# queries normally take about a millisecond, so a ratio alone flags harmless
+# jitter) and far above what this shape normally costs.  The median is used so
+# that one earlier outlier does not raise the bar for the next one.
 sub is_latency_outlier {
 	my ($elapsed, $history) = @_;
-
-	# TODO(human): implement the outlier rule. Considerations:
-	#  - ANN queries here take well under a millisecond to a few ms, so a pure
-	#    ratio to the median flags harmless 1ms -> 5ms jitter; an absolute
-	#    floor (e.g. ignore anything under N ms) avoids that noise.
-	#  - The two bugs this should catch were 100x-1000x slower than normal, so
-	#    a generous multiplier of the median is enough; a tight one drowns the
-	#    log under concurrency noise.
-	#  - Median/percentile of @$history is more robust than the mean, because
-	#    one earlier outlier would otherwise raise the bar for the next one.
-	return 0;
+	return 0 unless $elapsed > $FLOOR;
+	my @sorted = sort { $a <=> $b } @$history;
+	return $elapsed > $FACTOR * $sorted[$#sorted / 2] ? 1 : 0;
 }
 
 sub validate {
@@ -84,7 +82,7 @@ sub validate {
 
 	my $elapsed = $result->duration();
 	my $shape = query_shape($query);
-	my $history = ($validator->{latency_history}->{$shape} //= []);
+	my $history = ($latency_history{$shape} //= []);
 
 	my $verdict = STATUS_OK;
 	if (@$history >= $MIN_SAMPLES && is_latency_outlier($elapsed, $history)) {

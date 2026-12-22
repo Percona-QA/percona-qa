@@ -22,6 +22,7 @@ use Test::More;
 
 use GenTest::Constants;
 use GenTest::VectorQuery;
+use GenTest::Result;
 use GenTest::Validator::VectorHintHonoured;
 use GenTest::Validator::VectorAnnEquivalence;
 use GenTest::Validator::VectorIndexParams;
@@ -275,6 +276,26 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows($e2), 400, 'a scan of a table estimated at 400 rows');
 	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows("-> Limit: 1 row(s)  (cost=0.35 rows=1)\n    -> Vector index search on t using vk (v = to_vector('[1]'))  (cost=1 rows=1)\n"), undef, 'no Table scan line, no estimate');
 	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows(undef), undef, 'undef input is safe');
+}
+
+# --- VectorAnnLatency ------------------------------------------------------------------------------------
+{
+	use GenTest::Validator::VectorAnnLatency;
+	my $out = \&GenTest::Validator::VectorAnnLatency::is_latency_outlier;
+	my @fast = (0.001) x 20;
+	is($out->(0.200, \@fast), 1, 'latency: 200 ms for a 1 ms shape is an outlier');
+	is($out->(0.040, \@fast), 0, 'latency: 40 times the median but under the 50 ms floor is jitter');
+	is($out->(0.200, [ (0.015) x 20 ]), 0, 'latency: over the floor but only 13 times the median');
+	is($out->(0.200, [ (0.001) x 19, 5 ]), 1, 'latency: one earlier outlier does not move the median');
+
+	my $v = GenTest::Validator::VectorAnnLatency->new();
+	my $run = sub {
+		my ($secs) = @_;
+		return $v->validate([], [ GenTest::Result->new(query => 'SELECT /* ExpectVectorAnn */ 1', status => STATUS_OK, start_time => 100, end_time => 100 + $secs) ]);
+	};
+	local $ENV{VECTOR_LATENCY_STRICT} = 1;
+	is(scalar(grep { $run->(0.001) != STATUS_OK } 1 .. 25), 0, 'latency: marked queries validate without dying');
+	is($run->(0.500), STATUS_ENVIRONMENT_FAILURE, 'latency: a slow one fails the run in strict mode');
 }
 
 # --- VectorAnnExplain::small_table_skip ----------------------------------------------------------------

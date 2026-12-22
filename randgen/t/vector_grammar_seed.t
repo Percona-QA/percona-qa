@@ -59,7 +59,7 @@ my $g = GenTest::Generator::FromGrammar->new(grammar_file => $gf, seed => $seed)
 $g->setSeed($seed + 1); $g->setThreadId(1);       # what GenTest.pm does for worker 1
 for (1 .. $n) {
 	my $q = $g->next([]); last unless defined $q;
-	my $t = join(" ;\n", @$q); $t =~ s/(?<=_)\d{5,7}(?!\d)/PID/g; print "$t\n---\n";
+	my $t = join(" ;\n", @$q); $t =~ s/(?<=_)$$(?!\d)/PID/g; print "$t\n---\n";
 }
 PERL
 

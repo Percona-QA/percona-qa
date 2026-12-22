@@ -149,6 +149,9 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	like($clause, qr/^VECTOR KEY `vk` \(`v`\)/i, 'clause starts with the key definition');
 	is($clause, 'VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16)', 'the whole clause, with its closing parenthesis, as the server prints it');
 	unlike($clause, qr/ENGINE|,/, 'clause stops at the end of the key definition');
+	my $cos = "  VECTOR KEY `ck` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`cosine`) COMMENT 'a, (b)',\n  KEY `k` (`id`)\n";
+	is((call('parse_vector_key', $cos))[2], "VECTOR KEY `ck` (`v`) USING `hnsw` (`M`=12, `ef_construction`=200, `metric`=`cosine`) COMMENT 'a, (b)'",
+		'every option and the comment survive, the list comma does not');
 	my @none = call('parse_vector_key', "CREATE TABLE t (id int, KEY k (id))");
 	is(scalar(@none), 0, 'a table without a vector key gives an empty list');
 	@none = call('parse_vector_key', undef);

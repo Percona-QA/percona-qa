@@ -180,6 +180,7 @@ sub report {
 		my $dbh = connect_to($reporter->dsn());
 		if ($dbh && defined(my $before = eval { read_counter($dbh) })) {
 			$dbh->do('SET SESSION lock_wait_timeout = 5');
+			$dbh->do('SET SESSION foreign_key_checks = 0');   # a referenced parent would otherwise survive and be reported as a leak
 			my $tables = $dbh->selectall_arrayref(vector_tables_sql()) || [];
 			my ($dropped, $kept) = (0, 0);
 			foreach my $t (@$tables) {

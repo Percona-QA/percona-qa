@@ -54,6 +54,7 @@ use Time::HiRes qw(time);
 use GenTest;
 use GenTest::Constants;
 use GenTest::Reporter;
+use GenTest::VectorQuery;
 
 # ---- pure helpers (unit-tested without a server) --------------------------------
 
@@ -111,6 +112,18 @@ sub sweep_table {
 		return ('ok', $x->[0][0]);
 	};
 
+	# A table scan finds every row by its own vector, so it would pass whatever state the graph is in.
+	my $indexed = sub {
+		$dbh->do("SET \@vos_q = NULL");
+		$dbh->do("SELECT v INTO \@vos_q FROM $T ORDER BY id LIMIT 1");
+		return GenTest::VectorQuery::uses_vector_index($dbh,
+			"SELECT DISTANCE(v, \@vos_q, 'EUCLIDEAN') FROM $T ORDER BY DISTANCE(v, \@vos_q, 'EUCLIDEAN') LIMIT 1");
+	};
+	unless ($indexed->()) {
+		$dbh->do("ANALYZE TABLE $T");     # persisted stale statistics can turn the plan into a scan
+		unless ($indexed->()) { $r{no_index} = 1; return \%r; }
+	}
+
 	my @missed;   # [id, label]
 	foreach my $row (@$list) {
 		my ($id, $label) = @$row;
@@ -151,6 +164,7 @@ sub report {
 		my $t0 = time;
 		my $r = sweep_table($dbh, $T, $max);
 		if (!$r) { say("VectorOwnVectorSweep table=$T: could not be read (" . ($dbh->errstr || 'unknown') . "), skipped"); next; }
+		if ($r->{no_index}) { say("VectorOwnVectorSweep table=$T: SKIP, the probe does not use the vector index even after ANALYZE (no verdict)"); next; }
 		my $v = verdict($r->{misses}, $expected{$T});
 		say(sprintf("VectorOwnVectorSweep table=%s rows=%d checked=%d misses=%d (found at ef_search 100000: %d, unreachable: %d) by label: %s%s%s [%s, %.1fs]",
 			$T, $r->{rows}, $r->{checked}, $r->{misses}, $r->{wide}, $r->{unreachable}, by_label_text($r->{by_label}),

@@ -167,11 +167,7 @@ sub inject {
 #   shared       1 when the fault ran against test.vidx_small with workers active
 #   aux_delta    aux tables of the victim minus its vector indexes (0 = no leak)
 #   ann_errno    shared mode only: errno of an ANN query after the fault
-# TODO(human): decide the verdict for each keyword. Which outcomes are
-# acceptable per fault (a "transient" fault that needs a rebuild is a bug; a
-# load-time fault that needs FLUSH TABLES may be by design), and whether node
-# counts must match exactly after a failed insert. Return a reason string to
-# fail the run, or undef to pass.
+# Return a reason string to fail the run, or undef to pass.
 sub verdict {
 	my ($kw, $o) = @_;
 	return "needed recovery level $o->{needed} to use the table again" if $o->{needed};

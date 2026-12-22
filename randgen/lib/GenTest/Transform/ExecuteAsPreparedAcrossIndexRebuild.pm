@@ -37,6 +37,7 @@ use lib 'lib';
 use GenTest;
 use GenTest::Transform;
 use GenTest::Constants;
+use GenTest::VectorQuery;
 
 sub transform {
 	my ($class, $orig_query, $executor) = @_;
@@ -77,23 +78,12 @@ sub transform {
 	return STATUS_WONT_HANDLE if $orig_query !~ m{FROM\s+(\w+)}sio;
 	my $table = $1;
 
-	# Find that table's own vector index -- name, column, and current
-	# hnsw parameters -- via INFORMATION_SCHEMA rather than assuming a
-	# fixed name, since different tables in this grammar use different
-	# vector key names (vk_small, vk_scale, etc). No vector index at all
-	# on this table means nothing to rebuild.
+	# Take the table's vector key as SHOW CREATE TABLE prints it, so the rebuilt index has the same name, column and
+	# options (M, ef_construction, metric).  Hard-coded options would change the table for every later query.
 	my $dbh = $executor->dbh();
-	my $idx_row = $dbh->selectrow_hashref(
-		"SELECT s.INDEX_NAME, s.COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS s ".
-		"JOIN INFORMATION_SCHEMA.TABLES t ON t.TABLE_SCHEMA = s.TABLE_SCHEMA AND t.TABLE_NAME = s.TABLE_NAME ".
-		"WHERE s.TABLE_SCHEMA = DATABASE() AND s.TABLE_NAME = ".$dbh->quote($table)." ".
-		"AND s.INDEX_TYPE = 'VECTOR' LIMIT 1"
-	);
-	return STATUS_WONT_HANDLE if not defined $idx_row;
-
-	my $index_name = $idx_row->{INDEX_NAME};
-	my $column_name = $idx_row->{COLUMN_NAME};
-	return STATUS_WONT_HANDLE if not defined $index_name or not defined $column_name;
+	my (undef, $create) = $dbh->selectrow_array("SHOW CREATE TABLE $table");
+	my ($index_name, undef, $clause) = GenTest::VectorQuery::vector_key($create);
+	return STATUS_WONT_HANDLE unless defined $clause;
 
 	# Both EXECUTEs must carry the marker comment, not just the second one
 	# -- confirmed live: Transform.pm's validate() runs on every part that
@@ -108,8 +98,8 @@ sub transform {
 	return [
 		"PREPARE prep_rebuild_stmt_$$ FROM ".$dbh->quote($orig_query),
 		"EXECUTE prep_rebuild_stmt_$$ /* TRANSFORM_OUTCOME_UNORDERED_MATCH */",
-		"ALTER TABLE $table DROP INDEX $index_name",
-		"ALTER TABLE $table ADD VECTOR KEY $index_name ($column_name) TYPE hnsw (M = 8)",
+		"ALTER TABLE $table DROP INDEX `$index_name`",
+		"ALTER TABLE $table ADD $clause",
 		"EXECUTE prep_rebuild_stmt_$$ /* TRANSFORM_OUTCOME_UNORDERED_MATCH */",
 		"DEALLOCATE PREPARE prep_rebuild_stmt_$$"
 	];

@@ -105,6 +105,10 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 {
 	my %ok = (checked => 1000, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 1000);
 	is_deeply([ call('judge', { %ok }, 2, 4) ], [ 'ok', '' ], 'clean');
+	my ($pv, $pwhy) = call('judge', { %ok, checked => 0, old_checked => 0, new_inserted => 0, errored => 1000, asked => 1000 }, 2, 4);
+	is($pv, 'fail', 'every probe failing is not a healthy graph');
+	like($pwhy, qr/1000 of 1000 probes failed with a statement error after the crash recovery/, 'and the reason names the errors');
+	is((call('judge', { %ok, errored => 10, asked => 1000 }, 2, 4))[0], 'ok', '10 of 1000 failed probes: within the 1% tolerance');
 	is((call('judge', { %ok, unreachable => 10 }, 2, 4))[0], 'ok', 'ordinary: 10 of 1000 restarted rows is within the 1% tolerance');
 	my ($v, $why) = call('judge', { %ok, unreachable => 11 }, 2, 4);
 	is($v, 'fail', '11 of 1000 > 1%');

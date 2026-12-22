@@ -174,12 +174,14 @@ sub expected_vector_use {
 # A per-process cache of helper connections, so a validator never runs its
 # own statements (transactions, EXPLAIN) on the worker's connection.
 my %helpers;
+# $tag gives a caller that changes session variables a connection of its own.
 sub helper_dbh {
-	my $dsn = shift;
-	my $dbh = $helpers{$dsn};
+	my ($dsn, $tag) = @_;
+	my $key = $dsn . '|' . ($tag // '');
+	my $dbh = $helpers{$key};
 	return $dbh if defined $dbh && $dbh->ping;
 	$dbh = DBI->connect($dsn, undef, undef, { PrintError => 0, RaiseError => 0, mysql_auto_reconnect => 0 });
-	$helpers{$dsn} = $dbh;
+	$helpers{$key} = $dbh;
 	return $dbh;
 }
 
@@ -194,6 +196,24 @@ sub probe_rows {
 	return undef if $@ || !$rows || $dbh->err;
 	return undef if !$allow_empty && !@$rows;
 	return $rows;
+}
+
+# Does the server answer $sql through a vector index?  1 / 0, or undef when the EXPLAIN did not run (no evidence either
+# way).  Anything that judges graph quality must ask first: a table scan finds every row, so it passes vacuously.
+sub uses_vector_index {
+	my ($dbh, $sql) = @_;
+	my $rows = probe_rows($dbh, "EXPLAIN FORMAT=TREE $sql");
+	return undef unless $rows;
+	return (join("\n", map { $_->[0] // '' } @$rows) =~ /Vector index search/i) ? 1 : 0;
+}
+
+# From the text of SHOW CREATE TABLE: (key name, column, the whole key clause) of the first VECTOR key, or ().
+# The server prints one key per line, e.g.  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=16, `metric`=`cosine`) COMMENT 'x'
+# and the clause, options included, can be used again in ALTER TABLE ... ADD.
+sub vector_key {
+	my ($create) = @_;
+	return () unless defined $create && $create =~ /^\s*(VECTOR\s+KEY\s+`?(\w+)`?\s*\(\s*`?(\w+)`?\s*\).*?),?\s*$/mi;
+	return ($2, $3, $1);
 }
 
 # Names of the vector indexes on [schema.]table whose column is $column.

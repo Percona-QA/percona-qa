@@ -55,6 +55,8 @@
 #   VECTOR_RESTART_ENFORCE=0       only log, never fail
 #
 # Usage: --reporter=...,CrashRecovery,VectorRestartCheck     (it must come AFTER CrashRecovery in the list)
+# With this reporter loaded, CrashRecovery does not rebuild tables that have a vector index (OPTIMIZE / REPAIR / ALTER
+# ... ENGINE would build a fresh graph, and this check would never see the one that survived the crash).
 
 package GenTest::Reporter::VectorRestartCheck;
 
@@ -176,6 +178,9 @@ sub judge {
 	my ($c, $narrow_pct, $dim) = @_;
 	$narrow_pct = 2 unless defined $narrow_pct;
 	my @why;
+	# A probe that fails is not evidence of a healthy graph: without this a table where every probe errors is reported OK.
+	my $tp = tolerance($c->{asked} || 0, undef);
+	push @why, "$c->{errored} of $c->{asked} probes failed with a statement error after the crash recovery (allowed $tp)" if ($c->{errored} || 0) > $tp;
 	my $ta = tolerance($c->{checked}, $dim);
 	push @why, "$c->{unreachable} of $c->{checked} restarted row(s) unreachable (allowed $ta)" if $c->{unreachable} > $ta;
 	# B / C are IN-MEMORY results (no restart between the inserts and the sweep): rows a clean server leaves unreachable on clustered or very
@@ -420,6 +425,9 @@ sub check_table {
 	my @sample = sample_ids($ids, $max_rows);
 	my $a = sweep_ids($dbh, $T, $pk, $col, $metric, \@sample);
 	$c{checked} = $a->{checked};
+	$c{errored} = $a->{errored};
+	$c{asked} = scalar @sample;
+	$r{first_error} = $a->{first_error};
 	$c{unreachable} = scalar @{$a->{unreachable}};
 	$c{narrow} = scalar @{$a->{narrow}};
 	$r{state} = { T => $T, pk => $pk, col => $col, metric => $metric, old_found => $a->{found}, new_ids => [] };
@@ -440,6 +448,9 @@ sub check_table {
 			$c{new_unreachable} = scalar @{$n->{unreachable}};
 			$r{first_new_unreachable} = [ @{$n->{unreachable}}[0 .. ($#{$n->{unreachable}} < 5 ? $#{$n->{unreachable}} : 5)] ];
 			my $o = sweep_ids($dbh, $T, $pk, $col, $metric, $a->{found});
+			$c{errored} += $n->{errored} + $o->{errored};
+			$c{asked} += @$new_ids + @{$a->{found}};
+			$r{first_error} //= $n->{first_error} // $o->{first_error};
 			$c{old_checked} = $o->{checked};
 			$r{state}{old_found} = $o->{found};
 			$c{regressed} = scalar @{$o->{unreachable}};
@@ -494,6 +505,9 @@ sub churn_after_restart {
 	my $n = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $new_ids);
 	$c->{e_new_unreachable} = scalar @{$n->{unreachable}};
 	my $p = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $s->{pool});
+	$c->{errored} += $n->{errored} + $p->{errored};
+	$c->{asked} += @$new_ids + @{$s->{pool}};
+	$r->{first_error} //= $n->{first_error} // $p->{first_error};
 	$c->{e_pool} = $p->{checked};
 	$c->{e_lost} = scalar @{$p->{unreachable}};
 	$r->{first_e_lost} = [ @{$p->{unreachable}}[0 .. ($#{$p->{unreachable}} < 5 ? $#{$p->{unreachable}} : 5)] ];
@@ -581,6 +595,7 @@ sub report {
 		say("VectorRestartCheck $r->{label}: $r->{dup_rows} row(s) with a duplicated vector left out of the sweeps (PS-11780 class)") if $r->{dup_rows};
 		say("VectorRestartCheck $r->{label}: $r->{insert_note}") if $r->{insert_note};
 		say("VectorRestartCheck $r->{label}: after the restart: $r->{e_note}") if $r->{e_note};
+		say("VectorRestartCheck $r->{label}: first statement error after the crash recovery: $r->{first_error}") if $r->{first_error};
 		say("VectorRestartCheck $r->{label}: first statement error after the clean restart: $r->{rs_first_error}") if $r->{rs_first_error};
 		foreach my $k (qw(first_unreachable first_new_unreachable first_regressed first_rs_new first_rs_old first_e_lost)) {
 			(my $nice = $k) =~ s/_/ /g;

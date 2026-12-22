@@ -25,9 +25,11 @@
 # the scan's expected duration.
 #
 # The "unsatisfiable LIMIT" (set above killtest_tbl's own row count, so it
-# can never be satisfied) forces the HNSW search to exhaust every graph
-# candidate rather than stopping early -- established earlier this
-# session. Each candidate visited hits the thd_killed() poll at the top of
+# can never be satisfied) makes the HNSW search run until it has no candidate
+# left. FORCE INDEX is required: without it the optimizer answers any LIMIT that
+# is not below the row count with a table scan and a sort, and vec_read_next()
+# is never called. Check with EXPLAIN FORMAT=TREE: it must show "Vector index
+# search". Each candidate visited hits the thd_killed() poll at the top of
 # vec_read_next()'s loop (storage/innobase/handler/ha_innodb.cc, ~line
 # 12291), which is exactly the property under test: does QueryTimeout's
 # KILL QUERY actually interrupt this scan, or does it run to completion
@@ -36,4 +38,4 @@
 # escalation that would fire if the first KILL QUERY had no effect).
 
 query:
-	SELECT id FROM killtest_tbl ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,500,500,500]'), 'EUCLIDEAN') LIMIT 999999999 ;
+	SELECT id FROM killtest_tbl FORCE INDEX (vk) ORDER BY DISTANCE(v, STRING_TO_VECTOR('[500,500,500,500]'), 'EUCLIDEAN') LIMIT 999999999 ;

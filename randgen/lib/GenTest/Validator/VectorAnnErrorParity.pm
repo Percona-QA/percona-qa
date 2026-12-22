@@ -74,6 +74,30 @@ sub progress {
 sub maybe_progress { progress() if time - $last_progress >= 60; }
 sub skip { my $why = shift; $skipped{$why}++; return STATUS_WONT_HANDLE; }
 
+# The two outcomes compared above come from separate reads, so concurrent DML can change what each one sees (a DELETE
+# empties the filter and the scan stops raising a dimension error).  Run both again inside ONE snapshot, on a private
+# connection carrying the worker's settings that affect the outcome.  Returns (query errno, twin errno), or () when
+# that could not be set up.
+sub confirm_in_snapshot {
+	my ($executor, $query, $twin) = @_;
+	my @vars = qw(sql_mode optimizer_switch innodb_hnsw_ef_search);
+	my ($db, @values) = $executor->dbh()->selectrow_array("SELECT DATABASE(), " . join(', ', map { "\@\@SESSION.$_" } @vars));
+	my $dbh = GenTest::VectorQuery::helper_dbh($executor->dsn(), 'parity');
+	return () unless $dbh && defined $db;
+	local $dbh->{PrintError} = 0;
+	return () unless $dbh->do("USE `$db`");
+	foreach my $i (0 .. $#vars) {
+		my $v = $values[$i] =~ /^\d+$/ ? $values[$i] : $dbh->quote($values[$i]);
+		return () unless $dbh->do("SET SESSION $vars[$i] = $v");
+	}
+	$dbh->do("SET SESSION lock_wait_timeout = 3");
+	$dbh->do("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+	return () unless $dbh->do("START TRANSACTION WITH CONSISTENT SNAPSHOT");
+	my @err = map { my $rows = $dbh->selectall_arrayref($_); $dbh->err || ($rows ? 0 : -1) } ($query, $twin);
+	$dbh->do("ROLLBACK");
+	return @err;
+}
+
 sub validate {
 	my ($validator, $executors, $results) = @_;
 
@@ -106,7 +130,7 @@ sub validate {
 		local $dbh->{PrintError} = 0;
 		local $dbh->{RaiseError} = 0;
 		my $rows = $dbh->selectall_arrayref($twin);
-		$twin_err = $rows ? 0 : ($dbh->err || -1);
+		$twin_err = $dbh->err || ($rows ? 0 : -1);     # a fetch can fail and still hand back an (empty) array
 	}
 
 	my $class = GenTest::VectorQuery::classify_parity($orig_err, $twin_err, \%extra_skip);
@@ -122,12 +146,18 @@ sub validate {
 	my @again = GenTest::VectorQuery::vector_index_names($dbh, $ann->{schema}, $ann->{table}, $ann->{column});
 	return skip('vector index changed') unless @again == 1 && $again[0] eq $vk[0];
 
+	my ($again_err, $again_twin_err) = confirm_in_snapshot($executor, $query, $twin);
+	return skip('could not confirm in a snapshot') unless defined $again_err;
+	return skip('not reproduced in one snapshot')
+		unless GenTest::VectorQuery::classify_parity($again_err, $again_twin_err, \%extra_skip) eq 'MISMATCH';
+
 	$mismatches++;
 	say("VectorAnnErrorParity: the ANN access path and its scan twin disagree on the outcome:");
 	say("  ANN query: $ann->{sql}");
 	say("    result: ".($orig_err ? "ERROR $orig_err (".($result->errstr() // '').")" : "OK (".scalar(@{$result->data() || []})." rows)"));
 	say("  scan twin: $twin");
 	say("    result: ".($twin_err ? "ERROR $twin_err" : "OK"));
+	say("  both again in one snapshot: ANN ".($again_err ? "ERROR $again_err" : "OK").", scan ".($again_twin_err ? "ERROR $again_twin_err" : "OK"));
 	return STATUS_CONTENT_MISMATCH;
 }
 

@@ -156,6 +156,8 @@ sub report {
 	say("Testing database consistency");
 
 	my $databases = $dbh->selectcol_arrayref("SHOW DATABASES");
+	# VectorRestartCheck, which runs after this, inspects the graph as read back from disk; a rebuild here would replace it.
+	my $keep_vector_graph = grep { ($_ // '') eq 'VectorRestartCheck' } @{ $reporter->properties->reporters || [] };
 	foreach my $database (@$databases) {
 		next if $database =~ m{^(mysql|information_schema|pbxt|performance_schema)$}sio;
 		$dbh->do("USE $database");
@@ -171,10 +173,12 @@ sub report {
 			$sth_keys->execute();
 
 			my @walk_queries;
+			my $has_vector_key = 0;
 
 			while (my $key_hashref = $sth_keys->fetchrow_hashref()) {
 				my $key_name = $key_hashref->{Key_name};
 				my $column_name = $key_hashref->{Column_name};
+				$has_vector_key = 1 if ($key_hashref->{Index_type} // '') eq 'VECTOR';
 
 				foreach my $select_type ('*' , "`$column_name`") {
 					my $main_predicate;
@@ -251,6 +255,10 @@ sub report {
 				"REPAIR TABLE `$database`.`$table` EXTENDED",
 				"ALTER TABLE `$database`.`$table` ENGINE = $engine"
 			) {
+				if ($keep_vector_graph && $has_vector_key && $sql =~ m{^(OPTIMIZE|REPAIR|ALTER)}) {
+					say("Skipping $sql: VectorRestartCheck has to see the graph that survived the crash.");
+					next;
+				}
 				say("Executing $sql.");
 				my $sth = $dbh->prepare($sql);
 				if (defined $sth) {
