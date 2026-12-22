@@ -917,56 +917,23 @@ ddl_churn_small:
 # dml_txn_commit_small for why this can't be split across lines.
 #
 # Deliberately excludes BOTH a too-FEW-dimensions literal ('[1,2,3]') and a
-# too-MANY-dimensions literal ('[1,2,3,4,5]') -- confirmed live that both are
-# genuine, reproducible bugs (see dml_insert_dim_short_BUG and
-# dml_insert_dim_long_BUG below), each permanently wedging whichever table
-# it lands in. Keeping either in this general-purpose rule would silently
-# poison every other check in the same run the moment it fires.
+# too-MANY-dimensions literal ('[1,2,3,4,5]'). The first is stored as is on a
+# table with no vector index (see dml_insert_dim_short_BUG below); the second
+# is refused under the strict sql_mode the kit runs with, but under a
+# non-strict one is stored as a 0-byte value on such a table (PS-11797).
+# Either row would poison every other check in the same run.
 #
-# The too-many-dims exclusion is newer and easy to get wrong: under the
-# DEFAULT sql_mode (STRICT_TRANS_TABLES on, confirmed the server's actual
-# default), '[1,2,3,4,5]' IS cleanly refused (ERROR 1406, "Data too long"),
-# which is what a plain, freshly-connected mysql client shows.
-#
-# UPDATE 2026-09-30: for a long stretch of this project, runall-new.pl's own
-# bootstrap ran every server with --sql-mode=no_engine_substitution, which
-# -- because --sql-mode on the command line REPLACES the whole mode set
-# rather than adding one flag to the existing default -- silently ran every
-# default-sql-mode run under NON-strict mode instead of the product's real
-# default, without anyone intending that. Under non-strict mode the "data
-# too long" condition for a too-many-dims vector downgrades to a WARNING
-# with silent truncation instead of erroring, MySQL's classic legacy
-# behaviour for ordinary column overflow -- and a VECTOR's dimension count
-# is not a soft length limit the way a VARCHAR's is, so there is no sane way
-# to "truncate" a 5-float value to 4 floats at this layer; confirmed live,
-# what actually got stored was corrupted to 0 bytes, not a sanely truncated
-# 4-float vector. That accidental non-strict default has now been fixed
-# (runall-new.pl no longer overrides sql_mode at all when the user doesn't
-# ask for one, so the server's own real default -- including
-# STRICT_TRANS_TABLES -- applies) -- see
-# project_optimizer_switch_comparison_backlog memory for the full story.
-# The too-many-dims literal stays excluded from the list below regardless
-# (it has its own dedicated dml_insert_dim_long_BUG rule instead), since
-# under the now-fixed strict default it would just cleanly error rather
-# than needing the special handling the old non-strict accident required.
-#
-# Every literal still in the list below was originally re-confirmed safe
-# specifically under the OLD (accidentally non-strict) bootstrap, not just
-# under default strict mode -- worth a fresh spot-check if any of this
-# rule's assertions ever start looking different, though none of these
-# literals hit the soft-length-overflow class the too-many-dims case did:
-# they're either dimension-correct valid vectors or hard parse-level
-# errors (ERROR 6138 "Data cannot be converted to a valid vector" is
-# unaffected by sql_mode either way), so the fix is not expected to change
-# this rule's behavior at all.
+# runall-new.pl starts the server with --sql-mode=no_engine_substitution, which
+# is non-strict, unless a sql-mode is passed. The kit's configs and documented
+# commands pass the strict server default. The literals below are dimension-
+# correct vectors or parse errors (6138), which do not depend on sql_mode.
 #
 # Four more added 2026-09-24 to close a gcov-confirmed gap in
 # vector_conversion.cc's from_string_to_vector: `''` (bare empty, distinct
 # from `'[]'` above -- no brackets at all), `'   '` (all-spaces), and
 # `'[1,2,3,4] extra'` (trailing non-space content after an otherwise-valid
-# vector) all correctly raise the same ER_TO_VECTOR_CONVERSION, re-confirmed
-# safe under the old non-strict sql_mode too, and expected to remain so
-# now that the default is fixed (hard parse errors, sql_mode-independent).
+# vector) all correctly raise the same ER_TO_VECTOR_CONVERSION (hard parse
+# errors, sql_mode-independent).
 # `CONVERT('[1,2,3,4]' USING utf16)`
 # is the one entry in this list that's expected to SUCCEED, not fail --
 # exercises the non-ASCII-charset-input conversion path (a plain literal
@@ -985,11 +952,7 @@ dml_insert_boundary_small:
 #   column -- STRING_TO_VECTOR('[1,2,3]') stores as a 12-byte (3-float)
 #   value instead of being refused. This holds regardless of sql_mode --
 #   re-confirmed under both default (strict) and non-strict mode: no
-#   validation for this direction exists at all, in either mode. Unaffected
-#   by the 2026-09-30 fix to runall-new.pl's own bootstrap default (see
-#   project_optimizer_switch_comparison_backlog memory) -- this rule was
-#   already known to be sql_mode-independent, not relying on whichever
-#   mode the bootstrap happened to use.
+#   validation for this direction exists at all, in either mode.
 #
 #   That row then PERMANENTLY breaks the ability to (re)build any HNSW
 #   index on the table: ALTER TABLE ... ADD VECTOR INDEX ... ALGORITHM=
@@ -999,8 +962,8 @@ dml_insert_boundary_small:
 #   algorithm recovers, and retrying either doesn't change the row (stays a
 #   stable 12 bytes across repeated attempts in an isolated repro, though
 #   the original discovery run left an equivalent row at a *0*-byte, fully
-#   empty state instead -- that turned out to be dml_insert_dim_long_BUG's
-#   failure mode, not a separate anomaly -- see below).
+#   empty state instead -- that is what a too-MANY-dimensions write leaves
+#   under a non-strict sql_mode, not a separate anomaly).
 #
 #   Minimal repro (five statements, no concurrency needed):
 #     CREATE TABLE t (id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
@@ -1040,109 +1003,24 @@ dml_insert_dim_short_BUG:
 	INSERT INTO vidx_small (label, v) VALUES ( 'dim_short_bug', STRING_TO_VECTOR('[1,2,3]') ) ;
 
 # ---------------------------------------------------------------------------
-# CONFIRMED BUG, second manifestation of the same underlying defect as
-# dml_insert_dim_short_BUG above (VECTOR(n)'s dimension count is not
-# actually a hard, type-level invariant) -- found while re-verifying that
-# rule's own "safe" boundary-literal list under the sql_mode runall-new.pl's
-# bootstrap happened to use at the time (non-strict, since fixed 2026-09-30
-# -- see project_optimizer_switch_comparison_backlog memory -- the bootstrap
-# now uses the server's real default, STRICT_TRANS_TABLES on), not the
-# default a fresh mysql client connects with:
-#
-#   Under non-strict sql_mode (this rule sets it explicitly below, since
-#   the bootstrap itself no longer does), a too-MANY-dimensions literal is
-#   no longer refused. The "data too long" condition MySQL uses for ordinary
-#   column overflow downgrades to a WARNING under non-strict mode, MySQL's
-#   classic legacy behaviour for VARCHAR/VARBINARY-style truncation -- but a
-#   VECTOR's dimension count isn't a soft length limit, and there is no sane
-#   way to truncate a 5-float value down to 4 floats at this layer.
-#   Confirmed live: SHOW WARNINGS reports exactly "Warning 1406: Data too
-#   long for column 'v' at row 1", and the value that actually gets stored
-#   is corrupted to 0 bytes -- not a sanely truncated 4-float vector, not
-#   the original 5 floats, nothing usable.
-#
-#   Same downstream consequence as dml_insert_dim_short_BUG: that row then
-#   permanently blocks ADD VECTOR INDEX (ALGORITHM=INPLACE and COPY both
-#   fail with ERROR 1034 "Incorrect key file"), and further confirmed here:
-#   once the index is broken this way, ordinary INSERTs against the table
-#   can start throwing the same ERROR 1034 immediately too, not just DDL.
-#
-#   Minimal repro (matches dml_insert_dim_short_BUG's, one line different):
-#     CREATE TABLE t (id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
-#       v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
-#     ALTER TABLE t DROP INDEX vk;
-#     SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION';
-#     INSERT INTO t (v) VALUES (STRING_TO_VECTOR('[1,2,3,4,5]'));  -- warns,
-#                                                                  -- accepted!
-#     ALTER TABLE t ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8),
-#       ALGORITHM=INPLACE;                            -- ERROR 1034
-#
-# Explicit SET SESSION sql_mode here rather than relying on the bootstrap's
-# own default -- makes the rule self-contained and deterministic regardless
-# of what --mysqld options a given run passes or what the bootstrap's own
-# default sql_mode happens to be (now the server's real strict default,
-# not the non-strict accident this rule was originally written against --
-# the explicit override below is exactly what keeps this rule reproducing
-# either way, without needing a change).
-# Same reasons as dml_insert_dim_short_BUG for staying OUT of the query:
-# production: this would silently poison every other check in the same run
-# once it fires. One physical line -- see the note on dml_txn_commit_small.
-# ---------------------------------------------------------------------------
-
-# STATUS 2026-10-08 (PS-11797 filed, PS-11578 fixed on vector-mvp): the
-# "permanently blocks ADD VECTOR INDEX / ERROR 1034" claims above are
-# historical. On a table that HAS a vector index the row is now refused with
-# ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040), so this rule (which targets
-# vidx_small, normally indexed) mostly just gets 7040 now. The remaining bug is
-# on a table with NO vector index: the 0-byte value is still stored (PS-11797),
-# and ADD VECTOR INDEX over it fails cleanly with 7040 and recovers once the row
-# is removed. To reproduce, use a table without an index (the mtr test does).
-dml_insert_dim_long_BUG:
-	SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION' ; INSERT INTO vidx_small (label, v) VALUES ( 'dim_long_bug', STRING_TO_VECTOR('[1,2,3,4,5]') ) ;
-
-# ---------------------------------------------------------------------------
-# STRONGER, ZERO-CONFIG trigger for the exact same root cause as
-# dml_insert_dim_long_BUG above -- found 2026-09-23, confirmed live: plain
-# INSERT IGNORE (no SET SESSION sql_mode needed at all, reproduces under the
-# server's genuine default STRICT_TRANS_TABLES) reaches the identical
-# Field_vector::store() "skip persisting data on overflow" defect, because
-# IGNORE always downgrades the overflow error to a warning regardless of
-# sql_mode -- it doesn't need non-strict mode to do that, non-strict mode is
-# just ANOTHER way to get the same downgrade. Confirmed: the row is stored
-# corrupted to 0 bytes (not skipped, despite IGNORE's usual semantics of
-# skipping a row it can't otherwise satisfy, e.g. a NOT NULL violation), and
-# permanently wedges ADD VECTOR INDEX the same way. Also confirmed: even
-# with the original index never touched, VECTOR_TO_STRING() (or anything
-# else that must decode the stored bytes) on the corrupted row raises
-# ER_DATA_INCOMPATIBLE_WITH_VECTOR forever after; CHECK TABLE reports OK
-# throughout. This is a MORE broadly applicable trigger than the plain-
-# INSERT non-strict-mode case above -- INSERT IGNORE is an extremely common,
-# completely standard construct (bulk loaders, "insert or skip" application
-# code), reachable with zero server/session configuration change.
+# INSERT IGNORE with too MANY dimensions. IGNORE downgrades the overflow
+# error to a warning even under the default STRICT_TRANS_TABLES, and
+# Field_vector::store() then keeps no data: on a table with NO vector index the
+# row is stored with a 0-byte value instead of being skipped (PS-11797). Any
+# later read that decodes it fails, while CHECK TABLE reports OK. A non-strict
+# sql_mode does the same to a plain INSERT.
 #
 # Minimal repro:
 #   CREATE TABLE t (id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
-#     v VECTOR(4) NOT NULL, VECTOR KEY vk (v) TYPE hnsw (M = 8));
-#   INSERT INTO t (v) VALUES (STRING_TO_VECTOR('[9,9,9,9]'));
+#     v VECTOR(4) NOT NULL);
 #   INSERT IGNORE INTO t (v) VALUES (STRING_TO_VECTOR('[1,2,3,4,5]'));
-#     -- Warning 1406 "Data too long", but stores a 0-byte row instead of
-#     -- skipping it.
-#   ALTER TABLE t DROP INDEX vk;
-#   ALTER TABLE t ADD VECTOR INDEX vk (v) TYPE hnsw (M = 8);  -- ERROR 1034
+#     -- Warning 1406 "Data too long", and LENGTH(v) is 0.
 #
-# mtr regression test: mysql-test/suite/percona/t/vector_dim_long_corrupts.test
-# (percona-server tree) -- leads with this zero-config case as primary,
-# keeps the SET-SESSION plain-INSERT/UPDATE case above as a secondary
-# appendix, per the established sql_mode-tiering report structure.
-#
-# Standalone for the same reason as dml_insert_dim_long_BUG: would poison
-# every other check in the same run once it fires. One physical line.
+# Against an indexed vidx_small the statement is refused with
+# ER_VECTOR_INDEX_WRONG_DIMENSIONS (7040), so this rule mostly gets that.
+# Standalone: where it does store the row, it would poison every other check in
+# the same run. One physical line.
 # ---------------------------------------------------------------------------
-
-# STATUS 2026-10-08: filed as PS-11797. Same note as dml_insert_dim_long_BUG:
-# against an indexed vidx_small this is now refused with 7040; the 0-byte row
-# only appears on a table with no vector index. No longer wedges ADD VECTOR
-# INDEX (fails with 7040, recovers once the row is removed).
 dml_insert_ignore_dim_long_BUG:
 	INSERT IGNORE INTO vidx_small (label, v) VALUES ( 'ignore_dim_long_bug', STRING_TO_VECTOR('[1,2,3,4,5]') ) ;
 
@@ -1157,19 +1035,14 @@ dml_insert_ignore_dim_long_BUG:
 #   - Too-FEW dims (dml_update_dim_short_BUG): silently accepted and
 #     STORED, same as INSERT -- the row's stale, previously-correct value is
 #     overwritten with a genuinely shorter (12-byte) one.
-#   - Too-MANY dims (dml_update_dim_long_BUG, needs the same non-strict
-#     sql_mode as its INSERT counterpart): warns "Data too long" but the
-#     UPDATE is a silent NO-OP -- the row's ORIGINAL value is left
-#     completely unchanged (confirmed via HEX(v) before/after), not
-#     corrupted to 0 bytes the way INSERT's too-many-dims case is. Still a
-#     bug -- a write that silently doesn't happen, with no error and no
-#     indication to the caller -- just a different failure mode from the
-#     INSERT-side corruption, not a different root cause.
+#   - Too-MANY dims, on a table with no vector index, under a non-strict
+#     sql_mode or with UPDATE IGNORE: warns "Data too long" and leaves the
+#     row unchanged, unlike INSERT, which stores a 0-byte value. No rule here
+#     does this; the kit runs strict.
 #
-# Both kept standalone for the same reason as their INSERT counterparts:
-# either would poison every other check in the same run the moment it
-# fires (the too-few case, by wedging the index the same way INSERT's
-# does). One physical line each -- see the note on dml_txn_commit_small.
+# Kept standalone for the same reason as its INSERT counterpart: it would
+# poison every other check in the same run the moment it fires. One physical
+# line -- see the note on dml_txn_commit_small.
 # ---------------------------------------------------------------------------
 
 # STATUS 2026-10-08: same as dml_insert_dim_short_BUG. Against the indexed
@@ -1178,9 +1051,6 @@ dml_insert_ignore_dim_long_BUG:
 # accepted by design.
 dml_update_dim_short_BUG:
 	UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
-
-dml_update_dim_long_BUG:
-	SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION' ; UPDATE vidx_small SET v = STRING_TO_VECTOR('[1,2,3,4,5]') WHERE id = ( SELECT id FROM ( SELECT id FROM vidx_small WHERE id > 5 ORDER BY RAND() LIMIT 1 ) t ) ;
 
 # ---------------------------------------------------------------------------
 # CONFIRMED BUG, a THIRD, mechanically distinct manifestation -- this one is
@@ -1317,7 +1187,7 @@ ddl_alter_widen_dim_BUG:
 # storage/innobase/vec/vec0hnsw.cc), which returns DB_CORRUPTION -> the
 # generic ER_NOT_KEYFILE. Too-many is caught by store()'s overflow check,
 # which (the same "skip persisting data on overflow" defect as
-# dml_insert_dim_long_BUG above) leaves the field at zero length instead
+# dml_insert_ignore_dim_long_BUG above) leaves the field at zero length instead
 # of storing anything; ODKU's own duplicate-key handling then re-reads
 # that zero-length value via VALUES(v) and calls store() a SECOND time
 # with length=0, producing the "size: 0" message -- and this direction
@@ -1736,15 +1606,9 @@ sp_rollback_orphan_check:
 # whenever narrowing actually drops data, false on widening (which is
 # exactly why widening is silent and this direction is not). Under
 # strict sql_mode (the server's own real default) that condition raises
-# ER_DATA_TOO_LONG. Note this claim ("what every rule in this whole
-# grammar runs under") was actually NOT true at the time this comment was
-# first written -- runall-new.pl's own bootstrap was accidentally
-# non-strict until the 2026-09-30 fix (see
-# project_optimizer_switch_comparison_backlog memory); it's only genuinely
-# true now. This rule's own assertion held regardless either way (ALTER
-# DDL refusals like this one aren't sql_mode-sensitive the way DML
-# overflow-handling is), so nothing to revisit here specifically. This
-# is correct, standard, pre-existing MySQL blob-narrowing behavior --
+# ER_DATA_TOO_LONG. Under a non-strict one the same ALTER truncates the values
+# with a warning instead. This is
+# correct, standard, pre-existing MySQL blob-narrowing behavior --
 # not a bug, and not new -- reused here for VECTOR without needing any
 # VECTOR-specific code to enforce it.
 #
