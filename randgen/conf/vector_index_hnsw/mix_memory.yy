@@ -17,7 +17,7 @@
 # Memory-accounting family: PS-11750 "Innodb_hnsw_memory_used" (the bytes held by all HNSW graph arenas, the number innodb_hnsw_max_memory is compared with).
 # SINGLE-THREAD, STANDALONE grammar (not a --redefine): the counter is server-global, so exact arithmetic needs every other graph in the server to stand still.
 #
-#   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata \
 #     --threads=1 --duration=300 --reporters=Backtrace,ErrorLog,QueryTimeout,VectorMemoryAccounting --validators=CheckFieldValue \
 #     --mysqld=--general-log=OFF --mtr-build-thread=<free>
 #   (VectorMemoryAccounting LAST: its end-of-run check drops every table with a vector index and asserts the counter is exactly 0.)

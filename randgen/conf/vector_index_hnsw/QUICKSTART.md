@@ -38,12 +38,17 @@ how to read the result. The full reference for every rule and oracle is [README.
 
 Each module documents its own switches in its header comment.
 
+## SQL mode
+
+`runall-new.pl` starts the server with `sql_mode=no_engine_substitution` unless you pass one. The kit's expected errors
+assume the server's strict default, so every command and sweep here passes it. Keep the flag if you write your own.
+
 ## Run it once
 
 Start small to confirm the schema builds and the grammar runs, then scale up:
 
 ```bash
-perl runall-new.pl \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION \
   --basedir=<percona-server-basedir> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
   --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
@@ -85,7 +90,7 @@ Examples of the reporters that go with a mix:
     --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw.sql --reporter=Backtrace,ErrorLog,QueryTimeout,CrashRecovery,VectorRestartCheck
 
 # memory accounting (list VectorMemoryAccounting LAST: it drops every vector table)
-perl runall-new.pl --basedir=<basedir> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --threads=1 --duration=300 \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<basedir> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --threads=1 --duration=300 \
     --reporters=Backtrace,ErrorLog,QueryTimeout,VectorMemoryAccounting --validators=CheckFieldValue --mysqld=--general-log=OFF
 ```
 
@@ -98,7 +103,7 @@ The pools and their init SQL are generated, not shipped. They live in `rqg_data/
 
 ```bash
 python3 conf/vector_index_hnsw/build_vector_pools.py          # writes rqg_data/pools/*.vec, rqg_data/init_sift.sql, rqg_data/init_minilm.sql
-perl runall-new.pl ... --redefine=conf/vector_index_hnsw/mix_sift.yy --skip-gendata --post-gendata-sql=rqg_data/init_sift.sql ...
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION ... --redefine=conf/vector_index_hnsw/mix_sift.yy --skip-gendata --post-gendata-sql=rqg_data/init_sift.sql ...
 ```
 
 SIFT needs `rqg_data/sift-128-euclidean.hdf5` (the ann-benchmarks file); a pool whose source is missing is skipped with a
@@ -120,8 +125,7 @@ MTR_BUILD_THREAD=2100 perl combinations.pl --config=conf/vector_index_hnsw/vecto
 ```
 
 Files: `..._sweep_{rel,dbg,asan,smoke}.cc` (one per build type), `..._sweep_mem.cc` (memory accounting), `..._sweep_extra_rel.cc`
-(shapes, regression mixes, plan-check with and without `ddl_churn_small`), `..._churn_guard.cc` (default mix with
-`ddl_churn_small` and the plan check, which the churn guard in `VectorAnnExplain` is validated with). Do **not** pass a top-level
+(shapes, regression mixes, plan check). Do **not** pass a top-level
 `--seed`: it overrides the per-trial seed. A failed trial keeps its vardir as `<workdir>/vardir1_<trial>` (about 1 GB):
 delete them when done.
 

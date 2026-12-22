@@ -27,7 +27,7 @@
 #
 $combinations = [
 	[
-		'--seed=time --queries=100000000 --querytimeout=180 --mysqld=--mysqlx=OFF --duration=480',
+		'--seed=time --queries=100000000 --querytimeout=180 --mysqld=--mysqlx=OFF --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --duration=480',
 	],
 	[
 		'--grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_default_safe.yy --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw.sql --validators=CheckFieldValue,VectorAnnErrorParity,VectorAnnEquivalence,VectorHintHonoured',
@@ -49,7 +49,6 @@ $combinations = [
 		'--mysqld=--transaction-isolation=READ-COMMITTED --mysqld=--innodb-buffer-pool-size=64M',
 	],
 	[
-		'--reporter=Backtrace,ErrorLog,QueryTimeout',
 		'--reporter=Backtrace,ErrorLog,QueryTimeout,CrashRecovery',
 		'--reporter=Backtrace,ErrorLog,QueryTimeout,CrashRecovery,VectorRestartCheck',
 	],

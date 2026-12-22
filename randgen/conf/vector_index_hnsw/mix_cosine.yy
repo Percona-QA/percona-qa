@@ -16,7 +16,7 @@
 
 # COSINE family: PS-11618 "Support COSINE distance for Vector Indexes".  Use with --redefine on top of vector_index_hnsw.yy.
 #
-#   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_cosine.yy --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_cosine.sql \
 #     --threads=3 --duration=1800 --reporter=Backtrace,ErrorLog,QueryTimeout \
 #     --validators=CheckFieldValue,VectorAnnExplain,VectorAnnEquivalence,VectorAnnErrorParity,VectorHintHonoured \

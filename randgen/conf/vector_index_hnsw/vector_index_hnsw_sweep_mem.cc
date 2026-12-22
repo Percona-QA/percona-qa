@@ -24,7 +24,7 @@
 #
 $combinations = [
 	[
-		'--seed=time --queries=100000000 --querytimeout=180 --mysqld=--mysqlx=OFF --duration=300 --threads=1 --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --validators=CheckFieldValue --reporters=Backtrace,ErrorLog,QueryTimeout,VectorMemoryAccounting --mysqld=--general-log=OFF',
+		'--seed=time --queries=100000000 --querytimeout=180 --mysqld=--mysqlx=OFF --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --duration=300 --threads=1 --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --validators=CheckFieldValue --reporters=Backtrace,ErrorLog,QueryTimeout,VectorMemoryAccounting --mysqld=--general-log=OFF',
 	],
 	[
 		'--mysqld=--innodb-buffer-pool-size=256M',

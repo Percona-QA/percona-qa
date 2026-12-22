@@ -62,7 +62,7 @@ sub transform {
 		|| $orig_query =~ m{OFFSET}sio
 		|| $orig_query =~ m{INTO\s+\@}sio
 		|| $orig_query =~ m{/\*\s*Validate\s}sio
-		|| $orig_query =~ m{DISTANCE\s*\(}sio;
+		|| $orig_query =~ m{(?<![A-Za-z0-9_])(?:VECTOR_)?DISTANCE\s*\(}sio;
 
 	if ($orig_query =~ s{LIMIT\s+\d+}{LIMIT 4294836225}sio) {
 		return $orig_query." /* TRANSFORM_OUTCOME_SUPERSET */";

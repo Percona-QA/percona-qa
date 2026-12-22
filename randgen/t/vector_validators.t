@@ -278,6 +278,18 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is(GenTest::Validator::VectorHintHonoured::estimated_scan_rows(undef), undef, 'undef input is safe');
 }
 
+# --- LimitIncrease / LimitDecrease leave ANN queries alone, not spatial ones -----------------------------
+{
+	use GenTest::Transform::LimitIncrease;
+	use GenTest::Transform::LimitDecrease;
+	foreach my $m ('GenTest::Transform::LimitIncrease', 'GenTest::Transform::LimitDecrease') {
+		my $t = sub { $m->transform("SELECT id FROM t ORDER BY $_[0](a, b) LIMIT 30") };
+		is($t->('DISTANCE'), STATUS_WONT_HANDLE, "$m: an ANN query is skipped");
+		is($t->('VECTOR_DISTANCE'), STATUS_WONT_HANDLE, "$m: so is VECTOR_DISTANCE");
+		isnt($t->('ST_Distance'), STATUS_WONT_HANDLE, "$m: a spatial ST_Distance query is still transformed");
+	}
+}
+
 # --- VectorAnnLatency ------------------------------------------------------------------------------------
 {
 	use GenTest::Validator::VectorAnnLatency;

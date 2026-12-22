@@ -19,7 +19,7 @@
 # Standalone redefine for the FULLTEXT + VECTOR "same ALTER TABLE" crash
 # family -- NOT part of the default vector_index_hnsw.yy mix.  Run with
 #
-#   perl runall-new.pl --basedir=<bld> \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<bld> \
 #     --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/vector_index_hnsw_ftvec_bug.yy \
 #     --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \

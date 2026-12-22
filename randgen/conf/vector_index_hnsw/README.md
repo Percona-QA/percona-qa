@@ -159,7 +159,7 @@ a schema rewrite.
 ## Running it — fuzz/crash testing
 
 ```bash
-perl runall-new.pl \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION \
   --basedir=<percona-server-basedir> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
   --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
@@ -201,7 +201,7 @@ doc explicitly calls out as untested ("Crash recovery: covered by restart
 tests, but not by a real kill -9 under concurrent write load"):
 
 ```bash
-perl runall-new.pl \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION \
   --basedir=<percona-server-basedir> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
   --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
@@ -244,7 +244,7 @@ this workload will actually use, and let the DML rules drive it there
 organically under concurrency:
 
 ```bash
-perl runall-new.pl \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION \
   --basedir=<percona-server-basedir> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
   --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
@@ -704,7 +704,7 @@ dimension so it does not hit the known widening corruption) — run together wit
 the `MATCH` / ANN / DML traffic of family 6.
 
 ```bash
-perl runall-new.pl --basedir=<bld> \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<bld> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
   --redefine=conf/vector_index_hnsw/vector_index_hnsw_ftvec_bug.yy \
   --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
@@ -799,7 +799,7 @@ Pieces, all additive (nothing in the default mix changed):
   Unit tests: `t/vector_reporters.t`.
 
 ```
-VECTOR_DRIFT_TABLES=vx_stream,vx_stream_hd,vx_stream_m4,vx_stream_cl,vx_stream_dup VECTOR_DRIFT_INTERVAL=20 perl runall-new.pl --basedir=<build> \
+VECTOR_DRIFT_TABLES=vx_stream,vx_stream_hd,vx_stream_m4,vx_stream_cl,vx_stream_dup VECTOR_DRIFT_INTERVAL=20 perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_stream.yy --skip-gendata \
   --post-gendata-sql=conf/vector_index_hnsw/init_stream.sql --threads=4 --duration=420 \
   --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift --validators=VectorAnnEquivalence,VectorAnnErrorParity --mtr-build-thread=<free>
@@ -874,7 +874,7 @@ Pieces, all additive (nothing in the default mix changed):
   Unit tests: `t/vector_reporters.t`.
 
 ```
-VECTOR_DRIFT_TABLES=vx_shape_ticket,vx_shape_line VECTOR_DRIFT_REACH_LABEL=s VECTOR_DRIFT_INTERVAL=30 perl runall-new.pl --basedir=<build> \
+VECTOR_DRIFT_TABLES=vx_shape_ticket,vx_shape_line VECTOR_DRIFT_REACH_LABEL=s VECTOR_DRIFT_INTERVAL=30 perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_shapes.yy --skip-gendata \
   --post-gendata-sql=conf/vector_index_hnsw/init_shapes.sql --threads=4 --queries=100000000 --duration=180 \
   --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift,VectorOwnVectorSweep --mtr-build-thread=<free thread>
@@ -895,7 +895,7 @@ PS-11618 lets a vector index use the COSINE metric (`VECTOR KEY ... TYPE hnsw (M
 kit queried a Euclidean index and only tested the fallback. This family tests the feature itself. Standalone, like the stream and SIFT models:
 
 ```
-perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_cosine.yy \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_cosine.yy \
   --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_cosine.sql --threads=3 --duration=900 \
   --reporter=Backtrace,ErrorLog,QueryTimeout --validators=CheckFieldValue,VectorAnnExplain,VectorAnnEquivalence,VectorAnnErrorParity,VectorHintHonoured \
   --mtr-build-thread=<free>
@@ -936,7 +936,7 @@ changed a default would silently reopen existing indexes with a different `M` or
 text of `SHOW CREATE TABLE`, and `CheckFieldValue` compares numbers. So there is a validator for it. Standalone, like the cosine, stream and SIFT models:
 
 ```
-perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_params.yy \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_params.yy \
   --skip-gendata --post-gendata-sql=conf/vector_index_hnsw/init_params.sql --threads=3 --duration=1200 \
   --reporter=Backtrace,ErrorLog,QueryTimeout --validators=CheckFieldValue,VectorIndexParams,VectorAnnEquivalence,VectorAnnErrorParity \
   --mtr-build-thread=<free>
@@ -971,10 +971,9 @@ Positive control: a copy of the grammar with a wrong expectation (`M=9` for the 
 
 ## Extended runs with `combinations.pl`: `vector_index_hnsw_sweep_{rel,dbg,asan,smoke}.cc`
 
-`combinations.pl` draws random combinations from a config file and runs one `runall-new.pl` per trial. The kit's three older combo files predate the cosine, params,
-stream and real-data models; these four cover all of them. Dimensions (a trial draws one value from each): the model (grammar + redefine + init file + the validators
+`combinations.pl` draws random combinations from a config file and runs one `runall-new.pl` per trial. Dimensions (a trial draws one value from each): the model (grammar + redefine + init file + the validators
 that model needs: `default` = `mix_default_safe.yy`, `scenarios`, `optimize`, `stream`, `cosine`, `params`, `sift`, `minilm`), threads (1, 3), server options (buffer pool
-256M / 32M, server-wide READ-COMMITTED with 64M) and reporters (base, `+CrashRecovery`, and on debug `+VectorFaultInjector`). A build is not a dimension: `combinations.pl`
+256M / 32M, server-wide READ-COMMITTED with 64M) and reporters (`CrashRecovery`; release also tries it with `VectorRestartCheck`, debug also tries `VectorFaultInjector` instead). A build is not a dimension: `combinations.pl`
 cannot say "only for this build", so there is one file per build, and `vector_index_hnsw_sweep_smoke.cc` runs every model, every server option and `CrashRecovery` once for 45 s
 (`--run-all-combinations-once`) before a long sweep.
 
@@ -1047,7 +1046,7 @@ reads at its start (`@mb`), builds its own tables (`vxm_<pid>`), restores `innod
 | `mem_cap_fill` | cap ~0.6 MB above the baseline, ~1.7 MB inserted: the counter stops at the cap, overshoot <= 8 slabs |
 
 ```
-perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --threads=1 --duration=300 --queries=100000000 \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/mix_memory.yy --skip-gendata --threads=1 --duration=300 --queries=100000000 \
   --reporters=Backtrace,ErrorLog,QueryTimeout,VectorMemoryAccounting --validators=CheckFieldValue --mysqld=--general-log=OFF --mtr-build-thread=<free>
 MTR_BUILD_THREAD=2100 perl combinations.pl --config=conf/vector_index_hnsw/vector_index_hnsw_sweep_mem.cc --basedir=<build> --workdir=/dev/shm/rqg_sweep_mem \
   --parallel=4 --run-all-combinations-once --force      # the four server set-ups once (buffer pool 256M / 32M, READ-COMMITTED, parallel read threads 1)
@@ -1065,7 +1064,7 @@ First sweep (vector-mvp tip, 5 min per trial): release 4/4, debug 4/4, ASan 4/4 
 running, then checks that the table recovered. It needs a debug server.
 
 ```bash
-perl runall-new.pl --basedir=<debug-percona-server-basedir> \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<debug-percona-server-basedir> \
   --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
   --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
   --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw.sql \
@@ -1126,7 +1125,7 @@ unchanged; the invocation is what changes. This directly fills the design
 doc's "Replication: no test runs source and replica" gap:
 
 ```bash
-perl runall-new.pl \
+perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION \
   --basedir=<percona-server-basedir> \
   --vardir1=/tmp/rqg_var_rpl_master \
   --vardir2=/tmp/rqg_var_rpl_slave \

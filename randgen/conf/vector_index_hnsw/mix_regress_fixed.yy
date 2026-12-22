@@ -26,7 +26,7 @@
 # which would drown this mix in unrelated memory-cap errors).  PS-11780 / PS-11907 are covered by their own checks (ann_anchor_exact_match_check,
 # the restart reporters), not by a rule here.
 #
-#   perl runall-new.pl --basedir=<basedir> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<basedir> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_regress_fixed.yy --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz \
 #     --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw.sql --threads=4 \
 #     --validators=CheckFieldValue,VectorAnnErrorParity,VectorAnnEquivalence,VectorHintHonoured \

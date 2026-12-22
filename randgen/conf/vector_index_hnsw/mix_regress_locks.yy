@@ -19,7 +19,7 @@
 # Use with --threads=1: the rules create / drop fixed-name tables (lockbug_probe, insel_bug_*) and count performance_schema.data_locks for them, so a second
 # connection running the same rule would add its own locks to the count.  (4 threads gave a false 'extra lock' within seconds.)
 #
-#   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_regress_locks.yy \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy --redefine=conf/vector_index_hnsw/mix_regress_locks.yy \
 #     --gendata=conf/vector_index_hnsw/vector_index_hnsw.zz --post-gendata-sql=conf/vector_index_hnsw/init_vectors_hnsw.sql --threads=1 \
 #     --validators=CheckFieldValue,VectorAnnErrorParity,VectorAnnEquivalence,VectorHintHonoured --reporter=Backtrace,ErrorLog,QueryTimeout
 query:

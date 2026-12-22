@@ -19,7 +19,7 @@
 #
 #   python3 conf/vector_index_hnsw/build_vector_pools.py     # once
 #   VECTOR_DRIFT_TABLES=vx_minilm VECTOR_DRIFT_QUERY_MODE=data VECTOR_DRIFT_RANGE=0.2 VECTOR_DRIFT_INTERVAL=30 \
-#   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_minilm.yy --skip-gendata --post-gendata-sql=rqg_data/init_minilm.sql \
 #     --threads=3 --duration=1800 --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift \
 #     --validators=CheckFieldValue,VectorAnnEquivalence,VectorAnnErrorParity --mtr-build-thread=<free>

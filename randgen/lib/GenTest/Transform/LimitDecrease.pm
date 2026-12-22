@@ -50,7 +50,7 @@ sub transform {
 		|| $orig_query =~ m{OFFSET}sio
 		|| $orig_query =~ m{INTO\s+\@}sio
 		|| $orig_query =~ m{/\*\s*Validate\s}sio
-		|| $orig_query =~ m{DISTANCE\s*\(}sio;
+		|| $orig_query =~ m{(?<![A-Za-z0-9_])(?:VECTOR_)?DISTANCE\s*\(}sio;
 
 	if (my ($orig_limit) = $orig_query =~ m{LIMIT (\d+)}sio) {
 		return STATUS_WONT_HANDLE if $orig_limit == 0;

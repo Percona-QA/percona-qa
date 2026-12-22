@@ -16,7 +16,7 @@
 
 # Structured-shape workload (use with --redefine; see init_shapes.sql and the VectorRecallDrift reporter).
 #
-#   perl runall-new.pl --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
+#   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_shapes.yy --skip-gendata \
 #     --post-gendata-sql=conf/vector_index_hnsw/init_shapes.sql --threads=4 --duration=900 \
 #     --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift --mtr-build-thread=<free thread>
