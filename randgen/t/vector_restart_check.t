@@ -245,4 +245,32 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	like($why, qr/after the clean restart failed with a vector-index error: Index t is corrupted/, 'and says when');
 }
 
+# --- insert_new_rows: a damage error after some inserts succeeded must not be lost ----
+{
+	package FakeInsertDbh {
+		sub new { my ($c, %fail) = @_; return bless { fail => \%fail, n => 0, err => 0 }, $c }
+		sub err { $_[0]{err} }
+		sub errstr { $_[0]{err} ? "injected error $_[0]{err}" : undef }
+		sub do { my $s = shift; $s->{err} = $s->{fail}{ ++$s->{n} } || 0; return $s->{err} ? undef : 1 }
+		sub selectall_arrayref { return [ [ 'id', 'bigint', 'NO', undef, '' ], [ 'v', 'vector', 'NO', undef, '' ] ] }
+		sub selectrow_array { return (10) }
+	}
+	my @args = ('test', 't', 'id', 'v', 4, 6, 1, 10);
+
+	my ($ids, $note, $damage) = call('insert_new_rows', FakeInsertDbh->new(3 => 1712), @args);
+	is(scalar @$ids, 5, 'the other five inserts succeeded');
+	like($damage, qr/1712/, 'and the damage error is still reported');
+
+	($ids, $note, $damage) = call('insert_new_rows', FakeInsertDbh->new(2 => 1022, 4 => 1114), @args);
+	like($damage, qr/1022/, 'a later harmless error does not hide it');
+
+	($ids, $note, $damage) = call('insert_new_rows', FakeInsertDbh->new(3 => 1114), @args);
+	is($damage, undef, 'a full table is not damage');
+
+	($ids, $note, $damage) = call('insert_new_rows', FakeInsertDbh->new(1 => 1712), @args);
+	is($ids, undef, 'first insert refused: no ids');
+	like($damage, qr/1712/, 'and the damage is reported');
+}
+
+
 done_testing();

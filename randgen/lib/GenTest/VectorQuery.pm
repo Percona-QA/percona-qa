@@ -216,6 +216,18 @@ sub vector_key {
 	return ($2, $3, $1);
 }
 
+# The metric of the vector index in a SHOW CREATE TABLE text: 'EUCLIDEAN' (the default), 'COSINE', or undef for a metric
+# the callers have no query for.
+sub parse_metric {
+	my ($ddl) = @_;
+	return undef unless defined $ddl;
+	# SHOW CREATE TABLE quotes both sides: USING `hnsw` (`M`=8, `metric`=`cosine`)
+	return 'EUCLIDEAN' unless $ddl =~ /`?metric`?\s*=\s*[`'"]?(\w+)/i;
+	my $m = uc($1);
+	return $m if $m eq 'COSINE' || $m eq 'EUCLIDEAN';
+	return undef;
+}
+
 # Names of the vector indexes on [schema.]table whose column is $column.
 sub vector_index_names {
 	my ($dbh, $schema, $table, $column) = @_;

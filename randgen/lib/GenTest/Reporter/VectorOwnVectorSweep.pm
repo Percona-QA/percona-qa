@@ -66,10 +66,16 @@ sub parse_table_list {
 	return grep { /^[A-Za-z_][A-Za-z0-9_]*$/ } map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split /,/, $s;
 }
 
-# Verdict for one table: 'ok', 'fail' (misses, not expected), 'xfail' (misses, expected) or 'xpass' (expected misses, none).
+# Verdict for one table: 'ok', 'fail' (misses, not expected), 'xfail' (misses, expected), 'xpass' (expected misses, none) or 'error'
+# (no miss seen, but probes failed with a statement error: more than 1% of them, or every one, so there is nothing to pass on).
 sub verdict {
-	my ($misses, $expected) = @_;
-	return $misses > 0 ? ($expected ? 'xfail' : 'fail') : ($expected ? 'xpass' : 'ok');
+	my ($misses, $expected, $errored, $checked) = @_;
+	return $expected ? 'xfail' : 'fail' if $misses > 0;
+	if ($errored) {
+		my $allowed = int(($errored + $checked) / 100 + 0.999999);
+		return 'error' if !$checked || $errored > $allowed;
+	}
+	return $expected ? 'xpass' : 'ok';
 }
 
 # "s=61 seed=3" from a label => count hash, largest first; '-' when empty.
@@ -83,7 +89,7 @@ sub by_label_text {
 
 sub sweep_table {
 	my ($dbh, $T, $max) = @_;
-	my %r = (rows => 0, checked => 0, misses => 0, wide => 0, unreachable => 0, by_label => {}, first => [], skipped => 0);
+	my %r = (rows => 0, checked => 0, misses => 0, wide => 0, unreachable => 0, by_label => {}, first => [], skipped => 0, errored => 0, first_error => undef);
 
 	my ($rows) = $dbh->selectrow_array("SELECT COUNT(*) FROM $T");
 	return undef if $dbh->err || !defined $rows;
@@ -98,16 +104,18 @@ sub sweep_table {
 		return undef if $dbh->err;
 	}
 
-	# nearest distance of the row's own vector: ('skip') no evidence, ('none') no rows, else ('ok', distance)
+	# nearest distance of the row's own vector: ('error') a statement failed, ('skip') the row is gone, ('none') no rows, else ('ok', distance)
+	my $failed = sub { $r{first_error} //= $dbh->errstr; return ('error') };
 	my $probe = sub {
 		my ($id) = @_;
 		$dbh->do("SET \@vos_q = NULL");
 		$dbh->do("SELECT v INTO \@vos_q FROM $T WHERE id = $id");
-		return ('skip') if $dbh->err;
+		return $failed->() if $dbh->err;
 		my ($isnull) = $dbh->selectrow_array("SELECT \@vos_q IS NULL");
-		return ('skip') if $dbh->err || $isnull;
+		return $failed->() if $dbh->err;
+		return ('skip') if $isnull;
 		my $x = $dbh->selectall_arrayref("SELECT DISTANCE(v, \@vos_q, 'EUCLIDEAN') FROM $T ORDER BY DISTANCE(v, \@vos_q, 'EUCLIDEAN') LIMIT 1");
-		return ('skip') if $dbh->err;
+		return $failed->() if $dbh->err;
 		return ('none') unless $x && @$x;
 		return ('ok', $x->[0][0]);
 	};
@@ -129,6 +137,7 @@ sub sweep_table {
 		my ($id, $label) = @$row;
 		my ($st, $d) = $probe->($id);
 		if ($st eq 'skip') { $r{skipped}++; next; }
+		if ($st eq 'error') { $r{errored}++; next; }
 		$r{checked}++;
 		next if $st eq 'ok' && $d < 1e-9;
 		push @missed, [$id, $label];
@@ -142,7 +151,8 @@ sub sweep_table {
 			next if $st eq 'skip';
 			$r{misses}++;
 			$r{by_label}{$m->[1]}++;
-			if ($st eq 'ok' && $d < 1e-9) { $r{wide}++; } else { $r{unreachable}++; }
+			if ($st eq 'error') { $r{errored}++; }      # the miss was observed; only its classification is unknown
+			elsif ($st eq 'ok' && $d < 1e-9) { $r{wide}++; } else { $r{unreachable}++; }
 			push @{$r{first}}, $m->[0] if @{$r{first}} < 8;
 		}
 		$dbh->do("SET SESSION innodb_hnsw_ef_search = DEFAULT");
@@ -165,13 +175,14 @@ sub report {
 		my $r = sweep_table($dbh, $T, $max);
 		if (!$r) { say("VectorOwnVectorSweep table=$T: could not be read (" . ($dbh->errstr || 'unknown') . "), skipped"); next; }
 		if ($r->{no_index}) { say("VectorOwnVectorSweep table=$T: SKIP, the probe does not use the vector index even after ANALYZE (no verdict)"); next; }
-		my $v = verdict($r->{misses}, $expected{$T});
+		my $v = verdict($r->{misses}, $expected{$T}, $r->{errored}, $r->{checked});
 		say(sprintf("VectorOwnVectorSweep table=%s rows=%d checked=%d misses=%d (found at ef_search 100000: %d, unreachable: %d) by label: %s%s%s [%s, %.1fs]",
 			$T, $r->{rows}, $r->{checked}, $r->{misses}, $r->{wide}, $r->{unreachable}, by_label_text($r->{by_label}),
 			(@{$r->{first}} ? ' first ids: ' . join(',', @{$r->{first}}) : ''),
-			($r->{skipped} ? " skipped=$r->{skipped}" : ''), uc($v), time - $t0));
+			($r->{skipped} ? " skipped=$r->{skipped}" : '') . ($r->{errored} ? " errored=$r->{errored}" : ''), uc($v), time - $t0));
+		say("VectorOwnVectorSweep table=$T: first statement error: $r->{first_error}") if $r->{first_error};
 		say("VectorOwnVectorSweep table=$T: XPASS - the table is listed in VECTOR_OWN_EXPECT_MISS but every row found itself (the bug looks fixed)") if $v eq 'xpass';
-		$status = STATUS_ENVIRONMENT_FAILURE if $v eq 'fail' && $enforce;
+		$status = STATUS_ENVIRONMENT_FAILURE if ($v eq 'fail' || $v eq 'error') && $enforce;
 	}
 	return $status;
 }

@@ -864,7 +864,7 @@ BEGIN
         ALTER TABLE test.vx_fts_probe DROP INDEX ft, DROP INDEX vk;
     END IF;
 END$$
--- Safe variant: SEPARATE statements.  S0 -> ft -> ft+vk -> ft -> S0 ...
+-- Safe variant: SEPARATE statements.  S0 -> ft -> ft+vk -> ft -> S0 ... (the last call does both drops, one statement each)
 -- Each step is guarded by what exists AND single-instance (GET_LOCK, 0 s wait;
 -- a second caller is a clean no-op), because two threads racing the same step
 -- only produce duplicate-key / multiple-vector-index refusals (measured: ~2/3
@@ -888,6 +888,7 @@ BEGIN
             ALTER TABLE test.vx_fts_probe ADD VECTOR KEY vk (v) TYPE hnsw (M = 8);
         ELSEIF v_ft > 0 AND v_vk > 0 THEN
             ALTER TABLE test.vx_fts_probe DROP INDEX vk;
+            ALTER TABLE test.vx_fts_probe DROP INDEX ft;
         ELSE
             ALTER TABLE test.vx_fts_probe DROP INDEX vk;
         END IF;

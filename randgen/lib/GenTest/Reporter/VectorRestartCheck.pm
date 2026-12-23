@@ -93,17 +93,8 @@ sub parse_table_list {
 	return @out;
 }
 
-# The metric of the vector index in a SHOW CREATE TABLE text: 'EUCLIDEAN' (the default), 'COSINE', or undef for a metric
-# this check has no query for.
-sub parse_metric {
-	my ($ddl) = @_;
-	return undef unless defined $ddl;
-	# SHOW CREATE TABLE quotes both sides: USING `hnsw` (`M`=8, `metric`=`cosine`)
-	return 'EUCLIDEAN' unless $ddl =~ /`?metric`?\s*=\s*[`'"]?(\w+)/i;
-	my $m = uc($1);
-	return $m if $m eq 'COSINE' || $m eq 'EUCLIDEAN';
-	return undef;
-}
+# See GenTest::VectorQuery::parse_metric.
+sub parse_metric { return GenTest::VectorQuery::parse_metric(@_) }
 
 # The N of "vector(N)" (an information_schema COLUMN_TYPE), or undef.
 sub parse_dim {
@@ -329,7 +320,8 @@ sub probe_uses_index {
 }
 
 # Insert $count random rows through the incremental INSERT path (the vectors come from the LCG seeded with $seed: phases B and E use different
-# seeds, so the rows of one phase are never exact duplicates of the other's).  Returns (\@new_ids) or (undef, note) when nothing could be inserted.
+# seeds, so the rows of one phase are never exact duplicates of the other's).  Returns (\@new_ids, undef, damage), or (undef, note, damage) when
+# nothing could be inserted; damage is the first INSERT error that says the index is damaged, undef if none did.
 sub insert_new_rows {
 	my ($dbh, $schema, $table, $pk, $col, $dim, $count, $seed, $last_id) = @_;
 	my $T = "`$schema`.`$table`";
@@ -342,7 +334,7 @@ sub insert_new_rows {
 	my ($max_pk) = $dbh->selectrow_array("SELECT MAX(`$pk`) FROM $T");
 	my $next_pk = (defined $max_pk ? $max_pk : $last_id) + 1;
 	my $st = { s => $seed };
-	my (@new_ids, $failed);
+	my (@new_ids, $failed, $damage);
 	$failed = 0;
 	for my $i (1 .. $count) {
 		my $vec = random_vector_text($dim, $st);
@@ -350,13 +342,13 @@ sub insert_new_rows {
 		my $vals = join(',', map { my $e = $plan->{$_};
 			$e eq 'VEC' ? "STRING_TO_VECTOR('$vec')" : $e eq 'PK' ? $pk_val : $e } @names);
 		$dbh->do("INSERT INTO $T ($col_list) VALUES ($vals)");
-		if ($dbh->err) { $failed++; $next_pk++ if $plan->{$pk} && $plan->{$pk} eq 'PK'; last if $i == 1 || $failed > $count / 2; next; }
+		if ($dbh->err) { $damage //= insert_damage($dbh->err, $dbh->errstr); $failed++; $next_pk++ if $plan->{$pk} && $plan->{$pk} eq 'PK'; last if $i == 1 || $failed > $count / 2; next; }
 		my $new_id = ($plan->{$pk} && $plan->{$pk} eq 'PK') ? $pk_val : $dbh->{mysql_insertid};
 		$next_pk = $new_id + 1;
 		push @new_ids, $new_id;
 	}
-	return (undef, "no new row could be inserted (" . ($dbh->errstr || 'unknown') . "), the insert phases are skipped", insert_damage($dbh->err, $dbh->errstr)) unless @new_ids;
-	return (\@new_ids);
+	return (undef, "no new row could be inserted (" . ($dbh->errstr || 'unknown') . "), the insert phases are skipped", $damage) unless @new_ids;
+	return (\@new_ids, undef, $damage);
 }
 
 # An INSERT error that says the vector index itself is damaged, as opposed to the table refusing a row (memory cap, lock timeout, a user unique
@@ -438,9 +430,9 @@ sub check_table {
 	$r{state}{schema} = $schema; $r{state}{table} = $table; $r{state}{dim} = $dim; $r{state}{last_id} = $ids->[-1];
 	if ($new_rows > 0 && defined $dim) {
 		my ($new_ids, $note, $damage) = insert_new_rows($dbh, $schema, $table, $pk, $col, $dim, $new_rows, 20260102, $ids->[-1]);
+		$c{b_insert_damage} = $damage if $damage;
 		if ($note) {
 			$r{insert_note} = $note;
-			$c{b_insert_damage} = $damage if $damage;
 		} else {
 			$c{new_inserted} = scalar @$new_ids;
 			my $n = sweep_ids($dbh, $T, $pk, $col, $metric, $new_ids);
@@ -499,7 +491,8 @@ sub churn_after_restart {
 	my $c = $r->{counts};
 	return unless $new_rows > 0 && defined $s->{dim} && $s->{pool} && @{$s->{pool}};
 	my ($new_ids, $note, $damage) = insert_new_rows($dbh, $s->{schema}, $s->{table}, $s->{pk}, $s->{col}, $s->{dim}, $new_rows, 20260103, $s->{last_id});
-	if ($note) { $r->{e_note} = $note; $c->{e_insert_damage} = $damage if $damage; return; }
+	$c->{e_insert_damage} = $damage if $damage;
+	if ($note) { $r->{e_note} = $note; return; }
 	$c->{e_ran} = 1;
 	$c->{e_inserted} = scalar @$new_ids;
 	my $n = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $new_ids);

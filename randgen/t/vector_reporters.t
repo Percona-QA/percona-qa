@@ -249,4 +249,50 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	ok(!($sc->('type') & REPORTER_TYPE_PERIODIC), 'and is not periodic');
 }
 
+# --- VectorOwnVectorSweep: a probe that errors is not a probe that passed ------------
+{
+	my $S = 'GenTest::Reporter::VectorOwnVectorSweep';
+	my $verdict = $S->can('verdict');
+	my $sweep = $S->can('sweep_table');
+
+	my $r = $sweep->(FakeSweepDbh->new(ann_err => { 1 => 1, 2 => 1, 3 => 1, 4 => 1 }), 'test.t', 100);
+	is($r->{errored}, 4, 'every probe errored: all four are counted');
+	is($r->{checked}, 0, 'and none counts as checked');
+	is($verdict->($r->{misses}, 0, $r->{errored}, $r->{checked}), 'error', 'all probes errored is not ok');
+	is($verdict->($r->{misses}, 1, $r->{errored}, $r->{checked}), 'error', 'nor an xpass on a table expected to miss');
+
+	$r = $sweep->(FakeSweepDbh->new(miss => { 2 => 1 }, retry_err => { 2 => 1 }), 'test.t', 100);
+	is($r->{misses}, 1, 'a miss stays a miss when the wide retry errors');
+	is($r->{errored}, 1, 'and the retry error is counted');
+
+	is($verdict->(0, 0, 1, 499), 'ok', 'one error in 500 probes is within the 1% tolerance');
+	is($verdict->(0, 0, 6, 494), 'error', 'six are not');
+	is($verdict->(3, 0, 6, 494), 'fail', 'observed misses still fail');
+
+	$r = $sweep->(FakeSweepDbh->new(), 'test.t', 100);
+	is($verdict->($r->{misses}, 0, $r->{errored}, $r->{checked}), 'ok', 'a healthy table is still ok');
+}
+# A stand-in DBI handle for sweep_table: rows 1..$rows; a probe of an id in {ann_err} errors, one in {miss} is not found at distance 0.
+package FakeSweepDbh {
+	sub new { my ($c, %a) = @_; return bless { rows => 4, ann_err => {}, miss => {}, retry_err => {}, err => 0, ef_wide => 0, %a }, $c }
+	sub err { $_[0]{err} }
+	sub errstr { $_[0]{err} ? 'injected probe error' : undef }
+	sub do {
+		my ($s, $q) = @_; $s->{err} = 0;
+		$s->{id} = $1 if $q =~ /WHERE id = (\d+)/;
+		$s->{ef_wide} = ($q =~ /= 100000/ ? 1 : 0) if $q =~ /innodb_hnsw_ef_search/;
+		return 1;
+	}
+	sub selectrow_array { my ($s, $q) = @_; $s->{err} = 0; return $q =~ /COUNT/ ? ($s->{rows}) : (0) }
+	sub selectall_arrayref {
+		my ($s, $q) = @_; $s->{err} = 0;
+		return [ map { [ $_, 's' ] } 1 .. $s->{rows} ] if $q =~ /^SELECT id,/;
+		return [ [ '-> Vector index search' ] ] if $q =~ /^EXPLAIN/;
+		my $id = $s->{id};
+		if ($s->{ef_wide} ? $s->{retry_err}{$id} : $s->{ann_err}{$id}) { $s->{err} = 3170; return undef }
+		return [ [ $s->{miss}{$id} ? 0.5 : 0 ] ];
+	}
+}
+
+
 done_testing();

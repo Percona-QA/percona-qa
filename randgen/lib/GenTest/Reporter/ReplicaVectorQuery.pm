@@ -44,6 +44,9 @@ use DBI;
 use GenTest;
 use GenTest::Constants;
 use GenTest::Reporter;
+use GenTest::VectorQuery;
+
+my %not_indexed_reported;    # "schema.table" already reported as answered by a scan
 
 sub monitor {
 	my $reporter = shift;
@@ -100,7 +103,17 @@ sub monitor {
 		$replica_dbh->do("SELECT $qcolumn INTO \@replica_vector_probe FROM $qschema.$qtable LIMIT 1");
 		next if $replica_dbh->err; # e.g. empty table -- nothing to probe yet
 
-		$replica_dbh->do("SELECT 1 FROM $qschema.$qtable ORDER BY DISTANCE($qcolumn, \@replica_vector_probe, 'EUCLIDEAN') LIMIT 1");
+		# A query in another metric than the index's own is answered by a scan.
+		my (undef, $create) = $replica_dbh->selectrow_array("SHOW CREATE TABLE $qschema.$qtable");
+		my $metric = GenTest::VectorQuery::parse_metric($create);
+		next unless defined $metric;
+		my $probe = "SELECT 1 FROM $qschema.$qtable ORDER BY DISTANCE($qcolumn, \@replica_vector_probe, '$metric') LIMIT 1";
+		my $indexed = GenTest::VectorQuery::uses_vector_index($replica_dbh, $probe);
+		if (defined $indexed && !$indexed && !$not_indexed_reported{"$schema.$table"}++) {
+			say("ReplicaVectorQuery: the probe on $schema.$table does not use the vector index (too few rows, or stale statistics), so it is not ANN traffic.");
+		}
+
+		$replica_dbh->do($probe);
 		if ($replica_dbh->err) {
 			my $err = $replica_dbh->errstr;
 			if (not $replica_dbh->ping) {
