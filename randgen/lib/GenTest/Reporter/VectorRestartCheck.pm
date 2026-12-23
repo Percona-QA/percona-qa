@@ -209,6 +209,20 @@ sub judge {
 	return @why ? ('fail', join('; ', @why)) : ('ok', '');
 }
 
+# A table that "passed" without a single row of phase A being probed was not checked.
+sub nothing_probed {
+	my ($verdict, $c) = @_;
+	return ($verdict eq 'ok' && !$c->{checked}) ? 1 : 0;
+}
+
+# No table with a verdict is a failed run, unless enforcement is off.  A worse status (restart failed) is kept, and
+# STATUS_TEST_FAILURE is below the crash and corruption statuses, so this never hides them.
+sub final_status {
+	my ($status, $checked, $enforce) = @_;
+	return STATUS_TEST_FAILURE if !$checked && $enforce && $status < STATUS_TEST_FAILURE;
+	return $status;
+}
+
 # Which columns an INSERT needs besides the vector, from information_schema.columns rows
 # [name, data_type, is_nullable, column_default, extra].  Returns a hashref name => SQL expression, with the markers 'VEC' (the vector
 # column) and 'PK' (a non-auto-increment primary key: the caller supplies max+n), or undef when a required column cannot be filled.
@@ -524,13 +538,16 @@ sub restart_server {
 sub report {
 	my $reporter = shift;
 	my $dbh = DBI->connect($reporter->dsn(), undef, undef, { PrintError => 0, RaiseError => 0, mysql_auto_reconnect => 0 });
-	return STATUS_OK unless $dbh;   # a dead server is other reporters' business
+	my $enforce = defined $ENV{VECTOR_RESTART_ENFORCE} ? $ENV{VECTOR_RESTART_ENFORCE} : 1;
+	unless ($dbh) {
+		say("VectorRestartCheck: NO VERDICT, the server could not be reached ($DBI::errstr)");
+		return $enforce ? STATUS_TEST_FAILURE : STATUS_OK;
+	}
 
 	my $max_rows = $ENV{VECTOR_RESTART_MAX_ROWS} || 1500;
 	my $new_rows = defined $ENV{VECTOR_RESTART_NEW_ROWS} ? $ENV{VECTOR_RESTART_NEW_ROWS} : 100;
 	my $budget = $ENV{VECTOR_RESTART_BUDGET} || 120;
 	my $narrow_pct = defined $ENV{VECTOR_RESTART_NARROW_PCT} ? $ENV{VECTOR_RESTART_NARROW_PCT} : 2;
-	my $enforce = defined $ENV{VECTOR_RESTART_ENFORCE} ? $ENV{VECTOR_RESTART_ENFORCE} : 1;
 
 	my ($uptime) = (map { $_->[1] } grep { $_->[0] eq 'Uptime' } @{ $dbh->selectall_arrayref("SHOW GLOBAL STATUS LIKE 'Uptime'") || [] });
 	say("VectorRestartCheck: server uptime " . (defined $uptime ? $uptime : '?') . "s (it should be the RECOVERED server, i.e. this reporter must come after CrashRecovery)");
@@ -584,6 +601,11 @@ sub report {
 	foreach my $d (@done) {
 		my ($r, $secs) = @$d;
 		my ($v, $why) = judge($r->{counts}, $narrow_pct, $r->{dim});
+		if (nothing_probed($v, $r->{counts})) {
+			say("VectorRestartCheck SKIP $r->{label}: no row could be probed (no verdict)");
+			$skipped++;
+			next;
+		}
 		say(summary_line($v, $r->{label}, $r->{metric}, $r->{rows}, $r->{plan}, $r->{counts}, $secs, $why));
 		say("VectorRestartCheck $r->{label}: $r->{dup_rows} row(s) with a duplicated vector left out of the sweeps (PS-11780 class)") if $r->{dup_rows};
 		say("VectorRestartCheck $r->{label}: $r->{insert_note}") if $r->{insert_note};
@@ -598,7 +620,8 @@ sub report {
 		if ($v eq 'fail') { $failed++; $status = STATUS_DATABASE_CORRUPTION if $enforce; }
 	}
 	say("VectorRestartCheck TOTAL: " . scalar(@tables) . " table(s) listed, $checked checked, $skipped skipped, $failed failed");
-	return $status;
+	say('VectorRestartCheck: nothing was checked: no table got a verdict') unless $checked;
+	return final_status($status, $checked, $enforce);
 }
 
 sub type {

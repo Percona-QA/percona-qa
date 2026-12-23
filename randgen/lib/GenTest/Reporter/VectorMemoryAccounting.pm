@@ -27,6 +27,9 @@
 #     "is the budget already spent" check, not a prediction, so a few slabs of overshoot are normal (measured +0.2%).  A run whose mix lowers the cap (the memory
 #     ceiling rules) is not checked here: after SET GLOBAL to a value below what is in use the counter legitimately stays above the new cap until graphs are freed.
 #
+# Checked nothing is not OK: if the final drop was due and could not run, or no graph was ever counted, the run fails with
+# STATUS_TEST_FAILURE.  The exception is a server without the variable, which stays opt-in to fail (VECTOR_MEM_REQUIRE).
+#
 # The sampler runs in the periodic process and writes one line per sample to a state file; report() reads it at the end (a periodic reporter that returns a failure
 # status ends the periodic process, so the verdict is delivered from report(), as VectorRecallDrift does).
 #
@@ -116,6 +119,16 @@ sub leak_problem {
 	return sprintf('LEAK: %d bytes are still counted after dropping %d vector table(s)%s -- a graph was not freed', $value, $dropped, $kept ? " ($kept kept by VECTOR_MEM_KEEP_TABLES)" : '');
 }
 
+# Why this run proves nothing about the accounting, or undef when it does.  Keys: final (the final drop is enabled),
+# final_done (it ran), samples, peak (largest value seen), dropped (vector tables dropped at the end).
+sub no_verdict_reason {
+	my (%a) = @_;
+	return 'the final drop did not run (the counter could not be read at the end), so the leak check was never made' if $a{final} && !$a{final_done};
+	return 'no sample was taken and the final drop is off' if !$a{final} && !$a{samples};
+	return 'no graph was ever counted (the counter never left 0 and there was no vector table to drop)' if !$a{peak} && !$a{dropped};
+	return undef;
+}
+
 # ---- server access ---------------------------------------------------------------
 
 sub connect_to {
@@ -167,16 +180,19 @@ sub report {
 	my $reporter = shift;
 	my @problems;
 	my ($n, $max, $caps) = (0, 0, []);
+	my ($no_variable, $final_done, $peak, $dropped_total) = (0, 0, 0, 0);
 	my $f = state_file($reporter);
 	if (-e $f && open(my $h, '<', $f)) {
 		my @lines = <$h>; close($h);
+		$no_variable = grep { /^MISSING\b/ } @lines;
 		my ($p, $nn, $mx, $cs) = analyze_samples(@lines);
 		push @problems, @$p; ($n, $max, $caps) = ($nn, $mx, $cs);
 	}
 	say(sprintf('VectorMemoryAccounting: %d samples, peak %.2f MB, innodb_hnsw_max_memory seen: %s', $n, $max / 1048576, @$caps ? join(', ', @$caps) : 'none'));
 
+	$peak = $max;
 	my $final = defined $ENV{VECTOR_MEM_FINAL_DROP} ? $ENV{VECTOR_MEM_FINAL_DROP} : 1;
-	if ($final && !grep { /no Innodb_hnsw_memory_used/ } @problems) {
+	if ($final && !$no_variable) {
 		my $dbh = connect_to($reporter->dsn());
 		if ($dbh && defined(my $before = eval { read_counter($dbh) })) {
 			$dbh->do('SET SESSION lock_wait_timeout = 5');
@@ -190,6 +206,8 @@ sub report {
 			}
 			my $after;
 			for (1 .. 20) { $after = eval { read_counter($dbh) }; last if defined $after && $after == 0; sleep(0.5); }
+			($final_done, $dropped_total) = (1, $dropped);
+			$peak = $before if $before > $peak;
 			say("VectorMemoryAccounting: counter $before before the final drop, " . (defined $after ? $after : 'unreadable') . " after dropping $dropped vector table(s)");
 			my $lp = leak_problem($after, $dropped, $kept);
 			push @problems, $lp if defined $lp;
@@ -202,7 +220,17 @@ sub report {
 		say("VectorMemoryAccounting: FAIL -- $_") foreach @problems;
 		return STATUS_ENVIRONMENT_FAILURE;
 	}
-	say('VectorMemoryAccounting: the books close (no wrap, within the cap, 0 after dropping every vector table)');
+	if ($no_variable) {
+		say('VectorMemoryAccounting: NO VERDICT, the server has no Innodb_hnsw_memory_used (set VECTOR_MEM_REQUIRE=1 to fail on this)');
+		return STATUS_OK;
+	}
+	my $why = no_verdict_reason(final => $final, final_done => $final_done, samples => $n, peak => $peak, dropped => $dropped_total);
+	if (defined $why) {
+		say("VectorMemoryAccounting: NO VERDICT -- $why");
+		return STATUS_TEST_FAILURE;     # below the crash and corruption statuses, so it never hides them
+	}
+	say('VectorMemoryAccounting: the books close (no wrap, within the cap'
+		. ($final ? ', 0 after dropping every vector table)' : '; the final drop is off, so no leak check)'));
 	return STATUS_OK;
 }
 

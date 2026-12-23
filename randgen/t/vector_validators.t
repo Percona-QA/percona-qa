@@ -441,4 +441,15 @@ is(fam(undef), 0, 'no table name: not in the family');
 	ok($cf->('vidx_small') && !$cf->('vx_sift'), 'VECTOR_CHURN_TABLES_RE overrides the pattern');
 }
 
+
+# --- a scan forced by the table's size says nothing about the hints -------------------
+{
+	my $f = GenTest::Validator::VectorHintHonoured->can('scan_proves_nothing');
+	my $scan = "-> Limit: 5 row(s)\n    -> Table scan on t  (cost=0.45 rows=2)\n";
+	my $big = "-> Limit: 5 row(s)\n    -> Table scan on t  (cost=42.5 rows=400)\n";
+	ok($f->(0, $scan, 5), '2 rows, LIMIT 5, not used: proves nothing, whatever the verdict');
+	ok(!$f->(0, $big, 5), '400 rows, LIMIT 5: the scan is a real choice');
+	ok($f->(0, $big, 5, 395), 'OFFSET counts towards the reach');
+	ok(!$f->(1, $scan, 5), 'the index was used: that is evidence');
+}
 done_testing();

@@ -131,4 +131,21 @@ my $MB = 1048576;
 	}
 }
 
+
+# --- checked nothing is not OK ------------------------------------------------------
+{
+	my %full = (final => 1, final_done => 1, samples => 3, peak => 100, dropped => 2);
+	is(call('no_verdict_reason', %full), undef, 'samples, a graph and the final drop: a verdict');
+	like(call('no_verdict_reason', %full, final_done => 0), qr/final drop did not run/, 'the leak check never ran');
+	like(call('no_verdict_reason', %full, peak => 0, dropped => 0), qr/no graph was ever counted/, 'nothing was ever counted');
+	is(call('no_verdict_reason', %full, peak => 0), undef, 'a table was dropped: its graph is accounted for');
+	like(call('no_verdict_reason', %full, final => 0, final_done => 0, samples => 0), qr/no sample/, 'no drop and no sample');
+
+	no warnings 'redefine';
+	local *DBI::connect = sub { undef };
+	local $ENV{TMPDIR} = '/nonexistent';
+	is(GenTest::Reporter::VectorMemoryAccounting::report(bless([ 'dsn' ], 'FakeReporter')), GenTest::Constants::STATUS_TEST_FAILURE(),
+	   'an unreachable server does not close the books');
+}
+package FakeReporter { sub dsn { $_[0][0] } sub properties { die } }
 done_testing();

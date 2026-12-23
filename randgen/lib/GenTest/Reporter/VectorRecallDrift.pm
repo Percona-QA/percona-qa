@@ -73,6 +73,12 @@
 # Everything is compared by DISTANCE (never by id) and reachability asks for distance 0, so duplicate vectors are
 # fine; a duplicate-heavy table is the PS-11780 shape, where a short ANN answer is a known failure (see expected_fail).
 #
+# The index metric (EUCLIDEAN or COSINE) is read from SHOW CREATE TABLE, per table and sample.
+#
+# Checked nothing is not OK.  A sample in which no ANN answer could be judged (every query failed, the plan scans, the
+# table has too few rows or an unsupported metric) says "no verdict".  If no listed table got a verdict in the whole run
+# the run fails with STATUS_TEST_FAILURE (not with VECTOR_DRIFT_ENFORCE="", which only logs).
+#
 # Note: RQG runs monitor() in ONE forked process every 10 s, so package-level
 # state (the first-sample baseline) lives as long as the run.
 
@@ -134,6 +140,18 @@ sub recall_of {
 	my ($within, $exact_rows) = @_;
 	return undef unless defined $exact_rows && $exact_rows > 0;
 	return $within / $exact_rows;
+}
+
+# The distance below which a row's own vector counts as found: identical vectors give exactly 0 under EUCLIDEAN, but
+# COSINE leaves a rounding remainder.
+sub self_distance_limit {
+	my ($metric) = @_;
+	return $metric eq 'COSINE' ? 1e-6 : 1e-9;
+}
+
+# False only for VECTOR_DRIFT_ENFORCE="" (log only).
+sub enforcing {
+	return (!defined $ENV{VECTOR_DRIFT_ENFORCE} || $ENV{VECTOR_DRIFT_ENFORCE} =~ /\S/) ? 1 : 0;
 }
 
 sub enforced {
@@ -245,30 +263,31 @@ sub make_query_vector {
 # Mean tie-proof recall@K of the ANN answer over a list of query vectors (ANN and exact scan in one statement), and how
 # many answers had min(K, rows) rows.  Returns (mean or undef, complete_ok, complete_n, \@failure_messages).
 sub recall_over {
-	my ($dbh, $T, $k, $queries) = @_;
+	my ($dbh, $T, $k, $queries, $metric) = @_;
 	my ($sum, $n, $cok, $cn, @f) = (0, 0, 0, 0);
+	my $error;
 	foreach my $qs (@$queries) {
 		my $q = "STRING_TO_VECTOR('$qs')";
-		my $dist = "DISTANCE(v, $q, 'EUCLIDEAN')";
+		my $dist = "DISTANCE(v, $q, '$metric')";
 		my $r = $dbh->selectrow_arrayref(
 			"WITH e AS (SELECT $dist AS d FROM $T USE INDEX () ORDER BY $dist LIMIT $k), "
 			. "a AS (SELECT $dist AS d FROM $T ORDER BY $dist LIMIT $k) "
 			. "SELECT (SELECT COUNT(*) FROM a), (SELECT COUNT(*) FROM e), "
 			. "(SELECT COUNT(*) FROM a WHERE d <= (SELECT MAX(d) FROM e) * 1.000001 + 0.000001)");
-		next unless $r;
+		if (!$r) { $error //= $dbh->errstr; next; }
 		my $rec = recall_of($r->[2], $r->[1]);
 		next unless defined $rec;
 		$sum += $rec; $n++;
 		$cn++; $cok++ if $r->[0] == $r->[1];
 		push @f, "complete: K=$k ANN returned $r->[0] rows, the exact scan $r->[1]" if $r->[0] != $r->[1] && @f < 3;
 	}
-	return ($n ? $sum / $n : undef, $cok, $cn, \@f);
+	return ($n ? $sum / $n : undef, $cok, $cn, \@f, $error);
 }
 
 # Does ORDER BY distance ... LIMIT $k on $T go through the vector index?  A scan would score perfect recall and hide decay.
 sub ann_indexed {
-	my ($dbh, $T, $qs, $k) = @_;
-	my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs'), 'EUCLIDEAN')";
+	my ($dbh, $T, $qs, $k, $metric) = @_;
+	my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs'), '$metric')";
 	return GenTest::VectorQuery::uses_vector_index($dbh, "SELECT $dist AS d FROM $T ORDER BY $dist LIMIT $k");
 }
 
@@ -282,6 +301,8 @@ sub measure_rebuilt {
 	my $row = $dbh->selectrow_arrayref("SHOW CREATE TABLE $T");
 	my ($kname, $col, $clause) = $row ? parse_vector_key($row->[1]) : ();
 	return undef unless defined $kname;
+	my $metric = GenTest::VectorQuery::parse_metric($row->[1]);
+	return undef unless defined $metric;
 	my $T2 = "test.${table}_rb$$";
 	my ($ok, $r10) = (1, undef);
 	$dbh->do("DROP TABLE IF EXISTS $T2");
@@ -290,7 +311,7 @@ sub measure_rebuilt {
 		if ($dbh->err) { $ok = 0; last; }
 	}
 	$dbh->do("ANALYZE TABLE $T2") if $ok;     # a private copy: give the optimizer real row counts
-	($r10) = recall_over($dbh, $T2, 10, $queries) if $ok && ann_indexed($dbh, $T2, $queries->[0], 10);
+	($r10) = recall_over($dbh, $T2, 10, $queries, $metric) if $ok && ann_indexed($dbh, $T2, $queries->[0], 10, $metric);
 	$dbh->do("DROP TABLE IF EXISTS $T2");
 	return $r10;
 }
@@ -302,7 +323,12 @@ sub measure_table {
 
 	my ($rows) = $dbh->selectrow_array("SELECT COUNT(*) FROM $T");
 	return undef unless defined $rows;          # table missing (not created yet) or error
-	return { table => $table, t => $t, rows => $rows, skipped => 1 } if $rows < 12;
+	return { table => $table, t => $t, rows => $rows, skipped => 'too few rows to measure' } if $rows < 12;
+
+	my $create = $dbh->selectrow_arrayref("SHOW CREATE TABLE $T");
+	my $metric = GenTest::VectorQuery::parse_metric($create ? $create->[1] : undef);
+	return { table => $table, t => $t, rows => $rows, skipped => 'the index metric could not be read or is not supported' }
+		unless defined $metric;
 
 	my ($dim) = $dbh->selectrow_array("SELECT VECTOR_DIM(v) FROM $T LIMIT 1");
 	return undef unless $dim;
@@ -322,8 +348,9 @@ sub measure_table {
 	# recall and completeness
 	foreach my $k (10, 100) {
 		next if $rows < $k;
-		if (!ann_indexed($dbh, $T, $qs[0], $k)) { push @{$s{no_index}}, $k; next; }
-		my ($rec, $cok, $cn, $f) = recall_over($dbh, $T, $k, \@qs);
+		if (!ann_indexed($dbh, $T, $qs[0], $k, $metric)) { push @{$s{no_index}}, $k; next; }
+		my ($rec, $cok, $cn, $f, $err) = recall_over($dbh, $T, $k, \@qs, $metric);
+		$s{error} //= $err;
 		$s{"recall$k"} = $rec;
 		$s{complete_ok} += $cok; $s{complete_n} += $cn;
 		push @failures, @$f if @failures < 3;
@@ -332,7 +359,7 @@ sub measure_table {
 	# reachability: each sampled seed row must be the nearest neighbour of its own vector
 	my $label = $ENV{VECTOR_DRIFT_REACH_LABEL} || 'seed';
 	my $ids = [];
-	if (ann_indexed($dbh, $T, $qs[0], 1)) {
+	if (ann_indexed($dbh, $T, $qs[0], 1, $metric)) {
 		$ids = $dbh->selectcol_arrayref("SELECT id FROM $T WHERE label = " . $dbh->quote($label) . " ORDER BY RAND() LIMIT 40");
 	} else {
 		push @{$s{no_index}}, 1;
@@ -344,20 +371,22 @@ sub measure_table {
 		my $probe = sub {
 			$dbh->do("SET \@vrd_q = NULL");
 			$dbh->do("SELECT v INTO \@vrd_q FROM $T WHERE id = $id");
-			return ('skip') if $dbh->err;
+			return ('skip', $dbh->errstr) if $dbh->err;
 			my ($isnull) = $dbh->selectrow_array("SELECT \@vrd_q IS NULL");
-			return ('skip') if $dbh->err || $isnull;
-			my $r = $dbh->selectall_arrayref("SELECT DISTANCE(v, \@vrd_q, 'EUCLIDEAN') FROM $T ORDER BY DISTANCE(v, \@vrd_q, 'EUCLIDEAN') LIMIT 1");
-			return ('skip') if $dbh->err;
+			return ('skip', $dbh->errstr) if $dbh->err;
+			return ('skip') if $isnull;
+			my $r = $dbh->selectall_arrayref("SELECT DISTANCE(v, \@vrd_q, '$metric') FROM $T ORDER BY DISTANCE(v, \@vrd_q, '$metric') LIMIT 1");
+			return ('skip', $dbh->errstr) if $dbh->err;
 			return ('none') unless $r && @$r;
 			return ('ok', $r->[0][0]);
 		};
 		my ($st, $d) = $probe->();
-		next if $st eq 'skip';
+		if ($st eq 'skip') { $s{error} //= $d; next; }
 		$s{reach_n}++;
-		if ($st eq 'ok' && $d < 1e-9) { $s{reach_ok}++; next; }
+		my $found = self_distance_limit($metric);
+		if ($st eq 'ok' && $d < $found) { $s{reach_ok}++; next; }
 		my ($st2, $d2) = $probe->();             # one immediate retry: a transient miss is reported, not failed
-		if ($st2 eq 'ok' && $d2 < 1e-9) { $s{reach_ok}++; $s{reach_transient}++; next; }
+		if ($st2 eq 'ok' && $d2 < $found) { $s{reach_ok}++; $s{reach_transient}++; next; }
 		push @miss, sprintf('id %d (%s, retry %s)', $id, $st eq 'none' ? 'ANN answered with no rows' : "nearest distance $d",
 			$st2 eq 'none' ? 'no rows' : $st2 eq 'skip' ? 'n/a' : "distance $d2");
 	}
@@ -366,10 +395,11 @@ sub measure_table {
 
 	# latency: ANN LIMIT 10 against the exact scan, same queries
 	my (@ann, @scan);
-	foreach my $i (ann_indexed($dbh, $T, $qs[0], 10) ? (0 .. 9) : ()) {
-		my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs[$i]'), 'EUCLIDEAN')";
-		my $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T ORDER BY $dist LIMIT 10"); push @ann, 1000 * (time - $t0);
-		if ($i < 4) { $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T USE INDEX () ORDER BY $dist LIMIT 10"); push @scan, 1000 * (time - $t0); }
+	foreach my $i (ann_indexed($dbh, $T, $qs[0], 10, $metric) ? (0 .. 9) : ()) {
+		my $dist = "DISTANCE(v, STRING_TO_VECTOR('$qs[$i]'), '$metric')";
+		# a failed statement returns at once: its time is not a latency
+		my $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T ORDER BY $dist LIMIT 10"); push @ann, 1000 * (time - $t0) unless $dbh->err;
+		if ($i < 4) { $t0 = time; $dbh->selectcol_arrayref("SELECT id FROM $T USE INDEX () ORDER BY $dist LIMIT 10"); push @scan, 1000 * (time - $t0) unless $dbh->err; }
 	}
 	@ann = sort { $a <=> $b } @ann; @scan = sort { $a <=> $b } @scan;
 	$s{p50} = percentile(\@ann, 50); $s{p95} = percentile(\@ann, 95); $s{scan_p50} = percentile(\@scan, 50);
@@ -386,6 +416,7 @@ sub measure_table {
 		}
 	}
 
+	$s{checks} = $s{complete_n} + $s{reach_n};     # ANN answers actually judged: 0 means this sample has no verdict
 	$s{failures} = \@failures;
 	return \%s;
 }
@@ -407,9 +438,15 @@ sub monitor {
 		my $every = $ENV{VECTOR_DRIFT_REBUILD_EVERY} || 0;
 		my $s = eval { measure_table($dbh, $table, $t, { rebuild => ($every && $nsamples{$table} % $every == 0) ? 1 : 0 }) };
 		next unless $s;                              # not created yet / transient error
-		if ($s->{skipped}) { say("VectorRecallDrift t=${t}s table=$table rows=$s->{rows} (too few rows to measure)"); next; }
-		$first{$table} ||= { t => $t, rows => $s->{rows}, recall10 => $s->{recall10}, p95 => $s->{p95} };
+		if ($s->{skipped}) { say("VectorRecallDrift t=${t}s table=$table rows=$s->{rows} (no verdict: $s->{skipped})"); next; }
+		$first{$table} ||= { t => $t, rows => $s->{rows}, recall10 => $s->{recall10}, p95 => $s->{p95} } if $s->{checks};
 		say(format_sample($s, $first{$table}));
+		if ($s->{checks}) {
+			record_state($reporter, state_line('CHECKED', $t, 'sample', $table, $s->{checks}));
+		} else {
+			say("VectorRecallDrift t=${t}s table=$table: no verdict, no ANN answer could be judged"
+				. ($s->{error} ? " (first error: $s->{error})" : ''));
+		}
 		say("VectorRecallDrift t=${t}s table=$table: no verdict for LIMIT " . join(',', @{$s->{no_index}}) . ", the plan does not use the vector index")
 			if $s->{no_index};
 
@@ -466,6 +503,13 @@ sub summarize_state {
 	return ($fails, \%x, $first, \%f);
 }
 
+# Lines of the state file -> { table => samples that judged at least one ANN answer }.
+sub checked_tables {
+	my %c;
+	foreach my $l (@_) { $c{$1}++ if $l =~ /^CHECKED \d+ sample (\S+)/; }
+	return \%c;
+}
+
 sub state_file {
 	my $reporter = shift;
 	my $dir = eval { $reporter->properties->servers->[0]->vardir() };
@@ -481,9 +525,11 @@ sub record_state {
 sub report {
 	my $reporter = shift;
 	my $f = state_file($reporter);
-	return STATUS_OK unless -e $f && open(my $h, '<', $f);
-	my @lines = <$h>;
-	close($h);
+	my @lines;
+	if (-e $f && open(my $h, '<', $f)) { @lines = <$h>; close($h); }
+	my $checked = checked_tables(@lines);
+	my @never = grep { !$checked->{$_} } parse_table_list($ENV{VECTOR_DRIFT_TABLES});
+	say('VectorRecallDrift: no verdict over the whole run for table(s) ' . join(', ', @never)) if @never;
 	my ($fails, $x, $first, $byk) = summarize_state(@lines);
 	if (%$x) {
 		say('VectorRecallDrift: expected failures (XFAIL) over the run: ' . join(', ', map { "$_ x$x->{$_}" } sort keys %$x));
@@ -491,6 +537,10 @@ sub report {
 	if ($fails) {
 		say("VectorRecallDrift: $fails unexpected failure(s) over the run (" . join(', ', map { "$_ x$byk->{$_}" } sort keys %$byk) . "); first: $first");
 		return STATUS_ENVIRONMENT_FAILURE;
+	}
+	if (!%$checked && enforcing()) {
+		say('VectorRecallDrift: FAIL -- nothing was checked: no sample of any listed table judged a single ANN answer');
+		return STATUS_TEST_FAILURE;     # below the crash and corruption statuses, so it never hides them
 	}
 	say('VectorRecallDrift: no unexpected failures over the run');
 	return STATUS_OK;

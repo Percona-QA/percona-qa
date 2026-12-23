@@ -125,6 +125,15 @@ sub estimated_scan_rows {
 	return undef;
 }
 
+# A table scan of a table estimated to be no bigger than LIMIT (+ OFFSET) was the only sensible plan, whatever the hints
+# say: it is evidence neither for nor against them.
+sub scan_proves_nothing {
+	my ($used, $explain_text, $limit, $offset) = @_;
+	return 0 if $used;
+	my $est = estimated_scan_rows($explain_text);
+	return (defined $est && $est <= $limit + ($offset || 0)) ? 1 : 0;
+}
+
 sub validate {
 	my ($validator, $executors, $results) = @_;
 
@@ -152,10 +161,9 @@ sub validate {
 	my $used = ($explain_text =~ m{\Q$index_used_text\E}io) ? 1 : 0;
 
 	my ($verdict, $text, $bug) = evaluate($query, $vk[0], $used);
-	if (!$used && ($verdict eq 'FAIL' || $verdict eq 'XFAIL')) {
-		my $est = estimated_scan_rows($explain_text);
-		my $reach = $ann->{limit} + ($ann->{offset} || 0);
-		if (defined $est && $est <= $reach) { tally('skip_estimated_rows_le_limit'); return STATUS_WONT_HANDLE; }
+	if ($verdict ne 'WONT_HANDLE' && scan_proves_nothing($used, $explain_text, $ann->{limit}, $ann->{offset})) {
+		tally('skip_estimated_rows_le_limit');	# also for PASS / XPASS: "not used" was forced by the size
+		return STATUS_WONT_HANDLE;
 	}
 	if ($verdict eq 'PASS') { tally('pass'); return STATUS_OK; }
 	if ($verdict eq 'WONT_HANDLE') { tally('skip_not_asserted'); return STATUS_WONT_HANDLE; }

@@ -41,6 +41,9 @@
 # known-bug list, comma separated; PS-11828 / PS-11888 tables belong there until they are fixed).  A table in that
 # list with NO misses is reported as XPASS (the bug looks fixed).  VECTOR_OWN_ENFORCE=0 only logs.
 #
+# Checked nothing is not OK: a table that is missing, empty or not served by the index says NO VERDICT (never XPASS), and
+# if no listed table gets a verdict, or the server cannot be reached, the run fails with STATUS_TEST_FAILURE.
+#
 # Usage: --reporter=VectorOwnVectorSweep   (alongside VectorRecallDrift, which keeps sampling during the run)
 
 package GenTest::Reporter::VectorOwnVectorSweep;
@@ -67,7 +70,8 @@ sub parse_table_list {
 }
 
 # Verdict for one table: 'ok', 'fail' (misses, not expected), 'xfail' (misses, expected), 'xpass' (expected misses, none) or 'error'
-# (no miss seen, but probes failed with a statement error: more than 1% of them, or every one, so there is nothing to pass on).
+# (no miss seen, but probes failed with a statement error: more than 1% of them, or every one, so there is nothing to pass on) or
+# 'none' (no row was probed and nothing failed: an empty table, or every row gone or NULL).
 sub verdict {
 	my ($misses, $expected, $errored, $checked) = @_;
 	return $expected ? 'xfail' : 'fail' if $misses > 0;
@@ -75,6 +79,7 @@ sub verdict {
 		my $allowed = int(($errored + $checked) / 100 + 0.999999);
 		return 'error' if !$checked || $errored > $allowed;
 	}
+	return 'none' unless $checked;
 	return $expected ? 'xpass' : 'ok';
 }
 
@@ -163,26 +168,33 @@ sub sweep_table {
 sub report {
 	my $reporter = shift;
 	my $dbh = DBI->connect($reporter->dsn(), undef, undef, { PrintError => 0, RaiseError => 0, mysql_auto_reconnect => 0 });
-	return STATUS_OK unless $dbh;   # a dead server is other reporters' business
+	my $enforce = defined $ENV{VECTOR_OWN_ENFORCE} ? $ENV{VECTOR_OWN_ENFORCE} : 1;
+	# STATUS_TEST_FAILURE is below the crash and corruption statuses, so "nothing checked" never hides them
+	my $nothing = $enforce ? STATUS_TEST_FAILURE : STATUS_OK;
+	unless ($dbh) { say("VectorOwnVectorSweep: NO VERDICT, the server could not be reached ($DBI::errstr)"); return $nothing; }
 
 	my $max = $ENV{VECTOR_OWN_MAX_ROWS} || 20000;
 	my %expected = map { $_ => 1 } parse_table_list($ENV{VECTOR_OWN_EXPECT_MISS});
-	my $enforce = defined $ENV{VECTOR_OWN_ENFORCE} ? $ENV{VECTOR_OWN_ENFORCE} : 1;
-	my $status = STATUS_OK;
+	my ($status, $judged) = (STATUS_OK, 0);
 
 	foreach my $T (parse_table_list($ENV{VECTOR_OWN_TABLES}, 'vx_shape_ticket,vx_shape_line')) {
 		my $t0 = time;
 		my $r = sweep_table($dbh, $T, $max);
-		if (!$r) { say("VectorOwnVectorSweep table=$T: could not be read (" . ($dbh->errstr || 'unknown') . "), skipped"); next; }
+		if (!$r) { say("VectorOwnVectorSweep table=$T: could not be read (" . ($dbh->errstr || 'unknown') . "), skipped (NO VERDICT)"); next; }
 		if ($r->{no_index}) { say("VectorOwnVectorSweep table=$T: SKIP, the probe does not use the vector index even after ANALYZE (no verdict)"); next; }
 		my $v = verdict($r->{misses}, $expected{$T}, $r->{errored}, $r->{checked});
+		$judged++ if $v ne 'none';
 		say(sprintf("VectorOwnVectorSweep table=%s rows=%d checked=%d misses=%d (found at ef_search 100000: %d, unreachable: %d) by label: %s%s%s [%s, %.1fs]",
 			$T, $r->{rows}, $r->{checked}, $r->{misses}, $r->{wide}, $r->{unreachable}, by_label_text($r->{by_label}),
 			(@{$r->{first}} ? ' first ids: ' . join(',', @{$r->{first}}) : ''),
-			($r->{skipped} ? " skipped=$r->{skipped}" : '') . ($r->{errored} ? " errored=$r->{errored}" : ''), uc($v), time - $t0));
+			($r->{skipped} ? " skipped=$r->{skipped}" : '') . ($r->{errored} ? " errored=$r->{errored}" : ''), ($v eq 'none' ? 'NO VERDICT' : uc($v)), time - $t0));
 		say("VectorOwnVectorSweep table=$T: first statement error: $r->{first_error}") if $r->{first_error};
 		say("VectorOwnVectorSweep table=$T: XPASS - the table is listed in VECTOR_OWN_EXPECT_MISS but every row found itself (the bug looks fixed)") if $v eq 'xpass';
 		$status = STATUS_ENVIRONMENT_FAILURE if ($v eq 'fail' || $v eq 'error') && $enforce;
+	}
+	if (!$judged) {
+		say('VectorOwnVectorSweep: nothing was checked: no listed table got a verdict');
+		return $nothing;
 	}
 	return $status;
 }

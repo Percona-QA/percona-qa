@@ -237,10 +237,10 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	is_deeply([ $sc->('parse_table_list', 'x, y ,z;DROP', 'a') ], [ 'x', 'y' ], 'whitespace is trimmed and unsafe identifiers are dropped');
 	is_deeply([ $sc->('parse_table_list', undef, undef) ], [], 'no list and no default: nothing to sweep');
 
-	is($sc->('verdict', 0, 0), 'ok', 'no misses, not expected: ok');
+	is($sc->('verdict', 0, 0, 0, 500), 'ok', 'no misses, not expected: ok');
 	is($sc->('verdict', 3, 0), 'fail', 'misses, not expected: fail');
 	is($sc->('verdict', 3, 1), 'xfail', 'misses, expected (known bug): xfail');
-	is($sc->('verdict', 0, 1), 'xpass', 'no misses on a table listed as expected to miss: xpass (the bug looks fixed)');
+	is($sc->('verdict', 0, 1, 0, 500), 'xpass', 'no misses on a table listed as expected to miss: xpass (the bug looks fixed)');
 
 	is($sc->('by_label_text', {}), '-', 'no misses: a dash');
 	is($sc->('by_label_text', { s => 23 }), 's=23', 'one label');
@@ -295,4 +295,84 @@ package FakeSweepDbh {
 }
 
 
+# --- checked nothing is not OK ------------------------------------------------------
+use File::Temp qw(tempdir);
+{
+	my $S = 'GenTest::Reporter::VectorOwnVectorSweep';
+	my $verdict = $S->can('verdict');
+	is($verdict->(0, 0, 0, 0), 'none', 'no row probed: no verdict');
+	is($verdict->(0, 1, 0, 0), 'none', 'and never an xpass on a table expected to miss');
+
+	my $run = sub {
+		my ($dbh, %env) = @_;
+		local %ENV = (%ENV, VECTOR_OWN_TABLES => 't', %env);
+		no warnings 'redefine';
+		local *DBI::connect = sub { $dbh };
+		return $S->can('report')->(bless([ 'dsn' ], 'FakeReporter'));
+	};
+	is($run->(FakeSweepDbh->new(rows => 0)), GenTest::Constants::STATUS_TEST_FAILURE(), 'only an empty table: the run fails');
+	is($run->(FakeSweepDbh->new(rows => 0), VECTOR_OWN_EXPECT_MISS => 't'), GenTest::Constants::STATUS_TEST_FAILURE(), 'also when a miss was expected');
+	is($run->(FakeSweepDbh->new(rows => 0), VECTOR_OWN_ENFORCE => 0), GenTest::Constants::STATUS_OK(), 'but not when only logging');
+	is($run->(undef), GenTest::Constants::STATUS_TEST_FAILURE(), 'an unreachable server is not a pass');
+	is($run->(FakeSweepDbh->new()), GenTest::Constants::STATUS_OK(), 'a probed healthy table passes');
+}
+
+{
+	my $report = sub {
+		my ($lines, %env) = @_;
+		my $dir = tempdir(CLEANUP => 1);
+		local %ENV = (%ENV, TMPDIR => $dir, %env);
+		if (@$lines) { open(my $h, '>', "$dir/vector_recall_drift.state") or die; print $h "$_\n" for @$lines; close($h); }
+		return GenTest::Reporter::VectorRecallDrift::report(bless({}, 'FakeReporter'));
+	};
+	is($report->([]), GenTest::Constants::STATUS_TEST_FAILURE(), 'drift: no sample judged anything, the run fails');
+	is($report->([], VECTOR_DRIFT_ENFORCE => ''), GenTest::Constants::STATUS_OK(), 'but not when only logging');
+	is($report->([ 'CHECKED 0 sample vx_stream 60' ]), GenTest::Constants::STATUS_OK(), 'one judged table is a verdict');
+	is($report->([ 'CHECKED 0 sample vx_stream 60', 'FAIL 9 reach vx_stream x' ]), GenTest::Constants::STATUS_ENVIRONMENT_FAILURE(), 'a failure still wins');
+}
+
+{
+	my $measure = GenTest::Reporter::VectorRecallDrift->can('measure_table');
+	my $dbh = FakeDriftDbh->new(metric => 'cosine', broken => 1);
+	my $s = $measure->($dbh, 't', 0);
+	is($s->{checks}, 0, 'every ANN query fails: nothing was judged');
+	like($s->{error}, qr/injected/, 'the first error is kept for the log');
+	is($s->{p50}, undef, 'a failed query is not timed as a fast one');
+
+	$dbh = FakeDriftDbh->new(metric => 'cosine');
+	$s = $measure->($dbh, 't', 0);
+	ok($s->{checks} > 0, 'a working cosine table is judged');
+	ok((grep { /'COSINE'/ } @{$dbh->{sql}}) && !(grep { /'EUCLIDEAN'/ } @{$dbh->{sql}}), 'and every query uses the metric of its index');
+}
 done_testing();
+
+package FakeReporter { sub dsn { $_[0][0] } }
+# A stand-in DBI handle for measure_table: 20 rows of 4 dimensions; {broken} makes every ANN statement fail.
+package FakeDriftDbh {
+	sub new { my ($c, %a) = @_; return bless { metric => 'euclidean', broken => 0, sql => [], err => 0, %a }, $c }
+	sub err { $_[0]{err} }
+	sub errstr { $_[0]{err} ? 'injected ANN error' : undef }
+	sub quote { "'$_[1]'" }
+	sub _run {
+		my ($s, $q) = @_;
+		push @{$s->{sql}}, $q;
+		$s->{err} = ($s->{broken} && $q =~ /ORDER BY (?:DISTANCE\(|d )|DISTANCE\(.*LIMIT/ && $q !~ /^EXPLAIN/) ? 3170 : 0;
+		return !$s->{err};
+	}
+	sub do { my ($s, $q) = @_; $s->_run($q); return 1 }
+	sub selectrow_array { my ($s, $q) = @_; $s->_run($q); return $q =~ /COUNT\(\*\)/ ? (20) : $q =~ /VECTOR_DIM/ ? (4) : (0) }
+	sub selectrow_arrayref {
+		my ($s, $q) = @_;
+		return undef unless $s->_run($q);
+		return [ 't', "CREATE TABLE `t` (\n  VECTOR KEY `vk` (`v`) USING `hnsw` (`metric`=`$s->{metric}`)\n)" ] if $q =~ /^SHOW CREATE/;
+		return [ 10, 10, 10 ] if $q =~ /^WITH/;
+		return undef;
+	}
+	sub selectcol_arrayref { my ($s, $q) = @_; return undef unless $s->_run($q); return [ 1, 2, 3 ] }
+	sub selectall_arrayref {
+		my ($s, $q) = @_;
+		return undef unless $s->_run($q);
+		return [ [ '-> Vector index search' ] ] if $q =~ /^EXPLAIN/;
+		return [ [ 0 ] ];
+	}
+}

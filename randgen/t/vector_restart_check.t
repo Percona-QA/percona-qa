@@ -273,4 +273,15 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 }
 
 
+# --- checked nothing is not OK ------------------------------------------------------
+{
+	my $fail = GenTest::Constants::STATUS_TEST_FAILURE();
+	is(call('final_status', 0, 0, 1), $fail, 'no table with a verdict: the run fails');
+	is(call('final_status', 0, 0, 0), 0, 'not when only logging');
+	is(call('final_status', 0, 2, 1), 0, 'checked tables that passed stay OK');
+	is(call('final_status', GenTest::Constants::STATUS_DATABASE_CORRUPTION(), 0, 1), GenTest::Constants::STATUS_DATABASE_CORRUPTION(), 'a worse status is kept');
+	ok(call('nothing_probed', 'ok', { checked => 0 }), 'ok with no row probed is not ok');
+	ok(!call('nothing_probed', 'fail', { checked => 0 }), 'a failure is never turned into a skip');
+	ok(!call('nothing_probed', 'ok', { checked => 3 }), 'probed rows are a verdict');
+}
 done_testing();

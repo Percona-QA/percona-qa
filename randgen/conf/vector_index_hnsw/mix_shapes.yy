@@ -16,11 +16,12 @@
 
 # Structured-shape workload (use with --redefine; see init_shapes.sql and the VectorRecallDrift reporter).
 #
+#   VECTOR_DRIFT_TABLES=vx_shape_ticket,vx_shape_line VECTOR_DRIFT_REACH_LABEL=s VECTOR_DRIFT_INTERVAL=30 \
 #   perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION --basedir=<build> --grammar=conf/vector_index_hnsw/vector_index_hnsw.yy \
 #     --redefine=conf/vector_index_hnsw/mix_shapes.yy --skip-gendata \
 #     --post-gendata-sql=conf/vector_index_hnsw/init_shapes.sql --threads=4 --duration=900 \
 #     --reporter=Backtrace,ErrorLog,QueryTimeout,VectorRecallDrift --mtr-build-thread=<free thread>
-#   (VECTOR_DRIFT_TABLES=vx_shape_ticket,vx_shape_line VECTOR_DRIFT_REACH_LABEL=seed|s VECTOR_DRIFT_INTERVAL=30)
+#   (VECTOR_DRIFT_REACH_LABEL=seed probes the rows loaded at start instead of the ones the workload inserts)
 #
 # shape_insert_* take a block of 32 consecutive positions from the counter table in ONE statement pair
 # (the counter UPDATE and the INSERT are on one physical line because the grammar parser only splits a rule at ';' +

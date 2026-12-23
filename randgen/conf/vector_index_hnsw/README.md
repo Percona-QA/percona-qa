@@ -719,6 +719,15 @@ perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO
 **Observed so far** (debug build `bld_v8optimizer`, source commit 4293927119e, `vx_fts_probe` with 100 rows): 8 runs - 3 x 150 s at 4 threads, 3 x 240 s at 8 threads, 2 x 240 s at 16 threads - about 1,200 successful top-level combined `ADD FULLTEXT` + `ADD VECTOR KEY` ALTERs (both orders) plus a few hundred through the guarded procedures, with `MATCH` / ANN / DML traffic and `MODIFY COLUMN` racing them: **0 crashes, 0 reproductions, every run `STATUS_OK`**. The crash is therefore still "confirmed real from the preserved pstress backtrace, not reproducible from SQL here"; what this family adds is a ready-made, cheap way to keep trying it on other builds (the ASan build cannot currently be driven by `runall-new.pl`: its tree has no `lib/plugin`, `mysql` client or `mysqldump`). What is NOT reproduced is the original run's 40-table setup and its concurrent dimension-WIDENING `MODIFY COLUMN` (widening is the known corrupting shape `ddl_alter_widen_dim_BUG`; it would poison the probe table for the other rules in the same run), so a same-dimension `MODIFY` is used instead.
 
 
+### Checked nothing is not OK
+
+A check that could not judge anything says **no verdict**, never `OK` or `XPASS`: a missing or empty table, a plan that scans, a table so small that the
+scan was the only sensible plan, or probes that could not run. A reporter that got no verdict for any table fails the run with `STATUS_TEST_FAILURE` (24),
+which ranks below the crash and corruption statuses and so never hides them. This applies to `VectorRecallDrift`, `VectorOwnVectorSweep`,
+`VectorRestartCheck` and `VectorMemoryAccounting`; their log-only switches also switch this off (for `VectorMemoryAccounting`, a server without
+the variable only fails with `VECTOR_MEM_REQUIRE=1`). Validators run inside the worker threads and have no end-of-run step, so they cannot fail a run for
+checking nothing: read the `checked=` / `pass=` counts in their progress lines.
+
 ## Family 9: optimizer shapes (PS-11212 optimizer)
 
 Tables `vx_opt_a` / `vx_opt_b` (~40 rows, secondary indexes `kk`/`cc`, vector key `vk`) so
