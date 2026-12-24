@@ -1,6 +1,8 @@
 # Copyright (c) 2008, 2011 Oracle and/or its affiliates. All rights reserved.
 # Copyright (c) 2013, Monty Program Ab.
 # Use is subject to license terms.
+# Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -87,10 +89,28 @@ sub validate {
 
 	return STATUS_WONT_HANDLE if $results->[0]->query() =~ m{EXPLAIN}sio;
 
-	if ( $results->[0]->err() != $results->[1]->err() ) {
-		say("Query: ".$results->[0]->query()."; failed: error code mismatch between servers ('".$results->[0]->errstr()."' vs. '".$results->[1]->errstr()."')");
+	# err() is a raw, vendor-specific numeric code -- comparing it for
+	# strict equality across two DIFFERENT products (which this validator
+	# exists for; ResultsetComparator's own same-dialect check is fine
+	# comparing err() directly) means two engines that both correctly
+	# refuse the identical malformed statement, each with their own
+	# unrelated error numbering, get flagged as a false "mismatch" purely
+	# because their error catalogs don't share numbers. Confirmed live
+	# 2026-09-30: Percona raises 1406 (ER_DATA_TOO_LONG) and MariaDB raises
+	# 1292 (ER_TRUNCATED_WRONG_VALUE) for the identical too-many-dimensions
+	# VECTOR insert -- both are the correct, intended refusal, not a bug in
+	# either engine. What actually matters is the ASYMMETRY: one engine
+	# accepting a statement the other rejects (or vice versa) is a real,
+	# actionable finding regardless of which specific codes are involved;
+	# two engines each rejecting it their own way is not, and previously
+	# had no way to be distinguished from a genuine divergence.
+	my $err0 = $results->[0]->err();
+	my $err1 = $results->[1]->err();
+	if ( (!!$err0) != (!!$err1) ) {
+		say("Query: ".$results->[0]->query()."; failed: one server errored and the other did not ('".$results->[0]->errstr()."' vs. '".$results->[1]->errstr()."')");
 		return STATUS_ERROR_MISMATCH;
 	}
+	return STATUS_WONT_HANDLE if $err0;
 
 	return STATUS_WONT_HANDLE if $results->[0]->status() != STATUS_OK;
 	return STATUS_WONT_HANDLE if $results->[1]->status() != STATUS_OK;

@@ -1,5 +1,7 @@
 # Copyright (c) 2008,2011 Oracle and/or its affiliates. All rights reserved.
 # Use is subject to license terms.
+# Copyright (c) 2026 Percona LLC
+# Modified by Percona LLC, 2026: see the git history for the changes.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -80,7 +82,7 @@ sub configure {
 	say("Transformer Validator will use the following Transformers: ".join(', ', @transformer_names));
 
 	foreach my $transformer_name (@transformer_names) {
-		eval ("require GenTest::Transform::'".$transformer_name) or croak $@;
+		eval ("require GenTest::Transform::".$transformer_name) or croak $@;
 		my $transformer = ('GenTest::Transform::'.$transformer_name)->new();
 		push @transformers, $transformer;
 	}
