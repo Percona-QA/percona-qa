@@ -622,6 +622,11 @@ BEGIN
         SELECT COUNT(*), COALESCE(SUM(NOT (gv <=> n * 2)), 0), COALESCE(SUM(NOT (gs <=> n + 1)), 0)
           INTO @v9_gcol_ann_cnt, @v9_gcol_ann_bad, @v9_gcol_ann_stored_bad
           FROM (SELECT id, n, gv, gs FROM test.vx_gen_probe WHERE gs > 0 ORDER BY DISTANCE(v, STRING_TO_VECTOR(@v9_gcol_vec), 'EUCLIDEAN') LIMIT 30) t;
+        -- The table holds at least the two rows inserted above, so no rows from
+        -- the ANN search is a wrong answer, not "nothing differed".
+        IF @v9_gcol_ann_cnt = 0 THEN
+            SET @v9_gcol_ann_bad = 1, @v9_gcol_ann_stored_bad = 1;
+        END IF;
         -- The same predicate on the generated column and on its base expression
         -- (written n + n, NOT n * 2: when gv is indexed the optimizer rewrites a
         -- predicate matching the generated expression into gv itself, which would

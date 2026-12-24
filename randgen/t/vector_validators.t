@@ -26,6 +26,7 @@ use GenTest::Result;
 use GenTest::Validator::VectorHintHonoured;
 use GenTest::Validator::VectorAnnEquivalence;
 use GenTest::Validator::VectorIndexParams;
+use GenTest::Validator::CheckFieldValue;
 
 my $V = "ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'EUCLIDEAN') LIMIT 3";
 sub hq { "SELECT id, label FROM vidx_small @_ $V" }
@@ -463,4 +464,26 @@ is(fam(undef), 0, 'no table name: not in the family');
 	ok($f->(0, $big, 5, 395), 'OFFSET counts towards the reach');
 	ok(!$f->(1, $scan, 5), 'the index was used: that is evidence');
 }
+# --- CheckFieldValue: a NULL or a missing row is not a value ----------------
+{
+	my $run = sub {
+		my ($check, $data, $extra) = @_;
+		my $r = GenTest::Result->new(query => "SELECT /* validate 1 $check */ " . ($extra || '') . ' x', status => GenTest::Constants::STATUS_OK(), data => $data);
+		my $out = '';
+		local *STDOUT; open(STDOUT, '>', \$out);
+		return GenTest::Validator::CheckFieldValue::validate(undef, [], [$r]);
+	};
+	my ($ok, $bad) = (GenTest::Constants::STATUS_OK(), GenTest::Constants::STATUS_ENVIRONMENT_FAILURE());
+	is($run->('= 0 for row 1', [[0]]), $ok, 'a real 0 still passes');
+	is($run->('<= 6 for row 1', [[2]]), $ok, 'and a value under the bound');
+	is($run->('= 0 for row 1', [[undef]]), $bad, 'NULL does not satisfy = 0');
+	is($run->('<= 6 for row 1', [[undef]]), $bad, 'nor <= 6');
+	is($run->('= 0 for row 1', []), $bad, 'an empty result does not satisfy = 0');
+	is($run->('= 0 for row 3', [[0]]), $bad, 'nor does a row that is not there');
+	is($run->('= 0 for row all', []), $bad, "'all' rows of an empty result checks nothing, so it fails");
+	is($run->('= 0 for row all', [[0], [0]]), $ok, "'all' rows that hold still pass");
+	is($run->('= 0 for row 1', [[undef]], '/* KnownBug=PS-0 */'), $ok, 'a NULL on a known-bug check is counted as the expected failure');
+}
+
 done_testing();
+

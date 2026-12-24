@@ -331,7 +331,9 @@ use File::Temp qw(tempdir);
 	};
 	is($report->([]), GenTest::Constants::STATUS_TEST_FAILURE(), 'drift: no sample judged anything, the run fails');
 	is($report->([], VECTOR_DRIFT_ENFORCE => ''), GenTest::Constants::STATUS_OK(), 'but not when only logging');
-	is($report->([ 'CHECKED 0 sample vx_stream 60' ]), GenTest::Constants::STATUS_OK(), 'one judged table is a verdict');
+	is($report->([ 'CHECKED 0 sample vx_stream 60', 'CHECKED 0 reach vx_stream 40' ]), GenTest::Constants::STATUS_OK(), 'one judged table is a verdict');
+	is($report->([ 'CHECKED 0 sample vx_stream 20' ]), GenTest::Constants::STATUS_TEST_FAILURE(), 'recall judged but no seed row ever probed: the run fails');
+	is($report->([ 'CHECKED 0 sample vx_stream 20' ], VECTOR_DRIFT_ENFORCE => 'complete'), GenTest::Constants::STATUS_OK(), 'unless reachability is not enforced');
 	is($report->([ 'CHECKED 0 sample vx_stream 60', 'FAIL 9 reach vx_stream x' ]), GenTest::Constants::STATUS_ENVIRONMENT_FAILURE(), 'a failure still wins');
 }
 
@@ -346,6 +348,7 @@ use File::Temp qw(tempdir);
 	$dbh = FakeDriftDbh->new(metric => 'cosine');
 	$s = $measure->($dbh, 't', 0);
 	ok($s->{checks} > 0, 'a working cosine table is judged');
+	ok((grep { /COUNT\(DISTINCT id\) FROM a\)/ } @{$dbh->{sql}}), 'recall and completeness count distinct rows, not returned rows');
 	ok((grep { /'COSINE'/ } @{$dbh->{sql}}) && !(grep { /'EUCLIDEAN'/ } @{$dbh->{sql}}), 'and every query uses the metric of its index');
 
 	$s = $measure->(FakeDriftDbh->new(null => 1), 't', 0);

@@ -172,6 +172,9 @@ sub judge {
 	# A probe that fails is not evidence of a healthy graph: without this a table where every probe errors is reported OK.
 	my $tp = tolerance($c->{asked} || 0, undef);
 	push @why, "$c->{errored} of $c->{asked} probes failed with a statement error after the crash recovery (allowed $tp)" if ($c->{errored} || 0) > $tp;
+	# No tolerance: every id asked about was listed or inserted earlier and nothing deletes during the check, so a
+	# row that is no longer there is lost data (the sweeps count it as skipped, not as unreachable).
+	push @why, "$c->{gone} row(s) that the check had listed or inserted are no longer in the table" if $c->{gone};
 	my $ta = tolerance($c->{checked}, $dim);
 	push @why, "$c->{unreachable} of $c->{checked} restarted row(s) unreachable (allowed $ta)" if $c->{unreachable} > $ta;
 	# B / C are IN-MEMORY results (no restart between the inserts and the sweep): rows a clean server leaves unreachable on clustered or very
@@ -432,6 +435,7 @@ sub check_table {
 	my $a = sweep_ids($dbh, $T, $pk, $col, $metric, \@sample);
 	$c{checked} = $a->{checked};
 	$c{errored} = $a->{errored};
+	$c{gone} += $a->{skipped};
 	$c{asked} = scalar @sample;
 	$r{first_error} = $a->{first_error};
 	$c{unreachable} = scalar @{$a->{unreachable}};
@@ -452,6 +456,7 @@ sub check_table {
 			my $n = sweep_ids($dbh, $T, $pk, $col, $metric, $new_ids);
 			$r{state}{new_ids} = $n->{found};      # phase D asks about the rows that WERE reachable in memory, so a weak graph cannot look like restart damage
 			$c{new_unreachable} = scalar @{$n->{unreachable}};
+			$c{gone} += $n->{skipped};
 			$r{first_new_unreachable} = [ @{$n->{unreachable}}[0 .. ($#{$n->{unreachable}} < 5 ? $#{$n->{unreachable}} : 5)] ];
 			my $o = sweep_ids($dbh, $T, $pk, $col, $metric, $a->{found});
 			$c{errored} += $n->{errored} + $o->{errored};
@@ -460,6 +465,7 @@ sub check_table {
 			$c{old_checked} = $o->{checked};
 			$r{state}{old_found} = $o->{found};
 			$c{regressed} = scalar @{$o->{unreachable}};
+			$c{gone} += $o->{skipped};
 			$r{first_regressed} = [ @{$o->{unreachable}}[0 .. ($#{$o->{unreachable}} < 5 ? $#{$o->{unreachable}} : 5)] ];
 		}
 	}
@@ -478,6 +484,7 @@ sub recheck_table {
 	if (@{$s->{new_ids}}) {
 		my $n = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $s->{new_ids});
 		$c->{rs_new_checked} = $n->{checked};
+		$c->{gone} += $n->{skipped};
 		$c->{rs_new_unreachable} = scalar @{$n->{unreachable}};
 		$c->{rs_errored} += $n->{errored};
 		$r->{rs_first_error} //= $n->{first_error};
@@ -486,6 +493,7 @@ sub recheck_table {
 	}
 	my $o = sweep_ids($dbh, $s->{T}, $s->{pk}, $s->{col}, $s->{metric}, $s->{old_found});
 	$c->{rs_old_checked} = $o->{checked};
+	$c->{gone} += $o->{skipped};
 	$c->{rs_old_unreachable} = scalar @{$o->{unreachable}};
 	$c->{rs_errored} += $o->{errored};
 	$r->{rs_first_error} //= $o->{first_error};
@@ -516,6 +524,7 @@ sub churn_after_restart {
 	$c->{asked} += @$new_ids + @{$s->{pool}};
 	$r->{first_error} //= $n->{first_error} // $p->{first_error};
 	$c->{e_pool} = $p->{checked};
+	$c->{gone} += $n->{skipped} + $p->{skipped};
 	$c->{e_lost} = scalar @{$p->{unreachable}};
 	$r->{first_e_lost} = [ @{$p->{unreachable}}[0 .. ($#{$p->{unreachable}} < 5 ? $#{$p->{unreachable}} : 5)] ];
 }

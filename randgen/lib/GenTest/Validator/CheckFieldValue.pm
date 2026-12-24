@@ -64,21 +64,24 @@ sub validate {
 	my ($known_bug, $witness_field) = ($query =~ m{/\*\s*KnownBug=([\w.-]+)(?:\s+witness=(\d+))?\s*\*/}io) ? ($1, $2) : (undef, undef);
 
 	my @rownums = ();
-	if ( $row eq 'all' ) { 
+	# 'all' rows of an empty result is checked as row 1, which is then missing
+	if ( $row eq 'all' && @{$result->data()} ) { 
 		foreach ( 0..$#{$result->data()} ) 
 		{ 
 			push @rownums, $_;
 		}
 	}
 	else {
-		@rownums = ( $row - 1 );
+		@rownums = ( $row eq 'all' ? 0 : $row - 1 );
 	}
 
 	foreach my $r ( @rownums ) 
 	{
-		my $val = $result->data()->[$r]->[$pos-1];
-
-		if ( ( ( $sign eq '=' or $sign eq '==' ) and not ( $val == $value ) )
+		my $values = $result->data()->[$r] || [];
+		my $val = $values->[$pos-1];
+		# Perl compares undef as 0, so a NULL or a missing row would satisfy "= 0" or "<= 6"
+		if ( !defined $val
+			or ( ( $sign eq '=' or $sign eq '==' ) and not ( $val == $value ) )
 			or ( ( $sign eq '<' ) and not ( $val < $value ) ) 
 			or ( ( $sign eq '>' ) and not ( $val > $value ) )
 			or ( ( $sign eq '<=' ) and not ( $val <= $value ) )
@@ -95,7 +98,7 @@ sub validate {
 			my $shown = $query; $shown =~ s/\s+/ /g; $shown = substr($shown, 0, 1500).' ...[truncated]' if length($shown) > 1500;
 			say("Failing statement: $shown");
 			my $rowset = '';
-			foreach my $i ( 0..$#{$result->data()->[$row-1]} ) 
+			foreach my $i ( 0..$#$values ) 
 			{
 				$rowset .= " [" . ($i + 1 ) . "] : " . $result->data()->[$r]->[$i] . ";";
 			}

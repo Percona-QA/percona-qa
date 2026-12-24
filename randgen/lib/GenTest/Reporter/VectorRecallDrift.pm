@@ -271,15 +271,16 @@ sub recall_over {
 		my $dist = "DISTANCE(v, $q, '$metric')";
 		my $r = $dbh->selectrow_arrayref(
 			"WITH e AS (SELECT $dist AS d FROM $T USE INDEX () ORDER BY $dist LIMIT $k), "
-			. "a AS (SELECT $dist AS d FROM $T ORDER BY $dist LIMIT $k) "
-			. "SELECT (SELECT COUNT(*) FROM a), (SELECT COUNT(*) FROM e), "
-			. "(SELECT COUNT(*) FROM a WHERE d <= (SELECT MAX(d) FROM e) * 1.000001 + 0.000001)");
+			. "a AS (SELECT id, $dist AS d FROM $T ORDER BY $dist LIMIT $k) "
+			# distinct ids: the same row returned k times is one row, not k neighbours
+			. "SELECT (SELECT COUNT(DISTINCT id) FROM a), (SELECT COUNT(*) FROM e), "
+			. "(SELECT COUNT(DISTINCT id) FROM a WHERE d <= (SELECT MAX(d) FROM e) * 1.000001 + 0.000001)");
 		if (!$r) { $error //= $dbh->errstr; next; }
 		my $rec = recall_of($r->[2], $r->[1]);
 		next unless defined $rec;
 		$sum += $rec; $n++;
 		$cn++; $cok++ if $r->[0] == $r->[1];
-		push @f, "complete: K=$k ANN returned $r->[0] rows, the exact scan $r->[1]" if $r->[0] != $r->[1] && @f < 3;
+		push @f, "complete: K=$k ANN returned $r->[0] distinct rows, the exact scan $r->[1]" if $r->[0] != $r->[1] && @f < 3;
 	}
 	return ($n ? $sum / $n : undef, $cok, $cn, \@f, $error);
 }
@@ -443,6 +444,7 @@ sub monitor {
 		say(format_sample($s, $first{$table}));
 		if ($s->{checks}) {
 			record_state($reporter, state_line('CHECKED', $t, 'sample', $table, $s->{checks}));
+			record_state($reporter, state_line('CHECKED', $t, 'reach', $table, $s->{reach_n})) if $s->{reach_n};
 		} else {
 			say("VectorRecallDrift t=${t}s table=$table: no verdict, no ANN answer could be judged"
 				. ($s->{error} ? " (first error: $s->{error})" : ''));
@@ -505,8 +507,10 @@ sub summarize_state {
 
 # Lines of the state file -> { table => samples that judged at least one ANN answer }.
 sub checked_tables {
+	my @lines = @_;
+	my $kind = @lines && $lines[0] =~ /^(sample|reach)$/ ? shift @lines : 'sample';
 	my %c;
-	foreach my $l (@_) { $c{$1}++ if $l =~ /^CHECKED \d+ sample (\S+)/; }
+	foreach my $l (@lines) { $c{$1}++ if $l =~ /^CHECKED \d+ $kind (\S+)/; }
 	return \%c;
 }
 
@@ -530,6 +534,10 @@ sub report {
 	my $checked = checked_tables(@lines);
 	my @never = grep { !$checked->{$_} } parse_table_list($ENV{VECTOR_DRIFT_TABLES});
 	say('VectorRecallDrift: no verdict over the whole run for table(s) ' . join(', ', @never)) if @never;
+	my $reached = checked_tables('reach', @lines);
+	my @unreached = grep { $checked->{$_} && !$reached->{$_} } parse_table_list($ENV{VECTOR_DRIFT_TABLES});
+	say('VectorRecallDrift: no reachability probe over the whole run for table(s) ' . join(', ', @unreached)
+		. " (no row with the label of VECTOR_DRIFT_REACH_LABEL, or every probe failed)") if @unreached && enforced('reach');
 	my ($fails, $x, $first, $byk) = summarize_state(@lines);
 	if (%$x) {
 		say('VectorRecallDrift: expected failures (XFAIL) over the run: ' . join(', ', map { "$_ x$x->{$_}" } sort keys %$x));
@@ -541,6 +549,10 @@ sub report {
 	if (!%$checked && enforcing()) {
 		say('VectorRecallDrift: FAIL -- nothing was checked: no sample of any listed table judged a single ANN answer');
 		return STATUS_TEST_FAILURE;     # below the crash and corruption statuses, so it never hides them
+	}
+	if (!%$reached && enforcing() && enforced('reach')) {
+		say('VectorRecallDrift: FAIL -- reachability is enforced but no seed row of any listed table was probed');
+		return STATUS_TEST_FAILURE;
 	}
 	say('VectorRecallDrift: no unexpected failures over the run');
 	return STATUS_OK;

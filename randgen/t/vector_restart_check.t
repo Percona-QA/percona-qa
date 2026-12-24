@@ -105,6 +105,9 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 {
 	my %ok = (checked => 1000, unreachable => 0, narrow => 0, new_inserted => 100, new_unreachable => 0, regressed => 0, old_checked => 1000);
 	is_deeply([ call('judge', { %ok }, 2, 4) ], [ 'ok', '' ], 'clean');
+	my ($gv, $gwhy) = call('judge', { %ok, gone => 1 }, 2, 4);
+	is($gv, 'fail', 'one listed row gone from the table fails, there is no tolerance');
+	like($gwhy, qr/1 row\(s\) that the check had listed or inserted are no longer in the table/, 'and says so');
 	my ($pv, $pwhy) = call('judge', { %ok, checked => 0, old_checked => 0, new_inserted => 0, errored => 1000, asked => 1000 }, 2, 4);
 	is($pv, 'fail', 'every probe failing is not a healthy graph');
 	like($pwhy, qr/1000 of 1000 probes failed with a statement error after the crash recovery/, 'and the reason names the errors');
@@ -284,6 +287,16 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	ok(!call('nothing_probed', 'fail', { checked => 0 }), 'a failure is never turned into a skip');
 	ok(!call('nothing_probed', 'ok', { checked => 3 }), 'probed rows are a verdict');
 }
+# rows that are gone are reported as skipped by the sweep, and every phase adds them to {gone}
+{
+	my $r = GenTest::Reporter::VectorRestartCheck::sweep_ids(FakeGoneDbh->new(), 'test.t', 'id', 'v', 'EUCLIDEAN', [ 1, 2, 3 ]);
+	is($r->{skipped}, 3, 'three vanished rows are three skips');
+	my %c = (gone => 0);
+	GenTest::Reporter::VectorRestartCheck::recheck_table(FakeGoneDbh->new(), { counts => \%c,
+		state => { T => 'test.t', pk => 'id', col => 'v', metric => 'EUCLIDEAN', new_ids => [ 4 ], old_found => [ 1, 2 ] } });
+	is($c{gone}, 3, 'rows lost across the clean restart are counted');
+}
+
 # a NULL distance from the own-vector probe is not a match
 {
 	my $r = GenTest::Reporter::VectorRestartCheck::sweep_ids(FakeNullDbh->new(), 'test.t', 'id', 'v', 'EUCLIDEAN', [ 1, 2 ]);
@@ -292,6 +305,14 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 }
 
 done_testing();
+
+package FakeGoneDbh {
+	sub new { return bless {}, $_[0] }
+	sub err { 0 }
+	sub errstr { undef }
+	sub do { 1 }
+	sub selectrow_array { 1 }      # \@vrc_q IS NULL: the row was not found
+}
 
 package FakeNullDbh {
 	sub new { return bless {}, $_[0] }
