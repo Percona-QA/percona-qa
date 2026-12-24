@@ -271,6 +271,10 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 
 	$r = $sweep->(FakeSweepDbh->new(), 'test.t', 100);
 	is($verdict->($r->{misses}, 0, $r->{errored}, $r->{checked}), 'ok', 'a healthy table is still ok');
+
+	$r = $sweep->(FakeSweepDbh->new(null => { 3 => 1 }), 'test.t', 100);
+	is($r->{misses}, 1, 'a NULL distance is a miss, not a distance of zero');
+	is($r->{unreachable}, 1, 'and stays one at the widest search');
 }
 # A stand-in DBI handle for sweep_table: rows 1..$rows; a probe of an id in {ann_err} errors, one in {miss} is not found at distance 0.
 package FakeSweepDbh {
@@ -290,7 +294,7 @@ package FakeSweepDbh {
 		return [ [ '-> Vector index search' ] ] if $q =~ /^EXPLAIN/;
 		my $id = $s->{id};
 		if ($s->{ef_wide} ? $s->{retry_err}{$id} : $s->{ann_err}{$id}) { $s->{err} = 3170; return undef }
-		return [ [ $s->{miss}{$id} ? 0.5 : 0 ] ];
+		return [ [ $s->{null}{$id} ? undef : $s->{miss}{$id} ? 0.5 : 0 ] ];
 	}
 }
 
@@ -343,6 +347,10 @@ use File::Temp qw(tempdir);
 	$s = $measure->($dbh, 't', 0);
 	ok($s->{checks} > 0, 'a working cosine table is judged');
 	ok((grep { /'COSINE'/ } @{$dbh->{sql}}) && !(grep { /'EUCLIDEAN'/ } @{$dbh->{sql}}), 'and every query uses the metric of its index');
+
+	$s = $measure->(FakeDriftDbh->new(null => 1), 't', 0);
+	ok($s->{reach_n} > 0 && !$s->{reach_ok}, 'a NULL distance reaches no seed row');
+	ok((grep { /nearest distance NULL/ } @{$s->{failures}}), 'and the failure says NULL');
 }
 done_testing();
 
@@ -373,6 +381,6 @@ package FakeDriftDbh {
 		my ($s, $q) = @_;
 		return undef unless $s->_run($q);
 		return [ [ '-> Vector index search' ] ] if $q =~ /^EXPLAIN/;
-		return [ [ 0 ] ];
+		return [ [ $s->{null} ? undef : 0 ] ];
 	}
 }

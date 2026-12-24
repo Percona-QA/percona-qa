@@ -284,4 +284,20 @@ sub call { my $name = shift; my $c = $R->can($name) or die "no such helper $name
 	ok(!call('nothing_probed', 'fail', { checked => 0 }), 'a failure is never turned into a skip');
 	ok(!call('nothing_probed', 'ok', { checked => 3 }), 'probed rows are a verdict');
 }
+# a NULL distance from the own-vector probe is not a match
+{
+	my $r = GenTest::Reporter::VectorRestartCheck::sweep_ids(FakeNullDbh->new(), 'test.t', 'id', 'v', 'EUCLIDEAN', [ 1, 2 ]);
+	is_deeply($r->{found}, [], 'no row is found by a NULL distance');
+	is_deeply($r->{unreachable}, [ 1, 2 ], 'both count as unreachable');
+}
+
 done_testing();
+
+package FakeNullDbh {
+	sub new { return bless {}, $_[0] }
+	sub err { 0 }
+	sub errstr { undef }
+	sub do { 1 }
+	sub selectrow_array { 0 }
+	sub selectall_arrayref { return [ [ undef ] ] }
+}

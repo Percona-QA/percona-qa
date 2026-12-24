@@ -299,7 +299,7 @@ sub sweep_ids {
 		if ($st eq 'error') { $r{errored}++; $r{first_error} //= $d; next; }
 		if ($st eq 'skip') { $r{skipped}++; next; }
 		$r{checked}++;
-		if ($st eq 'ok' && $d < $EPS) { push @{$r{found}}, $id; next; }
+		if ($st eq 'ok' && GenTest::VectorQuery::self_match($d, $EPS)) { push @{$r{found}}, $id; next; }
 		push @missed, $id;
 	}
 	if (@missed) {
@@ -308,7 +308,7 @@ sub sweep_ids {
 			my ($st, $d) = probe_own_vector($dbh, $T, $pk, $col, $metric, $id);
 			if ($st eq 'error') { $r{checked}--; $r{errored}++; $r{first_error} //= $d; next; }
 			if ($st eq 'skip') { $r{checked}--; $r{skipped}++; next; }
-			if ($st eq 'ok' && $d < $EPS) { push @{$r{narrow}}, $id; } else { push @{$r{unreachable}}, $id; }
+			if ($st eq 'ok' && GenTest::VectorQuery::self_match($d, $EPS)) { push @{$r{narrow}}, $id; } else { push @{$r{unreachable}}, $id; }
 		}
 		$dbh->do("SET SESSION innodb_hnsw_ef_search = DEFAULT");
 	}

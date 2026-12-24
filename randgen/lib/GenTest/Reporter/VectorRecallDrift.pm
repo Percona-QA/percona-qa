@@ -384,11 +384,11 @@ sub measure_table {
 		if ($st eq 'skip') { $s{error} //= $d; next; }
 		$s{reach_n}++;
 		my $found = self_distance_limit($metric);
-		if ($st eq 'ok' && $d < $found) { $s{reach_ok}++; next; }
+		if ($st eq 'ok' && GenTest::VectorQuery::self_match($d, $found)) { $s{reach_ok}++; next; }
 		my ($st2, $d2) = $probe->();             # one immediate retry: a transient miss is reported, not failed
-		if ($st2 eq 'ok' && $d2 < $found) { $s{reach_ok}++; $s{reach_transient}++; next; }
-		push @miss, sprintf('id %d (%s, retry %s)', $id, $st eq 'none' ? 'ANN answered with no rows' : "nearest distance $d",
-			$st2 eq 'none' ? 'no rows' : $st2 eq 'skip' ? 'n/a' : "distance $d2");
+		if ($st2 eq 'ok' && GenTest::VectorQuery::self_match($d2, $found)) { $s{reach_ok}++; $s{reach_transient}++; next; }
+		push @miss, sprintf('id %d (%s, retry %s)', $id, $st eq 'none' ? 'ANN answered with no rows' : 'nearest distance ' . (defined $d ? $d : 'NULL'),
+			$st2 eq 'none' ? 'no rows' : $st2 eq 'skip' ? 'n/a' : 'distance ' . (defined $d2 ? $d2 : 'NULL'));
 	}
 	push @failures, sprintf('reach: %d of %d stored seed rows are NOT returned as the nearest neighbour of their own vector (%s%s)',
 		scalar(@miss), $s{reach_n}, join('; ', @miss[0 .. ($#miss > 2 ? 2 : $#miss)]), @miss > 3 ? '; ...' : '') if @miss;

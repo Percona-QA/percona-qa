@@ -144,7 +144,7 @@ sub sweep_table {
 		if ($st eq 'skip') { $r{skipped}++; next; }
 		if ($st eq 'error') { $r{errored}++; next; }
 		$r{checked}++;
-		next if $st eq 'ok' && $d < 1e-9;
+		next if $st eq 'ok' && GenTest::VectorQuery::self_match($d, 1e-9);
 		push @missed, [$id, $label];
 	}
 
@@ -157,7 +157,7 @@ sub sweep_table {
 			$r{misses}++;
 			$r{by_label}{$m->[1]}++;
 			if ($st eq 'error') { $r{errored}++; }      # the miss was observed; only its classification is unknown
-			elsif ($st eq 'ok' && $d < 1e-9) { $r{wide}++; } else { $r{unreachable}++; }
+			elsif ($st eq 'ok' && GenTest::VectorQuery::self_match($d, 1e-9)) { $r{wide}++; } else { $r{unreachable}++; }
 			push @{$r{first}}, $m->[0] if @{$r{first}} < 8;
 		}
 		$dbh->do("SET SESSION innodb_hnsw_ef_search = DEFAULT");

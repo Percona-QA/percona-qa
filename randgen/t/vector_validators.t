@@ -142,6 +142,17 @@ is(verdict('SELECT 1', 'vk_small', 1), 'WONT_HANDLE', 'non-ANN query');
 	is(GenTest::VectorQuery::known_bug_outcome('T-3', 1, 'x'), 1, 'streaks are per bug id: another id starts from zero');
 }
 
+# --- NULL distances ---------------------------------------------------------
+ok( GenTest::VectorQuery::self_match(0, 1e-9), 'distance 0 is a self match');
+ok(!GenTest::VectorQuery::self_match(undef, 1e-9), 'a NULL distance is not');
+{
+	my $chk = \&GenTest::Validator::VectorAnnEquivalence::check_resultsets;
+	is_deeply([ $chk->([ [ 1, undef ], [ 2, undef ] ], [ [ 1, undef ], [ 2, undef ] ], 2) ], [], 'NULL on both sides matches');
+	like(join('; ', $chk->([ [ 1, undef ] ], [ [ 1, 0 ] ], 1)), qr/distance of id 1 is NULL but the exact distance is 0/, 'NULL against 0 is a mismatch');
+	like(join('; ', $chk->([ [ 1, 0 ] ], [ [ 1, undef ] ], 1)), qr/distance of id 1 is 0 but the exact distance is NULL/, 'and 0 against NULL');
+	like(join('; ', $chk->([ [ 1, 1 ], [ 2, undef ] ], [ [ 1, 1 ], [ 2, undef ] ], 2)), qr/not non-decreasing \(1 followed by NULL/, 'NULL after a number is out of order');
+}
+
 # --- VectorAnnEquivalence::check_resultsets --------------------------------
 # rows are [id, distance]; $ann = rows from the index query, $exact = ALL rows
 # of the scan query ordered by distance.

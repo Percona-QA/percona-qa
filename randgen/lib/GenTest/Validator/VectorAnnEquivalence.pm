@@ -112,6 +112,8 @@ my %skipped;
 
 sub close_enough {
 	my ($a, $b) = @_;
+	# NULL matches only NULL
+	return !defined $a && !defined $b unless defined $a && defined $b;
 	my $m = abs($a) > abs($b) ? abs($a) : abs($b);
 	return abs($a - $b) <= $ABS_EPS + $REL_EPS * $m;
 }
@@ -147,13 +149,15 @@ sub check_resultsets_ex {
 	my %col_reported;
 	foreach my $row (@$ann) {
 		my ($id, $d) = @$row;
+		my $shown = defined $d ? $d : 'NULL';
 		push @v, { text => "duplicate id $id in the result" } if $seen_id{$id}++;
 		my $e = $exact_row{$id};
 		if (!$e) {
-			push @v, { text => "id $id (distance $d) is not in the exact result of the same snapshot" };
+			push @v, { text => "id $id (distance $shown) is not in the exact result of the same snapshot" };
 		} else {
 			if (!close_enough($d, $e->[1])) {
-				push @v, { text => "distance of id $id is $d but the exact distance is $e->[1] (differs)" };
+				my $exact_d = defined $e->[1] ? $e->[1] : 'NULL';
+				push @v, { text => "distance of id $id is $shown but the exact distance is $exact_d (differs)" };
 			}
 			for (my $i = 0; $i < @$cols; $i++) {
 				my ($a, $b) = ($row->[2 + $i], $e->[2 + $i]);
@@ -167,10 +171,11 @@ sub check_resultsets_ex {
 					if $col_reported{$cols->[$i]} <= 3;
 			}
 		}
-		if (defined $prev && $d < $prev && !close_enough($d, $prev)) {
-			push @v, { text => "distances are not non-decreasing ($prev followed by $d at id $id)" };
+		# NULL sorts first, so a NULL after a number is out of order too
+		if (defined $prev && (!defined $d || ($d < $prev && !close_enough($d, $prev)))) {
+			push @v, { text => "distances are not non-decreasing ($prev followed by $shown at id $id)" };
 		}
-		$prev = $d;
+		$prev = $d if defined $d;
 	}
 	foreach my $c (sort keys %col_reported) {
 		push @v, { col => $c, text => "column `$c`: $col_reported{$c} of ".scalar(@$ann)." returned rows differ from the exact scan" };
