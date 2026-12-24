@@ -83,6 +83,9 @@ sub compare_params {
 	return @bad;
 }
 
+# shutdown, lock wait, deadlock, query killed, and the three lost-connection errors
+my %interrupted = map { $_ => 1 } (1053, 1205, 1213, 1317, 2006, 2013, 2055);
+
 sub validate {
 	my ($validator, $executors, $results) = @_;
 
@@ -91,8 +94,14 @@ sub validate {
 
 	my $want = parse_expectation($query);
 	return STATUS_WONT_HANDLE unless $want;
-	# An erroring statement has nothing to inspect; whether the error is acceptable is for the executor and the other validators.
-	return STATUS_OK if $result->status() != STATUS_OK || !defined $result->data() || !@{$result->data()};
+	# No definition to inspect.  That is excused only when the statement was interrupted; anything else (1146 after a refused
+	# CREATE, say) means the table that should show these parameters is not there, and no other check looks at this marker.
+	if ($result->status() != STATUS_OK || !defined $result->data() || !@{$result->data()}) {
+		my $err = $result->err();
+		return STATUS_OK if defined $err && $interrupted{$err};
+		say("VectorIndexParams: no table definition to check (error " . ($err // 'none') . "). Query: $query");
+		return STATUS_ENVIRONMENT_FAILURE;
+	}
 
 	my $known_bug = ($query =~ m{/\*\s*KnownBug=([\w.-]+)\s*\*/}sio) ? $1 : undef;
 

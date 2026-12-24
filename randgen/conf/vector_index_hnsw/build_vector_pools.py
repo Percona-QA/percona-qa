@@ -70,6 +70,8 @@ def sift_pools(out, rng):
     idx = np.sort(rng.choice(train.shape[0], 6000, replace=False))
     sample = train[idx.tolist()]
     sample = sample[rng.permutation(len(sample))]
+    # SIFT repeats some vectors, and the mixes that use this pool need it free of duplicates
+    sample = sample[np.sort(np.unique(sample, axis=0, return_index=True)[1])]
     write_pool(os.path.join(out, 'sift128_rand.vec'), sample, '%d')
     write_pool(os.path.join(out, 'sift128_queries.vec'), h5py.File(SIFT, 'r')['test'][:500], '%d')
     write_init_sql(os.path.join(os.path.dirname(out.rstrip('/')), 'init_sift.sql'), 'vx_sift', 'sift', sample[:2000], 4000)

@@ -142,13 +142,17 @@ sub validate {
 			say("VectorAnnExplain: skipped $key_absent ExpectVectorAnn check(s): the table has no vector index at the moment (concurrent DDL)") if $key_absent == 1 || $key_absent % 100 == 0;
 			return STATUS_OK;
 		}
-		if ($present) {
-			my $again = GenTest::VectorQuery::probe_rows($executor->dbh(), "EXPLAIN $query");
-			if ($again && join("\n", map { join(' ', map { $_ // '' } @$_) } @$again) =~ m{\Q$index_used_text\E}sio) {
-				$key_recovered++;
-				say("VectorAnnExplain: $key_recovered ExpectVectorAnn miss(es) vanished on a second EXPLAIN (index was being rebuilt)") if $key_recovered == 1 || $key_recovered % 100 == 0;
-				return STATUS_OK;
-			}
+		# The second look is needed even when the key lookup failed, and if it cannot run there is nothing to judge.
+		my $again = GenTest::VectorQuery::probe_rows($executor->dbh(), "EXPLAIN $query");
+		unless ($again) {
+			$probe_failed++;
+			say("VectorAnnExplain: no verdict, the confirming EXPLAIN did not run ($probe_failed so far)") if $probe_failed == 1 || $probe_failed % 500 == 0;
+			return STATUS_WONT_HANDLE;
+		}
+		if (join("\n", map { join(' ', map { $_ // '' } @$_) } @$again) =~ m{\Q$index_used_text\E}sio) {
+			$key_recovered++;
+			say("VectorAnnExplain: $key_recovered ExpectVectorAnn miss(es) vanished on a second EXPLAIN (index was being rebuilt)") if $key_recovered == 1 || $key_recovered % 100 == 0;
+			return STATUS_OK;
 		}
 	}
 

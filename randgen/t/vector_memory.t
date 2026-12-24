@@ -147,5 +147,28 @@ my $MB = 1048576;
 	is(GenTest::Reporter::VectorMemoryAccounting::report(bless([ 'dsn' ], 'FakeReporter')), GenTest::Constants::STATUS_TEST_FAILURE(),
 	   'an unreachable server does not close the books');
 }
+
+# A failed status query must not switch the reporter off; an answer with no row means the server has no such variable.
+{
+	package FakeMemDbh;
+	sub new { my ($c, $err) = @_; return bless { err => $err }, $c }
+	sub selectrow_array { return () }
+	sub err { return $_[0]{err} }
+	sub disconnect { }
+	package main;
+	require File::Temp;
+	local $ENV{TMPDIR} = File::Temp::tempdir(CLEANUP => 1);
+	local $ENV{VECTOR_MEM_INTERVAL} = -1;
+	no warnings 'redefine';
+	my $err = 2013;
+	local *GenTest::Reporter::VectorMemoryAccounting::connect_to = sub { FakeMemDbh->new($err) };
+	my $rep = bless([ 'dsn' ], 'FakeReporter');
+	my $missing = sub { open(my $h, '<', "$ENV{TMPDIR}/vector_memory_accounting.state") or return 0; return scalar grep { /^MISSING/ } <$h> };
+	GenTest::Reporter::VectorMemoryAccounting::monitor($rep);
+	is($missing->(), 0, 'a lost connection during a sample records nothing');
+	$err = undef;
+	GenTest::Reporter::VectorMemoryAccounting::monitor($rep);
+	is($missing->(), 1, 'a query that succeeds with no row records MISSING');
+}
 package FakeReporter { sub dsn { $_[0][0] } sub properties { die } }
 done_testing();

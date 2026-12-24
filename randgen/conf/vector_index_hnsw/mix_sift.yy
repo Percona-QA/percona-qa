@@ -35,7 +35,9 @@
 # vector only if no row already holds it (vector equality), so the table stays free of duplicates (PS-11780's
 # mechanism) and the oracles stay tie-free.  That guard scans the table, which takes shared locks at REPEATABLE READ
 # and deadlocks the workers (measured: the guarded UPDATE changed 0 rows in 5000 tries), so those two statements run at
-# READ COMMITTED and put the level back.  Also: '#' starts a comment even inside a Perl block, so no '$#array'.  NB: the grammar parser splits on '|' even inside Perl blocks, so the
+# READ COMMITTED and put the level back.  At that level two workers can both find a vector absent and both write it,
+# so each takes a named lock on the vector first and writes only while it holds it (different vectors do not wait).
+# Also: '#' starts a comment even inside a Perl block, so no '$#array'.  NB: the grammar parser splits on '|' even inside Perl blocks, so the
 # blocks below avoid '||' and '|='.
 query:
 	dml_sift_insert | dml_sift_insert | dml_sift_insert | dml_sift_insert |
@@ -54,11 +56,11 @@ _sift_limit:
 	1 | 10 | 10 | 100 ;
 
 dml_sift_insert:
-	SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED ; SET @sv = _vec_sift ; INSERT INTO vx_sift (label, v) SELECT 's', STRING_TO_VECTOR(@sv) FROM DUAL WHERE NOT EXISTS ( SELECT 1 FROM vx_sift WHERE v = STRING_TO_VECTOR(@sv) ) AND ( SELECT COUNT(*) FROM ( SELECT id FROM vx_sift LIMIT 4000 ) c ) < 4000 ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ;
+	SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED ; SET @sv = _vec_sift ; SELECT GET_LOCK(CONCAT('vx_sift_', LEFT(SHA2(@sv, 256), 32)), 10) ; INSERT INTO vx_sift (label, v) SELECT 's', STRING_TO_VECTOR(@sv) FROM DUAL WHERE IS_USED_LOCK(CONCAT('vx_sift_', LEFT(SHA2(@sv, 256), 32))) = CONNECTION_ID() AND NOT EXISTS ( SELECT 1 FROM vx_sift WHERE v = STRING_TO_VECTOR(@sv) ) AND ( SELECT COUNT(*) FROM ( SELECT id FROM vx_sift LIMIT 4000 ) c ) < 4000 ; SELECT RELEASE_LOCK(CONCAT('vx_sift_', LEFT(SHA2(@sv, 256), 32))) ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ;
 
 dml_sift_churn:
 	DELETE FROM vx_sift WHERE label = 's' AND id = ( SELECT id FROM ( SELECT id FROM vx_sift WHERE label = 's' ORDER BY RAND() LIMIT 1 ) t ) |
-	SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED ; SET @sv = _vec_sift ; UPDATE vx_sift SET v = STRING_TO_VECTOR(@sv) WHERE label = 's' AND id = ( SELECT id FROM ( SELECT id FROM vx_sift WHERE label = 's' ORDER BY RAND() LIMIT 1 ) t ) AND NOT EXISTS ( SELECT 1 FROM ( SELECT id FROM vx_sift WHERE v = STRING_TO_VECTOR(@sv) ) d ) ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ;
+	SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED ; SET @sv = _vec_sift ; SELECT GET_LOCK(CONCAT('vx_sift_', LEFT(SHA2(@sv, 256), 32)), 10) ; UPDATE vx_sift SET v = STRING_TO_VECTOR(@sv) WHERE label = 's' AND id = ( SELECT id FROM ( SELECT id FROM vx_sift WHERE label = 's' ORDER BY RAND() LIMIT 1 ) t ) AND IS_USED_LOCK(CONCAT('vx_sift_', LEFT(SHA2(@sv, 256), 32))) = CONNECTION_ID() AND NOT EXISTS ( SELECT 1 FROM ( SELECT id FROM vx_sift WHERE v = STRING_TO_VECTOR(@sv) ) d ) ; SELECT RELEASE_LOCK(CONCAT('vx_sift_', LEFT(SHA2(@sv, 256), 32))) ; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ ;
 
 ann_sift_query:
 	SELECT id FROM vx_sift ORDER BY DISTANCE(v, STRING_TO_VECTOR(_vec_sift_q), 'EUCLIDEAN') LIMIT _sift_limit ;

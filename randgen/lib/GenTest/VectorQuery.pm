@@ -221,7 +221,8 @@ sub vector_key {
 sub self_match {
 	my ($distance, $limit) = @_;
 	# Perl reads undef as 0, so without the defined test a NULL distance would count as a perfect match
-	return defined $distance && $distance < $limit;
+	# abs: cosine can round to just below 0, but -1 is a wrong distance, not a match
+	return defined $distance && abs($distance) < $limit;
 }
 
 sub parse_metric {

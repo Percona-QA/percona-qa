@@ -166,6 +166,7 @@ sub monitor {
 
 	my $dbh = connect_to($reporter->dsn()) or return STATUS_OK;      # a dead server is other reporters' business
 	my $v = eval { read_counter($dbh) };
+	if ($@ || $dbh->err) { $dbh->disconnect(); return STATUS_OK; }   # the query failed, which says nothing about the variable: try again
 	if (!defined $v) {
 		if (!$missing_noted) { $missing_noted = 1; say('VectorMemoryAccounting: the server has no Innodb_hnsw_memory_used; sampling is inactive'); record_state($reporter, 'MISSING'); }
 		$dbh->disconnect(); return STATUS_OK;

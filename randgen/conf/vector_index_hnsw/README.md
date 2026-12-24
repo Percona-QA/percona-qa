@@ -728,6 +728,14 @@ which ranks below the crash and corruption statuses and so never hides them. Thi
 the variable only fails with `VECTOR_MEM_REQUIRE=1`). Validators run inside the worker threads and have no end-of-run step, so they cannot fail a run for
 checking nothing: read the `checked=` / `pass=` counts in their progress lines.
 
+### Checks and the memory cap: `CapBaseline` / `ExcuseIfCapped`
+
+`innodb_hnsw_max_memory` is global, and some rules lower it for a moment. While it is down, other threads' loads are refused
+(error 3170) and their index reads can fail, so a check on what a thread just built would fail on a healthy server. A rule that
+can be hit this way runs `DO 0 /* CapBaseline */` before its first load and marks its checks `/* ExcuseIfCapped */`.
+`CheckFieldValue` then excuses a failed check only if that thread got error 3170 after the baseline, and logs the first and
+every hundredth excuse. A new rule that loads a table and checks it needs both tags.
+
 ## Family 9: optimizer shapes (PS-11212 optimizer)
 
 Tables `vx_opt_a` / `vx_opt_b` (~40 rows, secondary indexes `kk`/`cc`, vector key `vk`) so
@@ -950,7 +958,7 @@ perl runall-new.pl --mysqld=--sql-mode=ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO
   --reporter=Backtrace,ErrorLog,QueryTimeout --validators=CheckFieldValue,VectorIndexParams,VectorAnnEquivalence,VectorAnnErrorParity \
   --mtr-build-thread=<free>
 ```
-**`VectorIndexParams` is required**: it enforces `SHOW CREATE TABLE t /* ExpectVectorParams M=25 ef_construction=200 metric=euclidean */`. The parameters printed for the table's
+**`VectorIndexParams` is required**: it enforces `SHOW CREATE TABLE t /* ExpectVectorParams M=25 ef_construction=200 metric=euclidean */`. The parameters printed for the table's A marked statement that fails or returns no definition is also a failure, unless it was interrupted (shutdown, lock wait, deadlock, killed query or lost connection).
 VECTOR KEY must be EXACTLY the listed set. Exact on purpose: a parameter that is shown but not expected means the grammar is stale, and one that is missing is the PS-11612 bug itself.
 `/* KnownBug=<id> */` works as in the other vector validators.
 

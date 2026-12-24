@@ -328,6 +328,7 @@ BEGIN
                 ALTER TABLE test.xs_probe RENAME TO vx2.xs_probe;
             END IF;
             SELECT COUNT(*) INTO @v9_xs_cnt FROM vx2.xs_probe;
+            SET @v9_xs_id = NULL;  -- SELECT INTO leaves the old value when no row comes back
             SELECT id INTO @v9_xs_id FROM vx2.xs_probe
              ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
             SET @v9_xs_ok = (@v9_xs_id = 1 AND @v9_xs_cnt >= 1);
@@ -337,6 +338,7 @@ BEGIN
                 RENAME TABLE vx2.xs_probe TO test.xs_probe;
             END IF;
             SELECT COUNT(*) INTO @v9_xs_cnt FROM test.xs_probe;
+            SET @v9_xs_id = NULL;  -- SELECT INTO leaves the old value when no row comes back
             SELECT id INTO @v9_xs_id FROM test.xs_probe
              ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
             SET @v9_xs_ok = (@v9_xs_ok AND @v9_xs_id = 1 AND @v9_xs_cnt >= 1);

@@ -37,12 +37,31 @@ use GenTest::Result;
 use GenTest::Validator;
 use GenTest::VectorQuery;
 
+# innodb_hnsw_max_memory is global: while another session holds it down, this session's loads are refused and its index reads
+# error, so a check on what it just built can fail on a healthy server.  A rule that can be hit this way runs
+# "DO 0 /* CapBaseline */" before its first load and marks its checks /* ExcuseIfCapped */.  A failed check is then excused only
+# if this session got ER_CAPACITY_EXCEEDED (3170) after the baseline.
+my $refusal_count = 'SELECT IFNULL(SUM(SUM_ERROR_RAISED), 0) FROM performance_schema.events_errors_summary_by_thread_by_error'
+	. ' WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND ERROR_NUMBER = 3170';
+my ($cap_baseline, $excused);
+
+sub refusals {
+	my ($dbh) = @_;
+	my ($n) = eval { $dbh->selectrow_array($refusal_count) };
+	return $n;
+}
+
 sub validate {
 	my ($validator, $executors, $results) = @_;
 
 	my $executor = $executors->[0];
 	my $result = $results->[0];
 	my $query = $result->query();
+
+	if ($query =~ m{/\*\s*CapBaseline\s*\*/}io) {
+		$cap_baseline = refusals($executor->dbh());
+		return STATUS_OK;
+	}
 
 	return STATUS_OK if $query !~ m{validate\s+(\d+)\s*([<>=]+)\s*(\w+)\s+for\s+row\s+(\d+|all)}io;
 	my ($pos, $sign, $value, $row) = ($1, $2, $3, lc($4));
@@ -87,6 +106,15 @@ sub validate {
 			or ( ( $sign eq '<=' ) and not ( $val <= $value ) )
 			or ( ( $sign eq '>=' ) and not ( $val >= $value ) ) )
 		{
+			if (defined $cap_baseline && $query =~ m{/\*\s*ExcuseIfCapped\s*\*/}io) {
+				my $now = refusals($executor->dbh());
+				if (defined $now && $now > $cap_baseline) {
+					$excused++;
+					say("CheckFieldValue: failed check excused, the memory cap refused a statement of this session ($excused so far). Query: "
+						. substr($query, 0, 300)) if $excused == 1 || $excused % 100 == 0;
+					return STATUS_OK;
+				}
+			}
 			if (defined $known_bug) {
 				my $ok = GenTest::VectorQuery::known_bug_outcome($known_bug, 0,
 					"row ".($r + 1)." result ".(defined $val ? $val : 'NULL')." does not meet the condition $sign $value. Query: $query");

@@ -146,6 +146,8 @@ is(verdict('SELECT 1', 'vk_small', 1), 'WONT_HANDLE', 'non-ANN query');
 # --- NULL distances ---------------------------------------------------------
 ok( GenTest::VectorQuery::self_match(0, 1e-9), 'distance 0 is a self match');
 ok(!GenTest::VectorQuery::self_match(undef, 1e-9), 'a NULL distance is not');
+ok(!GenTest::VectorQuery::self_match(-1, 1e-9), 'a distance of -1 is not');
+ok( GenTest::VectorQuery::self_match(-1.1e-16, 1e-9), 'cosine rounding just below 0 still is');
 {
 	my $chk = \&GenTest::Validator::VectorAnnEquivalence::check_resultsets;
 	is_deeply([ $chk->([ [ 1, undef ], [ 2, undef ] ], [ [ 1, undef ], [ 2, undef ] ], 2) ], [], 'NULL on both sides matches');
@@ -398,6 +400,9 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is($run->(SeqDbh->new(explains => [$scan], key => 1)), STATUS_ENVIRONMENT_FAILURE, 'guard: miss with the index present and a stable plan is still a failure');
 	is($run->(SeqDbh->new(explains => [$scan, $hit], key => 1)), STATUS_OK, 'guard: index re-added between EXPLAIN and key check, 2nd EXPLAIN uses it = no verdict');
 	is($run->(SeqDbh->new(explains => [$scan], key => 'die')), STATUS_ENVIRONMENT_FAILURE, 'guard: key probe failed (unknown) = fall back to asserting');
+	is($run->(SeqDbh->new(explains => [$scan, undef], key => 1)), STATUS_WONT_HANDLE, 'guard: the confirming EXPLAIN did not run = no verdict');
+	is($run->(SeqDbh->new(explains => [$scan, undef], key => 'die')), STATUS_WONT_HANDLE, 'guard: nor when the key lookup failed too');
+	is($run->(SeqDbh->new(explains => [$scan, $hit], key => 'die')), STATUS_OK, 'guard: key lookup failed, 2nd EXPLAIN uses the index = OK');
 	my $d = SeqDbh->new(explains => [$hit], key => 0);
 	is($run->($d), STATUS_OK, 'guard: a hit is OK');
 	is($d->{n_key}, 0, 'guard: a hit costs no extra probe');
@@ -405,6 +410,25 @@ is(fam(undef), 0, 'no table name: not in the family');
 		STATUS_ENVIRONMENT_FAILURE, 'guard: unparseable query shape is not excused');
 	is($run->(SeqDbh->new(explains => [$scan], key => 0), "SELECT id FROM vidx_small $V /* ExpectNoVectorAnn */"),
 		STATUS_OK, 'ExpectNoVectorAnn is unaffected by the guard');
+}
+
+
+# --- VectorIndexParams::validate: a marked statement that fails ------------------------------------------------------------
+{
+	package ParamResult;
+	sub new { my ($c, %a) = @_; return bless {%a}, $c }
+	sub query { return 'SHOW CREATE TABLE t /* ExpectVectorParams M=8 */' }
+	sub status { return $_[0]->{status} }
+	sub data { return $_[0]->{data} }
+	sub err { return $_[0]->{err} }
+	package main;
+	my $run = sub { return GenTest::Validator::VectorIndexParams->validate([], [ParamResult->new(@_)]) };
+	my $ddl = 'CREATE TABLE `t` (\n  VECTOR KEY `vk` (`v`) USING `hnsw` (`M`=8)\n)';
+	is($run->(status => STATUS_OK, data => [['t', $ddl]]), STATUS_OK, 'VectorIndexParams: the expected parameters pass');
+	is($run->(status => STATUS_SEMANTIC_ERROR, err => 1146), STATUS_ENVIRONMENT_FAILURE, 'VectorIndexParams: the table is not there: a failure');
+	is($run->(status => STATUS_OK, data => []), STATUS_ENVIRONMENT_FAILURE, 'VectorIndexParams: no definition row: a failure');
+	is($run->(status => STATUS_SERVER_CRASHED, err => 2013), STATUS_OK, 'VectorIndexParams: lost connection: excused');
+	is($run->(status => STATUS_SKIP, err => 1317), STATUS_OK, 'VectorIndexParams: query killed: excused');
 }
 
 
@@ -483,6 +507,38 @@ is(fam(undef), 0, 'no table name: not in the family');
 	is($run->('= 0 for row all', []), $bad, "'all' rows of an empty result checks nothing, so it fails");
 	is($run->('= 0 for row all', [[0], [0]]), $ok, "'all' rows that hold still pass");
 	is($run->('= 0 for row 1', [[undef]], '/* KnownBug=PS-0 */'), $ok, 'a NULL on a known-bug check is counted as the expected failure');
+}
+
+
+# --- CheckFieldValue: a check is excused only when this session was refused by the memory cap since the rule's baseline -----------
+{
+	package CapDbh;
+	sub new { my ($c, @n) = @_; return bless { n => [@n] }, $c }
+	sub selectrow_array { my $s = shift; return @{$s->{n}} > 1 ? shift @{$s->{n}} : $s->{n}[0] }
+	package CapResult;
+	sub new { my ($c, $q, $v) = @_; return bless { q => $q, v => $v }, $c }
+	sub query { return $_[0]{q} }
+	sub status { return GenTest::Constants::STATUS_OK() }
+	sub data { return [[ $_[0]{v} ]] }
+	package main;
+	my $plain = 'SELECT 1 /* Validate 1 = 1 for row 1 */';
+	my $marked = "$plain /* ExcuseIfCapped */";
+	my $run = sub {
+		my ($dbh, $q, $v) = @_;
+		return GenTest::Validator::CheckFieldValue->validate([FakeExecutor->new($dbh)], [CapResult->new($q, $v)]);
+	};
+	is($run->(CapDbh->new(5), $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'CapBaseline not seen yet: nothing is excused');
+	my $d = CapDbh->new(2, 3);
+	$run->($d, 'DO 0 /* CapBaseline */', 0);
+	is($run->($d, $marked, 0), STATUS_OK, 'refused after the baseline: excused');
+	is($run->($d, $marked, undef), STATUS_OK, 'a NULL from a refused read is excused too');
+	is($run->($d, $plain, 0), STATUS_ENVIRONMENT_FAILURE, 'an unmarked check is never excused');
+	$d = CapDbh->new(3);
+	$run->($d, 'DO 0 /* CapBaseline */', 0);
+	is($run->($d, $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'no refusal since the baseline: still a failure');
+	$d = CapDbh->new(1, undef);
+	$run->($d, 'DO 0 /* CapBaseline */', 0);
+	is($run->($d, $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'the count cannot be read: still a failure');
 }
 
 done_testing();
