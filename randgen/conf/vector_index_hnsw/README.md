@@ -728,13 +728,17 @@ which ranks below the crash and corruption statuses and so never hides them. Thi
 the variable only fails with `VECTOR_MEM_REQUIRE=1`). Validators run inside the worker threads and have no end-of-run step, so they cannot fail a run for
 checking nothing: read the `checked=` / `pass=` counts in their progress lines.
 
-### Checks and the memory cap: `CapBaseline` / `ExcuseIfCapped`
+### Checks and the memory cap: `CheckStart` / `ExcuseIfCapped`
 
 `innodb_hnsw_max_memory` is global, and some rules lower it for a moment. While it is down, other threads' loads are refused
 (error 3170) and their index reads can fail, so a check on what a thread just built would fail on a healthy server. A rule that
-can be hit this way runs `DO 0 /* CapBaseline */` before its first load and marks its checks `/* ExcuseIfCapped */`.
+can be hit this way runs `DO 0 /* CheckStart */` before its first load and marks its checks `/* ExcuseIfCapped */`.
 `CheckFieldValue` then excuses a failed check only if that thread got error 3170 after the baseline, and logs the first and
 every hundredth excuse. A new rule that loads a table and checks it needs both tags.
+
+A check that reads variables filled earlier in its rule (`SELECT ... INTO`, a procedure's results) is tagged
+`/* SkipAfterError */`: if any statement after `CheckStart` errored, the values are stale or the procedure's passing
+defaults, so the check is skipped (logged) instead of counted as a pass.
 
 ## Family 9: optimizer shapes (PS-11212 optimizer)
 

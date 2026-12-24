@@ -39,11 +39,16 @@ use GenTest::VectorQuery;
 
 # innodb_hnsw_max_memory is global: while another session holds it down, this session's loads are refused and its index reads
 # error, so a check on what it just built can fail on a healthy server.  A rule that can be hit this way runs
-# "DO 0 /* CapBaseline */" before its first load and marks its checks /* ExcuseIfCapped */.  A failed check is then excused only
+# "DO 0 /* CheckStart */" before its first load and marks its checks /* ExcuseIfCapped */.  A failed check is then excused only
 # if this session got ER_CAPACITY_EXCEEDED (3170) after the baseline.
 my $refusal_count = 'SELECT IFNULL(SUM(SUM_ERROR_RAISED), 0) FROM performance_schema.events_errors_summary_by_thread_by_error'
 	. ' WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND ERROR_NUMBER = 3170';
 my ($cap_baseline, $excused);
+
+# A check marked /* SkipAfterError */ reads what earlier statements of its rule left in variables (a SELECT ... INTO, a CALL).
+# If one of them errored after "DO 0 /* CheckStart */", those values are an old run's, or the procedure's passing defaults:
+# the check is then neither a pass nor a failure.
+my ($step_error, $skipped);
 
 sub refusals {
 	my ($dbh) = @_;
@@ -58,10 +63,12 @@ sub validate {
 	my $result = $results->[0];
 	my $query = $result->query();
 
-	if ($query =~ m{/\*\s*CapBaseline\s*\*/}io) {
+	if ($query =~ m{/\*\s*CheckStart\s*\*/}io) {
 		$cap_baseline = refusals($executor->dbh());
+		$step_error = undef;
 		return STATUS_OK;
 	}
+	$step_error //= $result->err() // "unknown" if $result->status() != STATUS_OK;
 
 	return STATUS_OK if $query !~ m{validate\s+(\d+)\s*([<>=]+)\s*(\w+)\s+for\s+row\s+(\d+|all)}io;
 	my ($pos, $sign, $value, $row) = ($1, $2, $3, lc($4));
@@ -70,6 +77,13 @@ sub validate {
 	# die dereferencing undef). Whether the error itself is acceptable is the
 	# executor's/other validators' business, not this one's.
 	return STATUS_OK if $result->status() != STATUS_OK || !defined $result->data();
+
+	if (defined $step_error && $query =~ m{/\*\s*SkipAfterError\s*\*/}io) {
+		$skipped++;
+		say("CheckFieldValue: check skipped, an earlier statement of its rule failed with error $step_error ($skipped so far). Query: "
+			. substr($query, 0, 300)) if $skipped == 1 || $skipped % 100 == 0;
+		return STATUS_OK;
+	}
 
 	# Optional "/* KnownBug=<id> */": the asserted condition is the CORRECT
 	# behaviour and the server is known to violate it. A violation is then an

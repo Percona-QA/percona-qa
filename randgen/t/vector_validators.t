@@ -516,9 +516,10 @@ is(fam(undef), 0, 'no table name: not in the family');
 	sub new { my ($c, @n) = @_; return bless { n => [@n] }, $c }
 	sub selectrow_array { my $s = shift; return @{$s->{n}} > 1 ? shift @{$s->{n}} : $s->{n}[0] }
 	package CapResult;
-	sub new { my ($c, $q, $v) = @_; return bless { q => $q, v => $v }, $c }
+	sub new { my ($c, $q, $v, $e) = @_; return bless { q => $q, v => $v, e => $e }, $c }
+	sub err { return $_[0]{e} }
 	sub query { return $_[0]{q} }
-	sub status { return GenTest::Constants::STATUS_OK() }
+	sub status { return $_[0]{e} ? GenTest::Constants::STATUS_SEMANTIC_ERROR() : GenTest::Constants::STATUS_OK() }
 	sub data { return [[ $_[0]{v} ]] }
 	package main;
 	my $plain = 'SELECT 1 /* Validate 1 = 1 for row 1 */';
@@ -527,18 +528,32 @@ is(fam(undef), 0, 'no table name: not in the family');
 		my ($dbh, $q, $v) = @_;
 		return GenTest::Validator::CheckFieldValue->validate([FakeExecutor->new($dbh)], [CapResult->new($q, $v)]);
 	};
-	is($run->(CapDbh->new(5), $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'CapBaseline not seen yet: nothing is excused');
+	is($run->(CapDbh->new(5), $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'CheckStart not seen yet: nothing is excused');
 	my $d = CapDbh->new(2, 3);
-	$run->($d, 'DO 0 /* CapBaseline */', 0);
+	$run->($d, 'DO 0 /* CheckStart */', 0);
 	is($run->($d, $marked, 0), STATUS_OK, 'refused after the baseline: excused');
 	is($run->($d, $marked, undef), STATUS_OK, 'a NULL from a refused read is excused too');
 	is($run->($d, $plain, 0), STATUS_ENVIRONMENT_FAILURE, 'an unmarked check is never excused');
 	$d = CapDbh->new(3);
-	$run->($d, 'DO 0 /* CapBaseline */', 0);
+	$run->($d, 'DO 0 /* CheckStart */', 0);
 	is($run->($d, $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'no refusal since the baseline: still a failure');
 	$d = CapDbh->new(1, undef);
-	$run->($d, 'DO 0 /* CapBaseline */', 0);
+	$run->($d, 'DO 0 /* CheckStart */', 0);
 	is($run->($d, $marked, 0), STATUS_ENVIRONMENT_FAILURE, 'the count cannot be read: still a failure');
+
+	my $skip = "$plain /* SkipAfterError */";
+	my $step = sub {
+		my ($dbh, $q, $e) = @_;
+		GenTest::Validator::CheckFieldValue->validate([FakeExecutor->new($dbh)], [CapResult->new($q, 0, $e)]);
+	};
+	$d = CapDbh->new(0);
+	$step->($d, 'DO 0 /* CheckStart */');
+	is($run->($d, $skip, 0), STATUS_ENVIRONMENT_FAILURE, 'SkipAfterError: no failed step, so the check counts');
+	$step->($d, 'CALL p()', 1205);
+	is($run->($d, $skip, 0), STATUS_OK, 'SkipAfterError: a step failed, so the check is not judged');
+	is($run->($d, $plain, 0), STATUS_ENVIRONMENT_FAILURE, 'an untagged check is judged whatever failed before');
+	$step->($d, 'DO 0 /* CheckStart */');
+	is($run->($d, $skip, 0), STATUS_ENVIRONMENT_FAILURE, 'SkipAfterError: the next CheckStart forgets the old error');
 }
 
 done_testing();
